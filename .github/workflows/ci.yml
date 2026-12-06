@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  ooxml:
+    name: OOXML CI
+    permissions:
+      contents: read
+    uses: BiteFoundry/.github/.github/workflows/reusable-rust-ci.yml@9af072262b5b4b2683aeaaaa3f873f559e02584a # v1.0.0
+    with:
+      workspace: true
+      check-no-default-features: false
+
+  opc-dep-hygiene:
+    name: bitefoundry-opc dependency hygiene
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - name: Reject TUI/HTTP/font/calc crates in bitefoundry-opc
+        run: |
+          cargo tree -p bitefoundry-opc -e normal --locked --prefix none > opc-tree.txt
+          cat opc-tree.txt
+          if grep -E '^(ratatui|reqwest|axum|fontdb|ironcalc[a-z_]*) v' opc-tree.txt; then
+            echo "::error::bitefoundry-opc must stay pure OPC (no ratatui/reqwest/axum/fontdb/ironcalc)"
+            exit 1
+          fi
