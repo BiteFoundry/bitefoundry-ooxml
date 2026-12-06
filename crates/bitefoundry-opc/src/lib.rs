@@ -45,6 +45,18 @@ pub const DEFAULT_MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
 
 const SIGNATURE_PREFIX: &str = "_xmlsignatures/";
 const SIGNATURE_ORIGIN_SUFFIX: &str = "/digital-signature/origin";
+const SIGNATURE_SIG_SUFFIX: &str = "/digital-signature/signature";
+const SIGNATURE_CERT_SUFFIX: &str = "/digital-signature/certificate";
+
+/// Strips a leading UTF-8 BOM (`\xEF\xBB\xBF`) so `quick_xml` byte offsets can be mapped back
+/// to the original slice by adding the returned byte offset (`0` or `3`).
+pub fn strip_utf8_bom(bytes: &[u8]) -> (&[u8], usize) {
+    if let Some(rest) = bytes.strip_prefix(b"\xEF\xBB\xBF") {
+        (rest, 3)
+    } else {
+        (bytes, 0)
+    }
+}
 
 /// Limits applied while a package is opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +207,25 @@ impl OpcPackage {
         Ok(Self { bytes, zip, names })
     }
 
+    /// Creates a new checked OPC package in memory from `(part_name, bytes)` entries.
+    pub fn create(entries: &[(&str, &[u8])]) -> Result<Self, OpcError> {
+        let mut seen = HashSet::new();
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for &(name, bytes) in entries {
+            check_entry_name(name)?;
+            if !seen.insert(name.to_ascii_lowercase()) {
+                return Err(OpcError::DuplicatePart(name.into()));
+            }
+            if is_xml_part(name) {
+                reject_doctype(name, bytes)?;
+            }
+            writer.start_file(name, SimpleFileOptions::default())?;
+            writer.write_all(bytes)?;
+        }
+        let zip_bytes = writer.finish()?.into_inner();
+        Self::from_bytes(zip_bytes, OpcConfig::default())
+    }
+
     /// The original compressed package bytes.
     pub fn source_bytes(&self) -> &[u8] {
         &self.bytes
@@ -252,9 +283,12 @@ impl OpcPackage {
     /// The patched package as bytes: entries keep their order, untouched ones are raw-copied,
     /// replaced ones keep their compression method and timestamp, added ones are appended.
     ///
-    /// Refuses signed packages, `<!DOCTYPE>` in written XML parts, patches naming missing parts,
-    /// and added parts that are unsafe or already present.
+    /// Refuses signed packages (unless [`PackagePatch::strip_signatures`] is set), `<!DOCTYPE>`
+    /// in written XML parts, patches naming missing parts, and added parts that are unsafe or
+    /// already present.
     pub fn save_patched_to_bytes(&self, patch: &PackagePatch) -> Result<Vec<u8>, OpcError> {
+        let effective = self.effective_patch(patch)?;
+        let patch = effective.as_ref();
         self.check_patch(patch)?;
         let mut zip = self.zip.clone();
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -278,6 +312,110 @@ impl OpcPackage {
             writer.write_all(bytes)?;
         }
         Ok(writer.finish()?.into_inner())
+    }
+
+    fn effective_patch<'a>(
+        &self,
+        patch: &'a PackagePatch,
+    ) -> Result<Cow<'a, PackagePatch>, OpcError> {
+        if !patch.strip_signatures || self.is_digitally_signed()?.is_none() {
+            return Ok(Cow::Borrowed(patch));
+        }
+        let mut effective = patch.clone();
+        let mut sig_parts_lower: HashSet<String> = HashSet::new();
+        for name in &self.names {
+            if name.to_ascii_lowercase().starts_with(SIGNATURE_PREFIX) {
+                sig_parts_lower.insert(name.to_ascii_lowercase());
+            }
+        }
+
+        // Follow internal digital-signature origin -> signature -> certificate relationships.
+        let root_rels_part = rels_path_for("");
+        let mut queue: Vec<String> = Vec::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        if self.has_part(&root_rels_part) {
+            let root_rels_bytes = effective
+                .modified
+                .get(&root_rels_part)
+                .cloned()
+                .map_or_else(|| self.read_part(&root_rels_part), Ok)?;
+            let rels = parse_relationships(&root_rels_part, &root_rels_bytes)?;
+            for rel in rels {
+                if !is_external(&rel) && rel.rel_type.ends_with(SIGNATURE_ORIGIN_SUFFIX) {
+                    if let Ok(target) = resolve_rel_target("", &rel.target) {
+                        queue.push(target);
+                    }
+                }
+            }
+            if let Some(cleaned) = remove_elements_matching(
+                &root_rels_part,
+                &root_rels_bytes,
+                "Relationship",
+                "Type",
+                |v| v.ends_with(SIGNATURE_ORIGIN_SUFFIX),
+            )? {
+                effective.replace(root_rels_part.clone(), cleaned);
+            }
+        }
+
+        while let Some(part) = queue.pop() {
+            let lower = part.to_ascii_lowercase();
+            if !visited.insert(lower.clone()) {
+                continue;
+            }
+            sig_parts_lower.insert(lower);
+            let rels_part = rels_path_for(&part);
+            if let Some(actual_rels) = self.find_part_ci(&rels_part) {
+                sig_parts_lower.insert(actual_rels.to_ascii_lowercase());
+                let rels_bytes = self.read_part(actual_rels)?;
+                for rel in parse_relationships(actual_rels, &rels_bytes)? {
+                    if !is_external(&rel)
+                        && (rel.rel_type.ends_with(SIGNATURE_SIG_SUFFIX)
+                            || rel.rel_type.ends_with(SIGNATURE_CERT_SUFFIX)
+                            || rel.rel_type.ends_with(SIGNATURE_ORIGIN_SUFFIX))
+                    {
+                        if let Ok(target) = resolve_rel_target(&part, &rel.target) {
+                            queue.push(target);
+                        }
+                    }
+                }
+            }
+        }
+
+        for name in &self.names {
+            if sig_parts_lower.contains(&name.to_ascii_lowercase()) {
+                effective.remove(name.clone());
+            }
+        }
+
+        if self.has_part("[Content_Types].xml") {
+            let ct_bytes = effective
+                .modified
+                .get("[Content_Types].xml")
+                .cloned()
+                .map_or_else(|| self.read_part("[Content_Types].xml"), Ok)?;
+            if let Some(cleaned_ct) = remove_elements_matching(
+                "[Content_Types].xml",
+                &ct_bytes,
+                "Override",
+                "PartName",
+                |v| {
+                    let norm = v.trim_start_matches('/').to_ascii_lowercase();
+                    norm.starts_with(SIGNATURE_PREFIX) || sig_parts_lower.contains(&norm)
+                },
+            )? {
+                effective.replace("[Content_Types].xml", cleaned_ct);
+            }
+        }
+
+        Ok(Cow::Owned(effective))
+    }
+
+    fn find_part_ci(&self, name: &str) -> Option<&str> {
+        self.names
+            .iter()
+            .find(|n| n.eq_ignore_ascii_case(name))
+            .map(String::as_str)
     }
 
     /// Saves [`OpcPackage::save_patched_to_bytes`] to `dst`, which may be the file this package
@@ -306,8 +444,10 @@ impl OpcPackage {
     }
 
     fn check_patch(&self, patch: &PackagePatch) -> Result<(), OpcError> {
-        if let Some(why) = self.is_digitally_signed()? {
-            return Err(OpcError::DigitallySigned(why));
+        if !patch.strip_signatures {
+            if let Some(why) = self.is_digitally_signed()? {
+                return Err(OpcError::DigitallySigned(why));
+            }
         }
         for name in patch.modified.keys().chain(&patch.removed) {
             self.index_of(name)?;
@@ -338,6 +478,9 @@ pub struct PackagePatch {
     pub removed: BTreeSet<String>,
     /// New parts, appended after the existing entries.
     pub added: BTreeMap<String, Vec<u8>>,
+    /// When `true`, removes existing digital signatures (`_xmlsignatures/` and signature origin
+    /// relationships/parts/overrides) so the saved document is a valid unsigned package.
+    pub strip_signatures: bool,
 }
 
 impl PackagePatch {
@@ -360,6 +503,12 @@ impl PackagePatch {
     /// Adds a new part.
     pub fn add(&mut self, part: impl Into<String>, bytes: impl Into<Vec<u8>>) -> &mut Self {
         self.added.insert(part.into(), bytes.into());
+        self
+    }
+
+    /// Opts into stripping any digital signatures from the package on save.
+    pub fn strip_signatures(&mut self) -> &mut Self {
+        self.strip_signatures = true;
         self
     }
 }
@@ -486,12 +635,170 @@ pub fn remove_content_type_override(
     Ok(span.map(|span| cut(ct_xml, span)))
 }
 
+/// Result of [`ensure_content_type_default`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentTypeUpdate {
+    /// A matching `<Default>` with the same `ContentType` already exists.
+    Unchanged,
+    /// A new `<Default>` element was spliced into `[Content_Types].xml`.
+    Updated(Vec<u8>),
+    /// The extension already maps to a different `ContentType`; caller should add a per-part
+    /// [`ensure_content_type_override`] instead of altering the existing default.
+    Conflict { existing: String },
+}
+
+/// Splices a new `<Relationship Id="..." Type="..." Target="..."/>` right before `</Relationships>`
+/// (expanding a self-closing `<Relationships .../>` if needed).
+pub fn add_relationship(
+    rels_xml: &[u8],
+    id: &str,
+    rel_type: &str,
+    target: &str,
+) -> Result<Vec<u8>, OpcError> {
+    let snippet = format!(
+        r#"<Relationship Id="{}" Type="{}" Target="{}"/>"#,
+        xml_escape_attr(id),
+        xml_escape_attr(rel_type),
+        xml_escape_attr(target)
+    );
+    splice_into_root_element("relationships part", rels_xml, "Relationships", &snippet)
+}
+
+/// Ensures `[Content_Types].xml` has a `<Default Extension="..." ContentType="..."/>`.
+pub fn ensure_content_type_default(
+    ct_xml: &[u8],
+    extension: &str,
+    content_type: &str,
+) -> Result<ContentTypeUpdate, OpcError> {
+    let (slice, _) = strip_utf8_bom(ct_xml);
+    let mut reader = Reader::from_reader(slice);
+    loop {
+        match reader
+            .read_event()
+            .map_err(|err| xml_error("[Content_Types].xml", err))?
+        {
+            Event::DocType(_) => return Err(OpcError::DtdForbidden("[Content_Types].xml".into())),
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "Default" => {
+                let mut ext = None;
+                let mut ct = None;
+                for attr in e.attributes() {
+                    let attr = attr.map_err(|err| xml_error("[Content_Types].xml", err))?;
+                    match attr.key.local_name().as_ref() {
+                        "Extension" => ext = Some(attr_text("[Content_Types].xml", &attr)?),
+                        "ContentType" => ct = Some(attr_text("[Content_Types].xml", &attr)?),
+                        _ => {}
+                    }
+                }
+                if ext
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(extension))
+                {
+                    let existing = ct.unwrap_or_default();
+                    return Ok(if existing.eq_ignore_ascii_case(content_type) {
+                        ContentTypeUpdate::Unchanged
+                    } else {
+                        ContentTypeUpdate::Conflict { existing }
+                    });
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    let snippet = format!(
+        r#"<Default Extension="{}" ContentType="{}"/>"#,
+        xml_escape_attr(extension),
+        xml_escape_attr(content_type)
+    );
+    Ok(ContentTypeUpdate::Updated(splice_into_root_element(
+        "[Content_Types].xml",
+        ct_xml,
+        "Types",
+        &snippet,
+    )?))
+}
+
+/// Ensures `[Content_Types].xml` contains an `<Override PartName="/..." ContentType="..."/>`.
+/// Returns `Ok(None)` if an identical override is already present.
+pub fn ensure_content_type_override(
+    ct_xml: &[u8],
+    part_name: &str,
+    content_type: &str,
+) -> Result<Option<Vec<u8>>, OpcError> {
+    let part_name = format!("/{}", part_name.trim_start_matches('/'));
+    let (slice, _) = strip_utf8_bom(ct_xml);
+    let mut reader = Reader::from_reader(slice);
+    let mut has_match = false;
+    let mut same_ct = false;
+    loop {
+        match reader
+            .read_event()
+            .map_err(|err| xml_error("[Content_Types].xml", err))?
+        {
+            Event::DocType(_) => return Err(OpcError::DtdForbidden("[Content_Types].xml".into())),
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "Override" => {
+                let mut pn = None;
+                let mut ct = None;
+                for attr in e.attributes() {
+                    let attr = attr.map_err(|err| xml_error("[Content_Types].xml", err))?;
+                    match attr.key.local_name().as_ref() {
+                        "PartName" => pn = Some(attr_text("[Content_Types].xml", &attr)?),
+                        "ContentType" => ct = Some(attr_text("[Content_Types].xml", &attr)?),
+                        _ => {}
+                    }
+                }
+                if pn
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&part_name))
+                {
+                    has_match = true;
+                    same_ct = ct
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(content_type));
+                    break;
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if has_match && same_ct {
+        return Ok(None);
+    }
+    let base = if has_match {
+        remove_content_type_override(ct_xml, &part_name)?.unwrap_or_else(|| ct_xml.to_vec())
+    } else {
+        ct_xml.to_vec()
+    };
+    let snippet = format!(
+        r#"<Override PartName="{}" ContentType="{}"/>"#,
+        xml_escape_attr(&part_name),
+        xml_escape_attr(content_type)
+    );
+    Ok(Some(splice_into_root_element(
+        "[Content_Types].xml",
+        &base,
+        "Types",
+        &snippet,
+    )?))
+}
+
 /// Escapes `&`, `<`, `>` (and `\r`, so it survives parsing) for splicing into XML text content.
 pub fn xml_escape_text(s: &str) -> Cow<'_, str> {
     quick_xml::escape::partial_escape(s)
 }
 
-/// Byte span of the first empty-element `<local .../>` whose `attr` equals `value`.
+fn xml_escape_attr(s: &str) -> Cow<'_, str> {
+    quick_xml::escape::escape(s)
+}
+
+fn is_external(rel: &Relationship) -> bool {
+    rel.target_mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("External"))
+}
+
+/// Byte span of the first empty or paired `<local ...>` whose `attr` equals `value` (BOM-aware).
 fn find_element(
     part: &str,
     xml: &[u8],
@@ -499,23 +806,150 @@ fn find_element(
     attr: &str,
     value: &str,
 ) -> Result<Option<Range<usize>>, OpcError> {
-    let mut reader = Reader::from_reader(xml);
+    let spans = find_elements_matching(part, xml, local, attr, |v| v == value)?;
+    Ok(spans.into_iter().next())
+}
+
+fn remove_elements_matching(
+    part: &str,
+    xml: &[u8],
+    local: &str,
+    attr: &str,
+    pred: impl Fn(&str) -> bool,
+) -> Result<Option<Vec<u8>>, OpcError> {
+    let spans = find_elements_matching(part, xml, local, attr, pred)?;
+    if spans.is_empty() {
+        return Ok(None);
+    }
+    let mut out = xml.to_vec();
+    for span in spans.into_iter().rev() {
+        out.drain(span);
+    }
+    Ok(Some(out))
+}
+
+fn find_elements_matching(
+    part: &str,
+    xml: &[u8],
+    local: &str,
+    attr: &str,
+    pred: impl Fn(&str) -> bool,
+) -> Result<Vec<Range<usize>>, OpcError> {
+    let (slice, bom) = strip_utf8_bom(xml);
+    let mut reader = Reader::from_reader(slice);
+    let mut spans = Vec::new();
+    let mut active: Option<(usize, usize)> = None;
     loop {
-        let start = reader.buffer_position() as usize;
+        let start = bom + reader.buffer_position() as usize;
         match reader.read_event().map_err(|err| xml_error(part, err))? {
             Event::DocType(_) => return Err(OpcError::DtdForbidden(part.into())),
-            Event::Empty(e) if e.local_name().as_ref() == local => {
-                let found = e
-                    .try_get_attribute(attr)
-                    .map_err(|err| xml_error(part, err))?;
-                if found.map(|a| attr_text(part, &a)).transpose()?.as_deref() == Some(value) {
-                    return Ok(Some(start..reader.buffer_position() as usize));
+            Event::Empty(e) if active.is_none() && e.local_name().as_ref() == local => {
+                if element_attr_matches(part, &e, attr, &pred)? {
+                    spans.push(start..(bom + reader.buffer_position() as usize));
                 }
             }
-            Event::Eof => return Ok(None),
+            Event::Start(e) => {
+                if let Some((_, depth)) = &mut active {
+                    *depth += 1;
+                } else if e.local_name().as_ref() == local
+                    && element_attr_matches(part, &e, attr, &pred)?
+                {
+                    active = Some((start, 1));
+                }
+            }
+            Event::End(_) => {
+                if let Some((span_start, depth)) = &mut active {
+                    *depth -= 1;
+                    if *depth == 0 {
+                        spans.push(*span_start..(bom + reader.buffer_position() as usize));
+                        active = None;
+                    }
+                }
+            }
+            Event::Eof => return Ok(spans),
             _ => {}
         }
     }
+}
+
+fn element_attr_matches(
+    part: &str,
+    e: &quick_xml::events::BytesStart<'_>,
+    attr_local: &str,
+    pred: &impl Fn(&str) -> bool,
+) -> Result<bool, OpcError> {
+    for attr in e.attributes() {
+        let attr = attr.map_err(|err| xml_error(part, err))?;
+        if attr.key.local_name().as_ref() == attr_local {
+            return Ok(pred(&attr_text(part, &attr)?));
+        }
+    }
+    Ok(false)
+}
+
+fn splice_into_root_element(
+    part: &str,
+    xml: &[u8],
+    root_local: &str,
+    snippet: &str,
+) -> Result<Vec<u8>, OpcError> {
+    let (slice, bom) = strip_utf8_bom(xml);
+    let mut reader = Reader::from_reader(slice);
+    let mut depth = 0usize;
+    let mut root_end: Option<usize> = None;
+    let mut empty_root: Option<(Range<usize>, String)> = None;
+    loop {
+        let start = bom + reader.buffer_position() as usize;
+        match reader.read_event().map_err(|err| xml_error(part, err))? {
+            Event::DocType(_) => return Err(OpcError::DtdForbidden(part.into())),
+            Event::Empty(e) if depth == 0 && e.local_name().as_ref() == root_local => {
+                let qname = e.name().as_ref().to_string();
+                empty_root = Some((start..(bom + reader.buffer_position() as usize), qname));
+                break;
+            }
+            Event::Start(e) => {
+                if depth == 0 && e.local_name().as_ref() != root_local {
+                    return Err(xml_error(
+                        part,
+                        format!("expected <{root_local}> root element"),
+                    ));
+                }
+                depth += 1;
+            }
+            Event::End(_) => {
+                if depth == 1 {
+                    root_end = Some(start);
+                    break;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    if let Some((span, qname)) = empty_root {
+        let raw = &xml[span.start..span.end];
+        let trimmed = raw
+            .strip_suffix(b"/>")
+            .ok_or_else(|| xml_error(part, "malformed empty root tag"))?;
+        let mut out = Vec::with_capacity(xml.len() + snippet.len() + qname.len() + 8);
+        out.extend_from_slice(&xml[..span.start]);
+        out.extend_from_slice(trimmed);
+        out.push(b'>');
+        out.extend_from_slice(snippet.as_bytes());
+        out.extend_from_slice(b"</");
+        out.extend_from_slice(qname.as_bytes());
+        out.push(b'>');
+        out.extend_from_slice(&xml[span.end..]);
+        return Ok(out);
+    }
+    let pos = root_end.ok_or_else(|| xml_error(part, format!("missing </{root_local}>")))?;
+    let mut out = Vec::with_capacity(xml.len() + snippet.len());
+    out.extend_from_slice(&xml[..pos]);
+    out.extend_from_slice(snippet.as_bytes());
+    out.extend_from_slice(&xml[pos..]);
+    Ok(out)
 }
 
 /// An attribute value with entity references resolved.

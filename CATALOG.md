@@ -6,19 +6,19 @@
 
 | Crate | Version | Status | Purpose | Use When |
 |---|---|---|---|---|
-| `bitefoundry-opc` | `0.2.0` | Shipped | Lossless OPC ZIP packaging: validated open, part reads, multi-part patch save via `raw_copy_file`, `.rels` / `[Content_Types].xml` helpers, streaming unpack budget, traversal/duplicate/XXE/signature guards, ordinary-path atomic replace | Any crate or app that reads or edits `.xlsx` / `.xlsm` / `.docx` / `.pptx` packages |
-| `bitefoundry-xlsx` | `0.2.0` | Shipped | Lossless `.xlsx`/`.xlsm` reader, number/date formatting (`1900` serial-60 + `date1904`), surgical cell editor (SST-safe `inlineStr`, `calcChain` cleanup), optional `ironcalc =0.9.1` recalculation (`calc`), optional `serde`, optional `ratatui 0.30` virtualized `SpreadsheetGrid` (`tui`) | Any crate or app that reads, previews, or edits `.xlsx` / `.xlsm` workbooks |
-| `bitefoundry-docx` | `0.2.0` | Shipped | Lossless `.docx`/`.docm` reader, heading outline & semantic paths (`/body/p[N]`, nested `/tbl/tr/tc`), tracked changes (`w:ins`/`w:del`/`ParagraphMarkDelete`) & anchored comments, boundary-safe split-run `fill` with same-file overwrite refusal, optional `serde`, optional `ratatui 0.30` `DocViewer` (`tui`) | Any crate or app that reads, inspects redlines/comments, or fills `.docx` / `.docm` templates |
+| `bitefoundry-opc` | `0.3.0` | Shipped | Lossless OPC ZIP packaging: validated open & `OpcPackage::create`, part reads, multi-part patch save via `raw_copy_file`, BOM/paired-tag `.rels` & `[Content_Types].xml` helpers (`add_relationship`, `ensure_content_type_default`/`override`), opt-in full signature-graph stripping (`PackagePatch::strip_signatures`), streaming unpack budget, traversal/duplicate/XXE/signature guards, ordinary-path atomic replace | Any crate or app that reads, creates, or edits `.xlsx` / `.xlsm` / `.docx` / `.pptx` packages |
+| `bitefoundry-xlsx` | `0.3.0` | Shipped | Lossless `.xlsx`/`.xlsm` reader, number/date formatting (`1900` serial-60 + `date1904`), surgical cell editor (SST-safe `inlineStr`, `calcChain` cleanup), optional `ironcalc =0.9.1` recalculation (`calc`), optional `serde`, optional `ratatui 0.30` virtualized `SpreadsheetGrid` (`tui`) | Any crate or app that reads, previews, or edits `.xlsx` / `.xlsm` workbooks |
+| `bitefoundry-docx` | `0.3.0` | Shipped | Lossless `.docx`/`.docm` reader with `styles.xml` inheritance (`docDefaults` + `basedOn`), table grid/merge metadata, inline images, blank doc creation (`create_blank`), surgical paragraph/table/image batch edits (`apply_edits_*`), automatic paragraph-scoped Track Changes (Word-compliant sibling `<w:ins>`), boundary-safe split-run `fill`, optional `serde`, optional `ratatui 0.30` `DocViewer` (`tui`) | Any crate or app that reads, creates, edits, inspects redlines/comments, or fills `.docx` / `.docm` documents |
 | `bitefoundry-pptx` | — | Planned (Phase 3) | Slide/shape outline, lossless `set --text`, narrow PNG `render` | Not shipped — do not depend on it yet |
 
 ## `bitefoundry-opc` Public API
 
-- **Open & config** — `OpcPackage::{open, open_with_config, from_bytes}`, `OpcConfig { max_unpacked_bytes }`, `DEFAULT_MAX_UNPACKED_BYTES` (512 MiB).
-- **Read parts** — `entry_names`, `has_part`, `read_part`, `read_part_xml_utf8` (UTF-8 checked, DTD rejected).
-- **Patch & save** — `PackagePatch::{replace, remove, add}`, `OpcPackage::{save_patched, save_patched_to_bytes}`.
-- **Signatures** — `OpcPackage::is_digitally_signed` (`_xmlsignatures/` entries or a `_rels/.rels` `digital-signature/origin` relationship).
-- **Relationships** — `Relationship`, `rels_path_for`, `parse_relationships`, `resolve_rel_target`, `remove_relationship_by_target`.
-- **Content types & XML** — `remove_content_type_override`, `reject_doctype`, `xml_escape_text`.
+- **Open, create & config** — `OpcPackage::{open, open_with_config, from_bytes, create}`, `OpcConfig { max_unpacked_bytes }`, `DEFAULT_MAX_UNPACKED_BYTES` (512 MiB).
+- **Read parts** — `entry_names`, `has_part`, `read_part`, `read_part_xml_utf8` (UTF-8 checked, DTD rejected), `strip_utf8_bom`.
+- **Patch & save** — `PackagePatch::{replace, remove, add, strip_signatures}`, `OpcPackage::{save_patched, save_patched_to_bytes}`.
+- **Signatures** — `OpcPackage::is_digitally_signed` (`_xmlsignatures/` entries or a `_rels/.rels` `digital-signature/origin` relationship); default save refuses signed packages with `DigitallySigned`, while `PackagePatch::strip_signatures()` removes the full signature relationship graph cleanly.
+- **Relationships** — `Relationship`, `rels_path_for`, `parse_relationships`, `resolve_rel_target`, `add_relationship`, `remove_relationship_by_target`.
+- **Content types & XML** — `ContentTypeUpdate`, `ensure_content_type_default`, `ensure_content_type_override`, `remove_content_type_override`, `reject_doctype`, `xml_escape_text`.
 - **Errors** — `OpcError` (`Io`, `Zip`, `UnsafeEntryPath`, `DuplicatePart`, `UnpackedBudgetExceeded`, `DigitallySigned`, `DtdForbidden`, `PartNotFound`, `InvalidUtf8`, `Xml`).
 
 ## Guarantees
@@ -34,7 +34,7 @@
 
 | Crate | Cargo Features | Allowed Dependencies |
 |---|---|---|
-| `bitefoundry-opc` | — (none) | `zip` (`deflate-flate2-zlib-rs` only) + `quick-xml`. No TUI, HTTP, font, CLI, or formula-calc crates — enforced by the `opc-dep-hygiene` CI job (`ratatui`, `reqwest`, `axum`, `fontdb`, `ironcalc`). |
+| `bitefoundry-opc` | — (none) | `zip` (`deflate-flate2-zlib-rs` only) + `quick-xml`. No TUI, HTTP, font, image, CLI, or formula-calc crates — enforced by the `opc-dep-hygiene` CI job (`ratatui`, `reqwest`, `axum`, `fontdb`, `ironcalc`, `cosmic-text`, `image`). |
 | `bitefoundry-xlsx` | `calc`, `serde`, `tui` (default: none) | `bitefoundry-opc` + `quick-xml` by default. `ironcalc` / `ironcalc_base` `=0.9.1` only behind `calc` (IronCalc's `.xlsx` exporter is never used); `ratatui`/`unicode-width`/`bitefoundry-theme` only behind `tui`. |
 | `bitefoundry-docx` | `serde`, `tui` (default: none) | `bitefoundry-opc` + `quick-xml` by default. `serde` only behind `serde`; `ratatui`/`unicode-width`/`bitefoundry-theme` only behind `tui`. |
 | `bitefoundry-pptx` (planned) | `render`, `tui` | Free-only (`OFL` / `Apache-2.0` / `MIT`) fonts behind `render`; no bundled commercial fonts. |

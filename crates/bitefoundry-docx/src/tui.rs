@@ -284,6 +284,7 @@ impl DocViewer<'_> {
                     italic,
                     underline,
                     strike,
+                    ..
                 } => {
                     let mut style = base;
                     for (on, m) in [
@@ -303,6 +304,10 @@ impl DocViewer<'_> {
                 }
                 InlineSegment::Deleted { author, text, .. } => {
                     push(&mut cells, &redline('-', author, text), del, None)
+                }
+                InlineSegment::Image { name, rel_id, .. } => {
+                    let label = format!("[image: {}]", name.as_deref().unwrap_or(rel_id));
+                    push(&mut cells, &label, t.muted_style(), None);
                 }
                 InlineSegment::Tab => push(&mut cells, "    ", base, None),
                 InlineSegment::LineBreak => push(&mut cells, "\n", base, None),

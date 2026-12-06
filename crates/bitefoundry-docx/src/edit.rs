@@ -1,0 +1,1800 @@
+//! Surgical paragraph edits on the main part. Each edit re-scans the part as the previous edit
+//! left it, so paths always mean "the document right before this edit". A paragraph is rebuilt
+//! from its units in place: anchors, deletions, fields and other containers are copied raw where
+//! they stand, and only the text runs the edit touches are rewritten. A paragraph that already
+//! holds tracked changes gets its edit recorded as `<w:ins>` / `<w:del>`.
+//!
+//! Table edits work on the direct rows and cells of the addressed table only. Images go in as
+//! inline pictures: the media part, its relationship and its content type join the same patch.
+
+use crate::fill::{illegal_xml_char, track_fld};
+use crate::reader::{
+    attr, decode_ref, hex_color, is_opaque, load_styles, next, xml_err, xml_reader, Mark, Ns,
+    RunProps, Styles, Tracker,
+};
+use crate::types::{
+    DocEdit, DocTarget, DocxError, EditOptions, EditOutcome, ParagraphAlign, StyledRunInput,
+};
+use crate::DocxDocument;
+use bitefoundry_opc::{
+    add_relationship, ensure_content_type_default, ensure_content_type_override,
+    parse_relationships, rels_path_for, strip_utf8_bom, xml_escape_text, ContentTypeUpdate,
+    OpcPackage, PackagePatch,
+};
+use quick_xml::escape::escape;
+use quick_xml::events::{BytesStart, Event};
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(crate) fn apply_edits_bytes(
+    doc: &DocxDocument,
+    edits: &[DocEdit],
+    opts: &EditOptions,
+) -> Result<(Vec<u8>, EditOutcome), DocxError> {
+    let (patch, outcome) = build_patch(doc, edits, opts)?;
+    Ok((doc.package.save_patched_to_bytes(&patch)?, outcome))
+}
+
+/// `save_patched` builds the whole package in memory before it creates anything next to `dst`.
+pub(crate) fn apply_edits_save(
+    doc: &DocxDocument,
+    dst: &Path,
+    edits: &[DocEdit],
+    opts: &EditOptions,
+) -> Result<EditOutcome, DocxError> {
+    let (patch, outcome) = build_patch(doc, edits, opts)?;
+    doc.package.save_patched(dst, &patch)?;
+    Ok(outcome)
+}
+
+fn build_patch(
+    doc: &DocxDocument,
+    edits: &[DocEdit],
+    opts: &EditOptions,
+) -> Result<(PackagePatch, EditOutcome), DocxError> {
+    edits.iter().try_for_each(validate)?;
+    check_chars(&opts.author)?;
+    let part = doc.main_part.as_str();
+    let source = doc.package.read_part_xml_utf8(part)?;
+    // quick-xml drops a leading BOM silently: edit the text after it and put it back at the end.
+    let (_, bom) = strip_utf8_bom(source.as_bytes());
+    let mut xml = source[bom..].to_string();
+    let mut batch = Batch {
+        part,
+        bom,
+        styles: load_styles(&doc.package, part)?,
+        author: opts.author.clone(),
+        date: opts.timestamp_utc.clone().unwrap_or_else(now_utc),
+        next_id: max_id(&xml, part)? + 1,
+        outcome: EditOutcome::default(),
+        package: &doc.package,
+        rels: None,
+        types: None,
+        media: BTreeMap::new(),
+        next_docpr: None,
+    };
+    for edit in edits {
+        xml = batch.apply(&xml, edit)?;
+        batch.outcome.applied += 1;
+    }
+    let (mut patch, mut outcome) = (PackagePatch::default(), batch.outcome);
+    patch.replace(part, [&source.as_bytes()[..bom], xml.as_bytes()].concat());
+    match batch.rels {
+        Some((rels, true)) => patch.add(rels_path_for(part), rels),
+        Some((rels, false)) => patch.replace(rels_path_for(part), rels),
+        None => &mut patch,
+    };
+    if let Some(types) = batch.types {
+        patch.replace(CONTENT_TYPES, types);
+    }
+    patch.added.extend(batch.media);
+    if opts.strip_signatures && doc.outline.digitally_signed {
+        patch.strip_signatures();
+        outcome.signature_stripped = true;
+    }
+    Ok((patch, outcome))
+}
+
+fn invalid<T>(message: String) -> Result<T, DocxError> {
+    Err(DocxError::InvalidEdit(message))
+}
+
+fn check_chars(text: &str) -> Result<(), DocxError> {
+    match text.chars().find(illegal_xml_char) {
+        Some(c) => invalid(format!(
+            "character U+{:04X} is not allowed in XML 1.0",
+            c as u32
+        )),
+        None => Ok(()),
+    }
+}
+
+fn validate(edit: &DocEdit) -> Result<(), DocxError> {
+    let (runs, level) = match edit {
+        DocEdit::SetParagraph { runs, .. } => (runs, None),
+        DocEdit::InsertParagraphAfter {
+            runs,
+            heading_level,
+            ..
+        } => (runs, *heading_level),
+        DocEdit::InsertTable { rows, cols, .. } if *rows == 0 || *cols == 0 => {
+            return invalid(format!(
+                "a table needs rows and columns, not {rows} x {cols}"
+            ));
+        }
+        DocEdit::TableAddRow { cells, .. } => return cells.iter().try_for_each(|c| check_chars(c)),
+        DocEdit::InsertImage { alt_name, .. } => {
+            return check_chars(alt_name.as_deref().unwrap_or(""));
+        }
+        _ => return Ok(()),
+    };
+    if let Some(n) = level.filter(|n| !(1..=9).contains(n)) {
+        return invalid(format!("heading level {n} is not 1..=9"));
+    }
+    for run in runs {
+        check_chars(&run.text)?;
+        check_chars(run.font.as_deref().unwrap_or(""))?;
+        if let Some(c) = run.color.as_deref().filter(|c| hex_color(c).is_none()) {
+            return invalid(format!("color {c:?} is not 6 hex digits"));
+        }
+        if let Some(s) = run.font_size_half_pt.filter(|s| !(2..=3200).contains(s)) {
+            return invalid(format!("font size {s} half-points is not 2..=3200"));
+        }
+    }
+    Ok(())
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ` for the current time.
+fn now_utc() -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let secs = now.map_or(0, |d| d.as_secs());
+    // days since 1970-01-01 to a civil date (Howard Hinnant's `civil_from_days`)
+    let (z, rem) = (secs / 86_400 + 719_468, secs % 86_400);
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, (mp + 2) % 12 + 1);
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    let (h, m, s) = (rem / 3_600, rem % 3_600 / 60, rem % 60);
+    format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}Z")
+}
+
+/// Largest numeric `w:id` on revision and bookmark elements (they share one id space in Word).
+fn max_id(xml: &str, part: &str) -> Result<u64, DocxError> {
+    const OWNERS: [&str; 12] = [
+        "ins",
+        "del",
+        "moveFrom",
+        "moveTo",
+        "rPrChange",
+        "pPrChange",
+        "tblPrChange",
+        "trPrChange",
+        "tcPrChange",
+        "sectPrChange",
+        "bookmarkStart",
+        "bookmarkEnd",
+    ];
+    let (mut reader, mut max) = (xml_reader(xml), 0);
+    loop {
+        match next(&mut reader, part)? {
+            (Ns::W, Event::Start(e) | Event::Empty(e))
+                if OWNERS.contains(&e.local_name().as_ref()) =>
+            {
+                max = max.max(attr(&e, "id").and_then(|v| v.parse().ok()).unwrap_or(0));
+            }
+            (_, Event::Eof) => return Ok(max),
+            _ => {}
+        }
+    }
+}
+
+// ---- scanning ----
+
+/// A paragraph or table that has a semantic path.
+struct Block {
+    path: String,
+    para: bool,
+    span: Range<usize>,
+    /// complex-field depth before and after the block
+    fld: (usize, usize),
+}
+
+impl Block {
+    fn parent(&self) -> &str {
+        self.path.rsplit_once('/').map_or("", |(parent, _)| parent)
+    }
+}
+
+struct Scan {
+    blocks: Vec<Block>,
+    /// end of the `<w:body>` start tag
+    body: Option<usize>,
+    para: Option<Para>,
+}
+
+impl Scan {
+    fn index(&self, path: &str) -> Result<usize, DocxError> {
+        let found = self.blocks.iter().position(|b| b.path == path);
+        found.ok_or_else(|| DocxError::TargetNotFound(path.to_string()))
+    }
+
+    /// The nearest paragraphs before and after block `i` in the same body or cell.
+    fn siblings(&self, i: usize) -> (Option<&Block>, Option<&Block>) {
+        let parent = self.blocks[i].parent();
+        let sibling = |b: &&Block| b.para && b.parent() == parent;
+        (
+            self.blocks[..i].iter().rfind(sibling),
+            self.blocks[i + 1..].iter().find(sibling),
+        )
+    }
+}
+
+/// One child of a paragraph (or of a `<w:ins>` in it), in document order.
+struct Unit {
+    raw: Range<usize>,
+    /// index into `Para::wraps` when the unit sits in a `<w:ins>`
+    ins: Option<usize>,
+    /// the visible characters (indices into `Para::old`) it holds
+    chars: Range<usize>,
+    /// a plain text run that may be rewritten; `None` is copied raw and its text is locked
+    run: Option<Run>,
+    /// the boundary reported when an edit would cut into a locked unit
+    why: String,
+}
+
+#[derive(Default)]
+struct Run {
+    rpr: Range<usize>,
+    props: RunProps,
+    pieces: Vec<Piece>,
+}
+
+enum Piece {
+    /// visible character `Para::old[k]`; the span is its element when that must be kept as is
+    Ch(usize, Range<usize>),
+    /// a run child without text (`<w:commentReference>`, `<w:footnoteReference>`, ...)
+    Raw(Range<usize>),
+}
+
+/// The target paragraph, split into units.
+#[derive(Default)]
+struct Para {
+    depth: usize,
+    open: Range<usize>,
+    close: Range<usize>,
+    empty: bool,
+    ppr: Option<Range<usize>>,
+    in_ppr: bool,
+    jc: Option<Range<usize>>,
+    /// start of the first `<w:pPr>` child the schema orders after `<w:jc>`
+    after_jc: Option<usize>,
+    style: Option<String>,
+    revised: bool,
+    /// `<w:ins>` start tags with author and date
+    wraps: Vec<(Range<usize>, Option<String>, Option<String>)>,
+    wrap: Option<usize>,
+    units: Vec<Unit>,
+    /// depth of the open unit, and what its open direct child is (1 `<w:rPr>`, 2 raw piece)
+    cur: Option<usize>,
+    child: u8,
+    old: Vec<char>,
+    unit_of: Vec<usize>,
+    /// range markers: element name, id, span
+    markers: Vec<(String, String, Range<usize>)>,
+    names: Vec<String>,
+    hidden: Vec<usize>,
+    opaque: Option<usize>,
+    text: Option<usize>,
+    /// `<w:drawing>` elements as the reader counts them: not those inside an opaque container
+    drawings: Vec<Range<usize>>,
+}
+
+/// `<w:pPr>` children that must follow `<w:jc>`.
+const AFTER_JC: [&str; 9] = [
+    "textDirection",
+    "textAlignment",
+    "textboxTightWrap",
+    "outlineLvl",
+    "divId",
+    "cnfStyle",
+    "rPr",
+    "sectPr",
+    "pPrChange",
+];
+
+impl Para {
+    fn start(
+        &mut self,
+        ns: Ns,
+        e: &BytesStart,
+        empty: bool,
+        depth: usize,
+        span: Range<usize>,
+        fld: usize,
+    ) {
+        let local = e.local_name();
+        let local = if ns == Ns::W { local.as_ref() } else { "" };
+        let parent = self.names.last().map_or("", String::as_str).to_string();
+        if matches!(local, "ins" | "del" | "moveFrom" | "moveTo") {
+            self.revised = true;
+            if matches!(local, "del" | "moveFrom") && !matches!(parent.as_str(), "rPr" | "numPr") {
+                self.hidden.push(depth);
+            }
+        }
+        if self.opaque.is_none() && is_opaque(ns, e.local_name().as_ref()) {
+            self.opaque = Some(depth);
+            if local == "drawing" {
+                self.drawings.push(span.clone());
+            }
+        }
+        let marker =
+            matches!(local, "bookmarkStart" | "bookmarkEnd") || local.starts_with("commentRange");
+        if empty && marker {
+            let id = attr(e, "id").unwrap_or_default();
+            self.markers.push((local.to_string(), id, span.clone()));
+        }
+        let rel = depth - self.depth;
+        if let (Some(unit_depth), Some(unit)) = (self.cur, self.units.last_mut()) {
+            if local == "fldChar" {
+                (unit.run, unit.why) = (None, "<w:fldChar>".into());
+            }
+            let visible = parent == "r" && self.hidden.is_empty() && self.opaque.is_none();
+            let ch = match local {
+                "tab" if visible => Some('\t'),
+                "br" | "cr" if visible => Some('\n'),
+                _ => None,
+            };
+            if local == "t" && visible && !empty {
+                self.text = Some(depth);
+            }
+            if let Some(run) = unit.run.as_mut() {
+                match (depth - unit_depth, local) {
+                    (1, "rPr") => (run.rpr, self.child) = (span.clone(), 1),
+                    (1, "t" | "lastRenderedPageBreak") => self.child = 0,
+                    (1, _) if ch.is_none() => {
+                        run.pieces.push(Piece::Raw(span.clone()));
+                        self.child = 2;
+                    }
+                    (1, _) => self.child = 0,
+                    (2, _) if parent == "rPr" => run.props.apply(local, e),
+                    _ => {}
+                }
+            }
+            if let Some(c) = ch {
+                let keep = e.attributes().next().is_some();
+                self.ch(c, if keep { span } else { 0..0 }, depth);
+            }
+        } else if (rel, local) == (1, "pPr") {
+            (self.ppr, self.in_ppr) = (Some(span), true);
+        } else if (rel, local, empty) == (1, "ins", false) {
+            self.wrap = Some(self.wraps.len());
+            self.wraps.push((span, attr(e, "author"), attr(e, "date")));
+        } else if rel == 1 || (rel == 2 && self.wrap.is_some()) {
+            let run = (local == "r" && fld == 0).then(Run::default);
+            let why = if fld > 0 {
+                "<w:fldChar>".to_string()
+            } else {
+                format!("<{}>", e.name().as_ref())
+            };
+            let at = self.old.len();
+            self.units.push(Unit {
+                raw: span,
+                ins: self.wrap,
+                chars: at..at,
+                run,
+                why,
+            });
+            self.cur = Some(depth);
+        } else if rel == 2 && parent == "pPr" {
+            match local {
+                "pStyle" => self.style = attr(e, "val"),
+                "jc" if empty => self.jc = Some(span),
+                _ if AFTER_JC.contains(&local) => {
+                    self.after_jc.get_or_insert(span.start);
+                }
+                _ => {}
+            }
+        }
+        self.names.push(local.to_string());
+    }
+
+    /// Adds one visible character to the open unit; `at` is the depth of the element it came from.
+    fn ch(&mut self, c: char, raw: Range<usize>, at: usize) {
+        let (k, direct) = (self.old.len(), self.cur.is_some_and(|d| d + 1 == at));
+        let index = self.units.len().wrapping_sub(1);
+        let Some(unit) = self.units.last_mut() else {
+            return;
+        };
+        self.old.push(c);
+        self.unit_of.push(index);
+        unit.chars.end = k + 1;
+        match unit.run.as_mut() {
+            Some(run) if direct => run.pieces.push(Piece::Ch(k, raw)),
+            // text nested deeper in a run (ruby and the like) cannot be rebuilt
+            _ => unit.run = None,
+        }
+    }
+
+    fn chars(&mut self, text: &str) {
+        if let Some(depth) = self.text {
+            text.chars().for_each(|c| self.ch(c, 0..0, depth));
+        }
+    }
+
+    fn end(&mut self, depth: usize, span: Range<usize>) {
+        let name = self.names.pop();
+        self.hidden.pop_if(|d| *d == depth);
+        if self.opaque.take_if(|d| *d == depth).is_some() && name.as_deref() == Some("drawing") {
+            if let Some(drawing) = self.drawings.last_mut() {
+                drawing.end = span.end;
+            }
+        }
+        self.text.take_if(|d| *d == depth);
+        if let (Some(unit_depth), Some(unit)) = (self.cur, self.units.last_mut()) {
+            if depth == unit_depth {
+                (unit.raw.end, self.cur) = (span.end, None);
+            } else if let (true, Some(run)) = (depth == unit_depth + 1, unit.run.as_mut()) {
+                match (self.child, run.pieces.last_mut()) {
+                    (1, _) => run.rpr.end = span.end,
+                    (2, Some(Piece::Raw(raw))) => raw.end = span.end,
+                    _ => {}
+                }
+                self.child = 0;
+            }
+        } else if depth == self.depth {
+            self.close = span;
+        } else if depth == self.depth + 1 {
+            match (self.in_ppr, self.ppr.as_mut()) {
+                (true, Some(ppr)) => (ppr.end, self.in_ppr) = (span.end, false),
+                _ => self.wrap = None,
+            }
+        }
+    }
+
+    /// Raw `(end, start)` range markers whose partner is not in this paragraph.
+    fn unmatched(&self, xml: &str) -> (String, String) {
+        let pick = |start: bool| -> String {
+            let lone = |(name, id, _): &&(String, String, Range<usize>)| {
+                let family = name.trim_end_matches("Start").trim_end_matches("End");
+                let paired = |(other, other_id, _): &(String, String, Range<usize>)| {
+                    other != name && other.starts_with(family) && other_id == id
+                };
+                name.ends_with("Start") == start && !self.markers.iter().any(paired)
+            };
+            let raw = self.markers.iter().filter(lone);
+            raw.map(|m| &xml[m.2.clone()]).collect()
+        };
+        (pick(false), pick(true))
+    }
+
+    /// Where `markers` go to sit at the start (after `<w:pPr>`) or end of this paragraph.
+    fn inject(&self, xml: &str, at_start: bool, markers: &str) -> (Range<usize>, String) {
+        if self.empty {
+            let open = xml[self.open.clone()].trim_end_matches("/>");
+            return (self.open.clone(), format!("{open}>{markers}</w:p>"));
+        }
+        let at = match (at_start, &self.ppr) {
+            (true, Some(ppr)) => ppr.end,
+            (true, None) => self.open.end,
+            (false, _) => self.close.start,
+        };
+        (at..at, markers.to_string())
+    }
+}
+
+/// Indexes every paragraph and table of `xml`, and splits the paragraph at `target` into units.
+fn scan(xml: &str, part: &str, target: Option<&str>) -> Result<Scan, DocxError> {
+    let mut reader = xml_reader(xml);
+    let (mut tracker, mut fld, mut open) = (Tracker::default(), 0usize, Vec::new());
+    let (mut blocks, mut body, mut para, mut done) = (Vec::<Block>::new(), None, None, None);
+    loop {
+        let start = reader.buffer_position() as usize;
+        let (ns, event) = next(&mut reader, part)?;
+        let span = start..reader.buffer_position() as usize;
+        let closes = match &event {
+            Event::Start(e) | Event::Empty(e) => {
+                let empty = matches!(event, Event::Empty(_));
+                let local = e.local_name();
+                let local = local.as_ref();
+                if tracker.depth == 0 && e.name().as_ref() != "w:document" {
+                    return Err(xml_err(part, "edits need a <w:document> root element"));
+                }
+                track_fld(ns, local, e, &mut fld);
+                let mark = tracker.open(ns, local);
+                if (ns, local, body) == (Ns::W, "body", None) {
+                    body = Some(span.end);
+                }
+                let is_para = matches!(mark, Mark::Para(_));
+                if let Mark::Para(path) | Mark::Table(path) = mark {
+                    if is_para && target == Some(path.as_str()) {
+                        para = Some(Para {
+                            depth: tracker.depth,
+                            open: span.clone(),
+                            empty,
+                            ..Para::default()
+                        });
+                    }
+                    open.push(blocks.len());
+                    blocks.push(Block {
+                        path,
+                        para: is_para,
+                        span: span.clone(),
+                        fld: (fld, fld),
+                    });
+                } else if let Some(p) = para.as_mut() {
+                    p.start(ns, e, empty, tracker.depth, span.clone(), fld);
+                }
+                empty
+            }
+            Event::End(_) => true,
+            Event::Text(t) => {
+                if let Some(p) = para.as_mut() {
+                    p.chars(&t.xml10_content());
+                }
+                false
+            }
+            Event::CData(t) => {
+                if let Some(p) = para.as_mut() {
+                    p.chars(&t.xml10_content());
+                }
+                false
+            }
+            Event::GeneralRef(r) => {
+                if let Some(p) = para.as_mut() {
+                    p.chars(decode_ref(r, part)?.encode_utf8(&mut [0; 4]));
+                }
+                false
+            }
+            Event::Eof => break,
+            _ => false,
+        };
+        if closes {
+            let is_block = matches!(tracker.close(), Mark::ParaEnd | Mark::TableEnd);
+            if let Some(p) = para.as_mut() {
+                p.end(tracker.depth + 1, span.clone());
+            }
+            if let Some(i) = open.pop_if(|_| is_block) {
+                (blocks[i].span.end, blocks[i].fld.1) = (span.end, fld);
+                if blocks[i].para && para.is_some() {
+                    done = para.take();
+                }
+            }
+        }
+    }
+    Ok(Scan {
+        blocks,
+        body,
+        para: done,
+    })
+}
+
+// ---- applying ----
+
+struct Batch<'a> {
+    part: &'a str,
+    bom: usize,
+    styles: Styles,
+    author: String,
+    date: String,
+    next_id: u64,
+    outcome: EditOutcome,
+    package: &'a OpcPackage,
+    /// the main part's relationships once an image was added, and whether the part is new
+    rels: Option<(Vec<u8>, bool)>,
+    /// `[Content_Types].xml` once an image was added
+    types: Option<Vec<u8>>,
+    media: BTreeMap<String, Vec<u8>>,
+    next_docpr: Option<u64>,
+}
+
+fn canonical(path: &str) -> Result<String, DocxError> {
+    Ok(DocTarget::parse(path)?.to_path_string())
+}
+
+/// Applies `(range, replacement)` splices, none of which overlap.
+fn splice(xml: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
+    let mut out = xml.to_string();
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0.start));
+    for (range, text) in edits {
+        out.replace_range(range, &text);
+    }
+    out
+}
+
+fn jc(align: ParagraphAlign) -> String {
+    let val = match align {
+        ParagraphAlign::Left => "left",
+        ParagraphAlign::Center => "center",
+        ParagraphAlign::Right => "right",
+        ParagraphAlign::Justify => "both",
+    };
+    format!(r#"<w:jc w:val="{val}"/>"#)
+}
+
+/// `<w:r>` holding `text` in `<w:t>` / `<w:delText>` pieces, with `\n` as `<w:br/>` and `\t` as
+/// `<w:tab/>`.
+fn run_xml(rpr: &str, text: &str, tag: &str) -> String {
+    let mut out = format!("<w:r>{rpr}");
+    for piece in text.split_inclusive(['\n', '\t']) {
+        let plain = piece.trim_end_matches(['\n', '\t']);
+        if !plain.is_empty() {
+            let plain = xml_escape_text(plain);
+            out.push_str(&format!(
+                r#"<w:{tag} xml:space="preserve">{plain}</w:{tag}>"#
+            ));
+        }
+        match piece.chars().next_back() {
+            Some('\n') => out.push_str("<w:br/>"),
+            Some('\t') => out.push_str("<w:tab/>"),
+            _ => {}
+        }
+    }
+    out + "</w:r>"
+}
+
+/// The `<w:rPr>` that makes a run look like `run` in a paragraph whose style gives `base`: only
+/// what differs from `base` is written, in schema order.
+fn gen_rpr(run: &StyledRunInput, base: &RunProps) -> String {
+    let mut out = String::new();
+    let toggle = |out: &mut String, i: usize, on: bool, name: &str, yes: &str, no: &str| {
+        if on != base.flag(i) {
+            out.push_str(&format!("<w:{name}{}/>", if on { yes } else { no }));
+        }
+    };
+    let inherited = |f: &str| base.fonts.iter().all(|b| b.as_deref() == Some(f));
+    if let Some(font) = run.font.as_deref().filter(|f| !inherited(f)) {
+        let font = escape(font);
+        out.push_str(&format!(
+            r#"<w:rFonts w:ascii="{font}" w:hAnsi="{font}" w:eastAsia="{font}"/>"#
+        ));
+    }
+    toggle(&mut out, 0, run.bold, "b", "", r#" w:val="0""#);
+    toggle(&mut out, 1, run.italic, "i", "", r#" w:val="0""#);
+    toggle(&mut out, 3, run.strike, "strike", "", r#" w:val="0""#);
+    let color = run.color.as_deref().and_then(hex_color);
+    if let Some(color) = color.filter(|c| base.color() != Some(c.as_str())) {
+        out.push_str(&format!(r#"<w:color w:val="{color}"/>"#));
+    }
+    if let Some(size) = run.font_size_half_pt.filter(|s| base.size != Some(*s)) {
+        out.push_str(&format!(
+            r#"<w:sz w:val="{size}"/><w:szCs w:val="{size}"/>"#
+        ));
+    }
+    let (single, none) = (r#" w:val="single""#, r#" w:val="none""#);
+    toggle(&mut out, 2, run.underline, "u", single, none);
+    if out.is_empty() {
+        out
+    } else {
+        format!("<w:rPr>{out}</w:rPr>")
+    }
+}
+
+/// Whether `run` asks for a look other than `now`; an unset font, size or color asks for nothing.
+fn differs(now: &RunProps, run: &StyledRunInput) -> bool {
+    let flags = [run.bold, run.italic, run.underline, run.strike];
+    let color = run.color.as_deref().and_then(hex_color);
+    (0..4).any(|i| flags[i] != now.flag(i))
+        || run
+            .font
+            .as_ref()
+            .is_some_and(|f| !now.fonts.contains(&Some(f.clone())))
+        || run.font_size_half_pt.is_some_and(|s| now.size != Some(s))
+        || color.is_some_and(|c| now.color() != Some(c.as_str()))
+}
+
+/// Matched `(old, new)` character pairs of a longest common subsequence after trimming the common
+/// prefix and suffix. A locked character outweighs every editable one, so text that cannot be
+/// rewritten stays matched whenever the new text still contains it.
+fn diff(
+    old: &[char],
+    new: &[(char, usize)],
+    locked: impl Fn(usize) -> bool,
+) -> Vec<(usize, usize)> {
+    let same = |(a, b): &(&char, &(char, usize))| **a == b.0;
+    let pre = old.iter().zip(new).take_while(same).count();
+    let tails = old[pre..].iter().rev().zip(new[pre..].iter().rev());
+    let suf = tails.take_while(same).count();
+    let (a, b) = (&old[pre..old.len() - suf], &new[pre..new.len() - suf]);
+    let (w, heavy) = (b.len() + 1, (a.len().min(b.len()) + 1) as u32);
+    let weight = |i: usize| if locked(pre + i) { heavy } else { 1 };
+    let mut best = vec![0u32; (a.len() + 1) * w];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            let skip = best[(i + 1) * w + j].max(best[i * w + j + 1]);
+            let hit = (a[i] == b[j].0).then(|| best[(i + 1) * w + j + 1] + weight(i));
+            best[i * w + j] = skip.max(hit.unwrap_or(0));
+        }
+    }
+    let mut pairs: Vec<(usize, usize)> = (0..pre).map(|k| (k, k)).collect();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j].0 && best[i * w + j] == best[(i + 1) * w + j + 1] + weight(i) {
+            pairs.push((pre + i, pre + j));
+            (i, j) = (i + 1, j + 1);
+        } else if best[(i + 1) * w + j] >= best[i * w + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    pairs.extend((0..suf).map(|k| (old.len() - suf + k, new.len() - suf + k)));
+    pairs
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Text,
+    Ins,
+    Del,
+}
+
+/// Writes a paragraph's units, opening and closing `<w:ins>` wrappers as the units ask for them.
+struct Emit<'a, 'b> {
+    batch: &'a mut Batch<'b>,
+    xml: &'a str,
+    para: &'a Para,
+    out: String,
+    open: Option<usize>,
+    used: Vec<bool>,
+    /// text waiting to become one run: mode, wrapper, `<w:rPr>`, characters
+    pending: Option<(Mode, Option<usize>, String, String)>,
+}
+
+impl Emit<'_, '_> {
+    /// A fresh `<w:ins>` / `<w:del>` start tag; `by` is `(author, date)` when it is not ours.
+    fn revision(&mut self, name: &str, by: Option<(Option<&str>, Option<&str>)>) -> String {
+        let (author, date) = by.unwrap_or((Some(&self.batch.author), Some(&self.batch.date)));
+        let field = |name: &str, v: Option<&str>| {
+            v.map_or(String::new(), |v| format!(r#" w:{name}="{}""#, escape(v)))
+        };
+        let tag = format!(
+            r#"<w:{name} w:id="{}"{}{}>"#,
+            self.batch.next_id,
+            field("author", author),
+            field("date", date)
+        );
+        self.batch.next_id += 1;
+        self.batch.outcome.tracked_revisions_added += 1;
+        tag
+    }
+
+    /// Makes wrapper `want` the open one. A wrapper that was interrupted by a new insertion
+    /// continues as a sibling with its own id and the original author and date.
+    fn wrapper(&mut self, want: Option<usize>) {
+        if self.open == want {
+            return;
+        }
+        if self.open.is_some() {
+            self.out.push_str("</w:ins>");
+        }
+        if let Some(k) = want {
+            let para = self.para;
+            let (tag, author, date) = &para.wraps[k];
+            let tag = if std::mem::replace(&mut self.used[k], true) {
+                self.revision("ins", Some((author.as_deref(), date.as_deref())))
+            } else {
+                self.xml[tag.clone()].to_string()
+            };
+            self.out.push_str(&tag);
+        }
+        self.open = want;
+    }
+
+    fn raw(&mut self, wrap: Option<usize>, text: &str) {
+        self.flush();
+        self.wrapper(wrap);
+        self.out.push_str(text);
+    }
+
+    fn put(&mut self, mode: Mode, wrap: Option<usize>, rpr: &str, c: char) {
+        let same = |p: &(Mode, Option<usize>, String, String)| {
+            (p.0, p.1, p.2.as_str()) == (mode, wrap, rpr)
+        };
+        if !self.pending.as_ref().is_some_and(same) {
+            self.flush();
+        }
+        let fresh = || (mode, wrap, rpr.to_string(), String::new());
+        self.pending.get_or_insert_with(fresh).3.push(c);
+    }
+
+    fn flush(&mut self) {
+        let Some((mode, wrap, rpr, text)) = self.pending.take() else {
+            return;
+        };
+        self.wrapper(wrap);
+        let run = match mode {
+            Mode::Text => run_xml(&rpr, &text, "t"),
+            Mode::Ins => self.revision("ins", None) + &run_xml(&rpr, &text, "t") + "</w:ins>",
+            Mode::Del => self.revision("del", None) + &run_xml(&rpr, &text, "delText") + "</w:del>",
+        };
+        self.out.push_str(&run);
+    }
+}
+
+impl Batch<'_> {
+    fn crossing(&self, path: &str, token: String, at: usize, boundary: &str) -> DocxError {
+        DocxError::TokenCrossesBoundary {
+            token,
+            path: path.to_string(),
+            byte_offset: at + self.bom,
+            boundary: boundary.to_string(),
+        }
+    }
+
+    fn apply(&mut self, xml: &str, edit: &DocEdit) -> Result<String, DocxError> {
+        match edit {
+            DocEdit::SetParagraph {
+                path,
+                runs,
+                align,
+                preserve_base_style,
+            } => {
+                let path = canonical(path)?;
+                let found = scan(xml, self.part, Some(&path))?;
+                let span = found.blocks[found.index(&path)?].span.clone();
+                let para = found.para.ok_or(DocxError::TargetNotFound(path.clone()))?;
+                let new =
+                    self.set_paragraph(xml, &path, &para, runs, *align, *preserve_base_style)?;
+                Ok(splice(xml, vec![(span, new)]))
+            }
+            DocEdit::InsertParagraphAfter {
+                after_path,
+                runs,
+                heading_level,
+                align,
+            } => {
+                let found = scan(xml, self.part, None)?;
+                let (at, created, _) = self.insertion(&found, after_path, true)?;
+                let mut ppr = String::new();
+                if let Some(n) = heading_level {
+                    ppr.push_str(&format!(r#"<w:pStyle w:val="Heading{n}"/>"#));
+                }
+                ppr.extend(align.map(jc));
+                if let Some(n) = heading_level {
+                    ppr.push_str(&format!(r#"<w:outlineLvl w:val="{}"/>"#, n - 1));
+                }
+                if !ppr.is_empty() {
+                    ppr = format!("<w:pPr>{ppr}</w:pPr>");
+                }
+                let plain = RunProps::default();
+                let text = |r: &StyledRunInput| {
+                    let text = r.text.replace("\r\n", "\n");
+                    (!text.is_empty()).then(|| run_xml(&gen_rpr(r, &plain), &text, "t"))
+                };
+                let body: String = runs.iter().filter_map(text).collect();
+                self.outcome.created_paths.push(created);
+                Ok(splice(
+                    xml,
+                    vec![(at..at, format!("<w:p>{ppr}{body}</w:p>"))],
+                ))
+            }
+            DocEdit::DeleteParagraph { path } => {
+                let path = canonical(path)?;
+                let found = scan(xml, self.part, Some(&path))?;
+                let i = found.index(&path)?;
+                let (block, missing) = (&found.blocks[i], DocxError::TargetNotFound(path.clone()));
+                let para = found.para.as_ref().ok_or(missing)?;
+                if block.fld.0 > 0 || block.fld.1 != block.fld.0 {
+                    let token = para.old.iter().collect();
+                    return Err(self.crossing(&path, token, block.span.start, "<w:fldChar>"));
+                }
+                // range markers whose partner lives elsewhere move to a neighbouring paragraph
+                let (ends, starts) = para.unmatched(xml);
+                let (prev, next) = found.siblings(i);
+                let mut edits = vec![(block.span.clone(), String::new())];
+                if prev.is_none() && next.is_none() {
+                    edits[0].1 = match ends.len() + starts.len() {
+                        0 => "<w:p/>".to_string(),
+                        _ => format!("<w:p>{ends}{starts}</w:p>"),
+                    };
+                }
+                let only = |cond: bool, s: &str| if cond { s.to_string() } else { String::new() };
+                let to_prev = format!("{ends}{}", only(next.is_none(), &starts));
+                let to_next = format!("{}{starts}", only(prev.is_none(), &ends));
+                for (target, at_start, markers) in [(prev, false, to_prev), (next, true, to_next)] {
+                    if let Some(target) = target.filter(|_| !markers.is_empty()) {
+                        let host = scan(xml, self.part, Some(&target.path))?.para;
+                        edits.extend(host.map(|h| h.inject(xml, at_start, &markers)));
+                    }
+                }
+                Ok(splice(xml, edits))
+            }
+            DocEdit::InsertTable {
+                after_path,
+                rows,
+                cols,
+            } => {
+                let found = scan(xml, self.part, None)?;
+                let (at, created, ends_cell) = self.insertion(&found, after_path, false)?;
+                let widths = widths(PAGE_DXA, *cols);
+                let cell = |w: &u32| cell_xml(&format!("<w:tcPr>{}</w:tcPr>", tcw(*w)), "");
+                let cells: String = widths.iter().map(cell).collect();
+                let rows = format!("<w:tr>{cells}</w:tr>").repeat(*rows);
+                let edge = |side: &str| {
+                    format!(r#"<w:{side} w:val="single" w:sz="4" w:space="0" w:color="94A3B8"/>"#)
+                };
+                let borders: String = ["top", "left", "bottom", "right", "insideH", "insideV"]
+                    .into_iter()
+                    .map(edge)
+                    .collect();
+                // a cell has to end with a paragraph
+                let tail = if ends_cell { "<w:p/>" } else { "" };
+                let table = format!(
+                    r#"<w:tbl><w:tblPr><w:tblW w:w="{PAGE_DXA}" w:type="dxa"/><w:tblBorders>{borders}</w:tblBorders></w:tblPr>{}{rows}</w:tbl>{tail}"#,
+                    grid_xml(&widths)
+                );
+                self.outcome.created_paths.push(created);
+                Ok(splice(xml, vec![(at..at, table)]))
+            }
+            DocEdit::TableAddRow {
+                table_path,
+                at_row,
+                cells,
+            } => {
+                let path = canonical(table_path)?;
+                let table = scan_table(xml, self.part, &path)?;
+                let count = table.rows.len();
+                let at_row = at_row.unwrap_or(count + 1);
+                if count == 0 || !(1..=count + 1).contains(&at_row) {
+                    return invalid(format!("{path}: row {at_row} is not 1..={}", count + 1));
+                }
+                let template = &table.rows[at_row.saturating_sub(2)];
+                if cells.len() > template.cells.len() {
+                    return invalid(format!(
+                        "{path}: {} cell texts for a row of {} cells",
+                        cells.len(),
+                        template.cells.len()
+                    ));
+                }
+                let mut row = String::from("<w:tr>");
+                if !template.skips.is_empty() {
+                    let skips: String = template.skips.iter().map(|s| &xml[s.clone()]).collect();
+                    row.push_str(&format!("<w:trPr>{skips}</w:trPr>"));
+                }
+                for (i, cell) in template.cells.iter().enumerate() {
+                    let text = cells.get(i).map_or("", String::as_str);
+                    row.push_str(&cell_xml(&cell.props_xml(xml, None), text));
+                }
+                let at = match table.rows.get(at_row - 1) {
+                    Some(next) => next.span.start,
+                    None => table.rows[count - 1].span.end,
+                };
+                Ok(splice(xml, vec![(at..at, row + "</w:tr>")]))
+            }
+            DocEdit::TableDeleteRow { table_path, row } => {
+                let path = canonical(table_path)?;
+                let table = scan_table(xml, self.part, &path)?;
+                let count = table.rows.len();
+                if !(1..=count).contains(row) {
+                    return invalid(format!("{path}: row {row} is not 1..={count}"));
+                }
+                if count == 1 {
+                    return self.remove_table(xml, &path);
+                }
+                let gone = &table.rows[row - 1];
+                let mut edits = vec![(gone.span.clone(), String::new())];
+                // a vertical merge that started in this row now starts in the next one
+                let below = table.rows.get(*row).map(Row::columns).unwrap_or_default();
+                for (col, cell) in gone.columns() {
+                    let continues = |(c, heir): &&(usize, &Cell)| {
+                        *c == col && cell.v_merge == Some(true) && heir.v_merge == Some(false)
+                    };
+                    let heir = below.iter().find(continues);
+                    if let Some(old) = heir.and_then(|(_, heir)| heir.prop("vMerge")) {
+                        let restart = r#"<w:vMerge w:val="restart"/>"#.to_string();
+                        edits.push((old.clone(), restart));
+                    }
+                }
+                Ok(splice(xml, edits))
+            }
+            DocEdit::TableAddCol { table_path, at_col } => {
+                let path = canonical(table_path)?;
+                let table = scan_table(xml, self.part, &path)?;
+                let count = table.plain_columns(&path)?;
+                let at_col = at_col.unwrap_or(count + 1);
+                if !(1..=count + 1).contains(&at_col) {
+                    return invalid(format!("{path}: column {at_col} is not 1..={}", count + 1));
+                }
+                let widths = widths(table.width(), count + 1);
+                let mut edits = vec![table.set_grid(&widths)];
+                for row in &table.rows {
+                    for (c, cell) in row.cells.iter().enumerate() {
+                        let moved = if c + 1 < at_col { c } else { c + 1 };
+                        edits.push(cell.set_width(widths[moved]));
+                    }
+                    let neighbour = &row.cells[at_col.saturating_sub(2)];
+                    let tcpr = neighbour.props_xml(xml, Some(widths[at_col - 1]));
+                    let at = match row.cells.get(at_col - 1) {
+                        Some(next) => next.span.start,
+                        None => row.cells[count - 1].span.end,
+                    };
+                    edits.push((at..at, cell_xml(&tcpr, "")));
+                }
+                Ok(splice(xml, edits))
+            }
+            DocEdit::TableDeleteCol { table_path, col } => {
+                let path = canonical(table_path)?;
+                let table = scan_table(xml, self.part, &path)?;
+                let count = table.plain_columns(&path)?;
+                if !(1..=count).contains(col) {
+                    return invalid(format!("{path}: column {col} is not 1..={count}"));
+                }
+                if count == 1 {
+                    return self.remove_table(xml, &path);
+                }
+                let widths = widths(table.width(), count - 1);
+                let mut edits = vec![table.set_grid(&widths)];
+                for row in &table.rows {
+                    let mut left = widths.iter();
+                    for (c, cell) in row.cells.iter().enumerate() {
+                        if c + 1 == *col {
+                            edits.push((cell.span.clone(), String::new()));
+                        } else if let Some(width) = left.next() {
+                            edits.push(cell.set_width(*width));
+                        }
+                    }
+                }
+                Ok(splice(xml, edits))
+            }
+            DocEdit::InsertImage {
+                after_path,
+                image_bytes,
+                extension,
+                width_emu,
+                height_emu,
+                alt_name,
+            } => {
+                let ext = extension.trim_start_matches('.').to_ascii_lowercase();
+                let (w_px, h_px, mime) = image_size(image_bytes, &ext)?;
+                let (cx, cy) = image_extent(w_px, h_px, *width_emu, *height_emu)?;
+                let found = scan(xml, self.part, None)?;
+                let (at, created, _) = self.insertion(&found, after_path, true)?;
+                let id = match self.next_docpr {
+                    Some(id) => id,
+                    None => max_docpr(xml, self.part)?.saturating_add(1),
+                };
+                if id > 2_147_483_646 {
+                    return invalid("no wp:docPr id is left in this document".into());
+                }
+                self.next_docpr = Some(id + 1);
+                let (n, rel_id) = self.add_media(image_bytes, &ext, mime)?;
+                let default = format!("image{n}");
+                let name = escape(alt_name.as_deref().unwrap_or(&default));
+                let picture = format!(
+                    r#"<w:p><w:r><w:drawing><wp:inline xmlns:wp="{DML}/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="{id}" name="{name}" descr="{name}"/><a:graphic xmlns:a="{DML}/main"><a:graphicData uri="{DML}/picture"><pic:pic xmlns:pic="{DML}/picture"><pic:nvPicPr><pic:cNvPr id="0" name="{name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip xmlns:r="{REL}" r:embed="{rel_id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#
+                );
+                self.outcome.created_paths.push(created);
+                Ok(splice(xml, vec![(at..at, picture)]))
+            }
+            DocEdit::DeleteImage {
+                path,
+                drawing_index,
+            } => {
+                let path = canonical(path)?;
+                let found = scan(xml, self.part, Some(&path))?;
+                found.index(&path)?;
+                let para = found.para.ok_or(DocxError::TargetNotFound(path.clone()))?;
+                match para.drawings.get(*drawing_index) {
+                    Some(drawing) => Ok(splice(xml, vec![(drawing.clone(), String::new())])),
+                    None => invalid(format!(
+                        "{path}: drawing {drawing_index} of {} does not exist",
+                        para.drawings.len()
+                    )),
+                }
+            }
+        }
+    }
+
+    /// Where a new block goes (`None`: the start of the body, else right after `after_path`), the
+    /// path it gets, and whether it becomes the last block of a table cell.
+    fn insertion(
+        &self,
+        found: &Scan,
+        after_path: &Option<String>,
+        para: bool,
+    ) -> Result<(usize, String, bool), DocxError> {
+        let kind = if para { "p" } else { "tbl" };
+        let Some(path) = after_path else {
+            let body = found.body.ok_or(DocxError::TargetNotFound("/body".into()));
+            return Ok((body?, format!("/body/{kind}[1]"), false));
+        };
+        let i = found.index(&canonical(path)?)?;
+        let after = &found.blocks[i];
+        if after.fld.1 > 0 {
+            let at = after.span.end;
+            return Err(self.crossing(&after.path, String::new(), at, "<w:fldChar>"));
+        }
+        let parent = after.parent();
+        let sibling = |b: &&Block| b.para == para && b.parent() == parent;
+        let earlier = found.blocks[..=i].iter().filter(sibling).count();
+        let follows = |b: &Block| b.parent() == parent && b.span.start >= after.span.end;
+        let last = !found.blocks[i + 1..].iter().any(follows);
+        Ok((
+            after.span.end,
+            format!("{parent}/{kind}[{}]", earlier + 1),
+            last && parent != "/body",
+        ))
+    }
+
+    /// Cuts the table at `path` out; a body or cell it leaves without a paragraph gets an empty one.
+    fn remove_table(&self, xml: &str, path: &str) -> Result<String, DocxError> {
+        let found = scan(xml, self.part, None)?;
+        let i = found.index(path)?;
+        let filler = match found.siblings(i) {
+            (None, None) => "<w:p/>",
+            _ => "",
+        };
+        let span = found.blocks[i].span.clone();
+        Ok(splice(xml, vec![(span, filler.to_string())]))
+    }
+
+    /// Queues the image part with its relationship and content type; returns the `N` of
+    /// `media/imageN.ext` and the relationship id.
+    fn add_media(
+        &mut self,
+        bytes: &[u8],
+        ext: &str,
+        mime: &str,
+    ) -> Result<(usize, String), DocxError> {
+        let dir = match self.part.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/"),
+            None => String::new(),
+        };
+        let media = |n: usize| format!("{dir}media/image{n}.{ext}");
+        let taken =
+            |n: &usize| self.package.has_part(&media(*n)) || self.media.contains_key(&media(*n));
+        let n = (1..).find(|n| !taken(n)).unwrap_or_default();
+        let part = media(n);
+
+        let rels_part = rels_path_for(self.part);
+        let (rels, fresh) = match self.rels.take() {
+            Some(rels) => rels,
+            None if self.package.has_part(&rels_part) => {
+                (self.package.read_part(&rels_part)?, false)
+            }
+            None => (EMPTY_RELS.as_bytes().to_vec(), true),
+        };
+        let used = parse_relationships(&rels_part, &rels)?;
+        let free = |m: &usize| !used.iter().any(|r| r.id == format!("rId{m}"));
+        let rel_id = format!("rId{}", (1..).find(free).unwrap_or_default());
+        let target = format!("media/image{n}.{ext}");
+        let rels = add_relationship(&rels, &rel_id, &format!("{REL}/image"), &target)?;
+        self.rels = Some((rels, fresh));
+
+        let mut types = match self.types.take() {
+            Some(types) => types,
+            None => self.package.read_part(CONTENT_TYPES)?,
+        };
+        if fresh {
+            if let ContentTypeUpdate::Updated(new) =
+                ensure_content_type_default(&types, "rels", RELS_TYPE)?
+            {
+                types = new;
+            }
+        }
+        match ensure_content_type_default(&types, ext, mime)? {
+            ContentTypeUpdate::Unchanged => {}
+            ContentTypeUpdate::Updated(new) => types = new,
+            ContentTypeUpdate::Conflict { .. } => {
+                let part_name = format!("/{part}");
+                if let Some(new) = ensure_content_type_override(&types, &part_name, mime)? {
+                    types = new;
+                }
+            }
+        }
+        self.types = Some(types);
+        self.media.insert(part, bytes.to_vec());
+        Ok((n, rel_id))
+    }
+
+    fn set_paragraph(
+        &mut self,
+        xml: &str,
+        path: &str,
+        p: &Para,
+        runs: &[StyledRunInput],
+        align: Option<ParagraphAlign>,
+        preserve: bool,
+    ) -> Result<String, DocxError> {
+        let base = self.styles.para_props(p.style.as_deref());
+        let mut new: Vec<(char, usize)> = Vec::new();
+        for (r, run) in runs.iter().enumerate() {
+            new.extend(run.text.replace("\r\n", "\n").chars().map(|c| (c, r)));
+        }
+        let (old, n) = (&p.old, p.old.len());
+        let editable = |k: usize| k < n && p.units[p.unit_of[k]].run.is_some();
+        let crossing = |k: usize| {
+            let unit = &p.units[p.unit_of[k]];
+            let token = old[unit.chars.clone()].iter().collect();
+            self.crossing(path, token, unit.raw.start, &unit.why)
+        };
+
+        // What happens to every old character, and where each stretch of new text goes: before
+        // an old character (a replacement lands where the replaced text was) or after one.
+        let mut keep = vec![None; n];
+        let (mut before, mut after) = (vec![0..0; n + 1], vec![0..0; n]);
+        let (mut i0, mut j0) = (0, 0);
+        let pairs = diff(old, &new, |k| !editable(k));
+        for (i, j) in pairs.into_iter().chain([(n, new.len())]) {
+            if let Some(k) = (i0..i).find(|k| !editable(*k)) {
+                return Err(crossing(k));
+            }
+            if j0 < j {
+                if i0 < i || i0 == 0 || (!editable(i0 - 1) && editable(i0)) {
+                    before[i0] = j0..j;
+                } else if !editable(i0 - 1) && i0 < n && p.unit_of[i0] == p.unit_of[i0 - 1] {
+                    return Err(crossing(i0));
+                } else {
+                    after[i0 - 1] = j0..j;
+                }
+            }
+            if i < n {
+                keep[i] = Some(j);
+            }
+            (i0, j0) = (i + 1, j + 1);
+        }
+
+        let open = &xml[p.open.clone()];
+        let mut head = match p.empty {
+            true => format!("{}>", open.trim_end_matches("/>")),
+            false => open.to_string(),
+        };
+        match (&p.ppr, align.map(jc)) {
+            (None, None) => {}
+            (Some(ppr), None) => head.push_str(&xml[ppr.clone()]),
+            (None, Some(jc)) => head.push_str(&format!("<w:pPr>{jc}</w:pPr>")),
+            (Some(ppr), Some(jc)) => {
+                let raw = &xml[ppr.clone()];
+                let (cut, jc) = match (&p.jc, p.after_jc) {
+                    (Some(old), _) => (old.clone(), jc),
+                    (None, Some(at)) => (at..at, jc),
+                    (None, None) if raw.ends_with("/>") => {
+                        (ppr.clone(), format!("<w:pPr>{jc}</w:pPr>"))
+                    }
+                    (None, None) => {
+                        let at = ppr.start + raw.rfind("</").unwrap_or(raw.len());
+                        (at..at, jc)
+                    }
+                };
+                head.push_str(&xml[ppr.start..cut.start]);
+                head.push_str(&jc);
+                head.push_str(&xml[cut.end..ppr.end]);
+            }
+        }
+
+        let tracked = p.revised;
+        let mut emit = Emit {
+            batch: self,
+            xml,
+            para: p,
+            out: head,
+            open: None,
+            used: vec![false; p.wraps.len()],
+            pending: None,
+        };
+        // New text takes the `<w:rPr>` of the run it lands in when it asks for that run's look.
+        type Host<'h> = Option<(&'h dyn Fn(usize) -> bool, &'h str)>;
+        let insert = |emit: &mut Emit, range: &Range<usize>, host: Host| {
+            for &(c, r) in &new[range.clone()] {
+                let rpr = match host {
+                    Some((same_look, raw)) if same_look(r) => raw.to_string(),
+                    _ => gen_rpr(&runs[r], &base),
+                };
+                emit.put(if tracked { Mode::Ins } else { Mode::Text }, None, &rpr, c);
+            }
+        };
+        for unit in &p.units {
+            let (first, last) = (unit.chars.start, unit.chars.end.wrapping_sub(1));
+            let Some(run) = &unit.run else {
+                if !unit.chars.is_empty() {
+                    insert(&mut emit, &before[first], None);
+                }
+                emit.raw(unit.ins, &xml[unit.raw.clone()]);
+                if !unit.chars.is_empty() {
+                    insert(&mut emit, &after[last], None);
+                }
+                continue;
+            };
+            let (raw_rpr, now) = (&xml[run.rpr.clone()], run.props.clone().or(&base));
+            // Text inside an existing `<w:ins>` is read without its formatting, so with
+            // `preserve` its look is never taken to have changed.
+            let same_look = |r: usize| preserve && (unit.ins.is_some() || !differs(&now, &runs[r]));
+            let restyled = |j: usize| !same_look(new[j].1);
+            let untouched = |k: usize| {
+                keep[k].is_some_and(|j| !restyled(j)) && before[k].is_empty() && after[k].is_empty()
+            };
+            if unit.chars.clone().all(untouched) {
+                emit.raw(unit.ins, &xml[unit.raw.clone()]);
+                continue;
+            }
+            let host: Host = Some((&same_look, raw_rpr));
+            for piece in &run.pieces {
+                let (k, raw) = match piece {
+                    Piece::Raw(raw) => {
+                        let raw = format!("<w:r>{raw_rpr}{}</w:r>", &xml[raw.clone()]);
+                        emit.raw(unit.ins, &raw);
+                        continue;
+                    }
+                    Piece::Ch(k, raw) => (*k, raw),
+                };
+                insert(&mut emit, &before[k], host);
+                match keep[k] {
+                    Some(j) if restyled(j) => {
+                        let rpr = gen_rpr(&runs[new[j].1], &base);
+                        emit.put(Mode::Text, unit.ins, &rpr, old[k]);
+                    }
+                    Some(_) if !raw.is_empty() => {
+                        let raw = format!("<w:r>{raw_rpr}{}</w:r>", &xml[raw.clone()]);
+                        emit.raw(unit.ins, &raw);
+                    }
+                    Some(_) => emit.put(Mode::Text, unit.ins, raw_rpr, old[k]),
+                    None if tracked => emit.put(Mode::Del, unit.ins, raw_rpr, old[k]),
+                    None => {}
+                }
+                insert(&mut emit, &after[k], host);
+            }
+        }
+        if n == 0 {
+            insert(&mut emit, &before[0], None);
+        }
+        emit.flush();
+        emit.wrapper(None);
+        Ok(emit.out + "</w:p>")
+    }
+}
+
+// ---- tables ----
+
+/// Width of the text area of an A4 page with 2.54 cm margins.
+const PAGE_DXA: u32 = 9026;
+
+/// `<w:tcPr>` children that belong to one cell's position or history, not to its look.
+const NOT_CLONED: [&str; 7] = [
+    "cnfStyle",
+    "vMerge",
+    "hMerge",
+    "cellIns",
+    "cellDel",
+    "cellMerge",
+    "tcPrChange",
+];
+
+#[derive(Default)]
+struct Cell {
+    span: Range<usize>,
+    /// end of the `<w:tc>` start tag
+    open_end: usize,
+    /// `<w:tcPr>` and the end of its start tag
+    tcpr: Option<(Range<usize>, usize)>,
+    /// direct children of `<w:tcPr>`
+    props: Vec<(String, Range<usize>)>,
+    grid_span: usize,
+    /// `Some(true)` starts a vertical merge, `Some(false)` continues one
+    v_merge: Option<bool>,
+}
+
+impl Cell {
+    fn prop(&self, name: &str) -> Option<&Range<usize>> {
+        self.props.iter().find(|p| p.0 == name).map(|p| &p.1)
+    }
+
+    /// A `<w:tcPr>` with this cell's look (width, borders, shading, ...) for a new cell, `width`
+    /// replacing the width when given.
+    fn props_xml(&self, xml: &str, width: Option<u32>) -> String {
+        let skip = |name: &str| NOT_CLONED.contains(&name) || (width.is_some() && name == "tcW");
+        let kept = self.props.iter().filter(|p| !skip(&p.0));
+        let kept: String = kept.map(|p| &xml[p.1.clone()]).collect();
+        let width = width.map(tcw).unwrap_or_default();
+        if width.is_empty() && kept.is_empty() {
+            return String::new();
+        }
+        format!("<w:tcPr>{width}{kept}</w:tcPr>")
+    }
+
+    /// The splice that sets this cell's `<w:tcW>`.
+    fn set_width(&self, width: u32) -> (Range<usize>, String) {
+        let new = tcw(width);
+        match (self.prop("tcW"), &self.tcpr) {
+            (Some(old), _) => (old.clone(), new),
+            (None, None) => (
+                self.open_end..self.open_end,
+                format!("<w:tcPr>{new}</w:tcPr>"),
+            ),
+            (None, Some((tcpr, open_end))) if tcpr.end == *open_end => {
+                (tcpr.clone(), format!("<w:tcPr>{new}</w:tcPr>"))
+            }
+            (None, Some((_, open_end))) => {
+                let at = self.prop("cnfStyle").map_or(*open_end, |c| c.end);
+                (at..at, new)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Row {
+    span: Range<usize>,
+    grid_before: usize,
+    grid_after: usize,
+    /// raw `<w:gridBefore>`, `<w:gridAfter>`, `<w:wBefore>` and `<w:wAfter>`
+    skips: Vec<Range<usize>>,
+    cells: Vec<Cell>,
+}
+
+impl Row {
+    /// Each cell with the grid column it starts in.
+    fn columns(&self) -> Vec<(usize, &Cell)> {
+        let (mut col, mut out) = (self.grid_before, Vec::new());
+        for cell in &self.cells {
+            out.push((col, cell));
+            col += cell.grid_span;
+        }
+        out
+    }
+}
+
+/// The direct rows and cells of one table.
+#[derive(Default)]
+struct Table {
+    /// end of the `<w:tbl>` start tag
+    open_end: usize,
+    tblpr_end: Option<usize>,
+    grid: Option<Range<usize>>,
+    grid_sum: u32,
+    rows: Vec<Row>,
+}
+
+impl Table {
+    /// Takes an element that starts inside the table; `at` names its ancestors below the table.
+    fn start(&mut self, at: &[&str], name: &str, e: &BytesStart, span: Range<usize>) {
+        let number = || attr(e, "val").and_then(|v| v.parse::<usize>().ok());
+        match (at, name) {
+            ([], "tblGrid") => self.grid = Some(span.clone()),
+            ([], "tr") => self.rows.push(Row {
+                span: span.clone(),
+                ..Row::default()
+            }),
+            (["tblGrid"], "gridCol") => {
+                let width = attr(e, "w").and_then(|w| w.parse::<u32>().ok());
+                self.grid_sum = self.grid_sum.saturating_add(width.unwrap_or(0));
+            }
+            _ => {}
+        }
+        let Some(row) = self.rows.last_mut() else {
+            return;
+        };
+        match (at, name) {
+            (["tr"], "tc") => row.cells.push(Cell {
+                open_end: span.end,
+                span: span.clone(),
+                grid_span: 1,
+                ..Cell::default()
+            }),
+            (["tr", "trPr"], "gridBefore") => row.grid_before = number().unwrap_or(0),
+            (["tr", "trPr"], "gridAfter") => row.grid_after = number().unwrap_or(0),
+            _ => {}
+        }
+        if let (["tr", "trPr"], "gridBefore" | "gridAfter" | "wBefore" | "wAfter") = (at, name) {
+            row.skips.push(span.clone());
+        }
+        let Some(cell) = row.cells.last_mut() else {
+            return;
+        };
+        match (at, name) {
+            (["tr", "tc"], "tcPr") => cell.tcpr = Some((span.clone(), span.end)),
+            (["tr", "tc", "tcPr"], _) => {
+                match name {
+                    "gridSpan" => cell.grid_span = number().unwrap_or(1).max(1),
+                    "vMerge" => cell.v_merge = Some(attr(e, "val").as_deref() == Some("restart")),
+                    _ => {}
+                }
+                cell.props.push((name.to_string(), span));
+            }
+            _ => {}
+        }
+    }
+
+    /// Takes the end of an element [`Table::start`] saw.
+    fn end(&mut self, at: &[&str], name: &str, end: usize) {
+        match (at, name) {
+            ([], "tblPr") => self.tblpr_end = Some(end),
+            ([], "tblGrid") => self.grid = self.grid.take().map(|g| g.start..end),
+            _ => {}
+        }
+        let Some(row) = self.rows.last_mut() else {
+            return;
+        };
+        if (at, name) == (&[][..], "tr") {
+            row.span.end = end;
+        }
+        let Some(cell) = row.cells.last_mut() else {
+            return;
+        };
+        match (at, name) {
+            (["tr"], "tc") => cell.span.end = end,
+            (["tr", "tc"], "tcPr") => cell.tcpr = cell.tcpr.take().map(|(t, o)| (t.start..end, o)),
+            (["tr", "tc", "tcPr"], _) => {
+                if let Some(prop) = cell.props.last_mut() {
+                    prop.1.end = end;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The column count of a table without merged cells; column edits need exactly that.
+    fn plain_columns(&self, path: &str) -> Result<usize, DocxError> {
+        let unsupported = |detail: String| {
+            let path = path.to_string();
+            Err(DocxError::MergedTableUnsupported { path, detail })
+        };
+        let count = self.rows.first().map_or(0, |r| r.cells.len());
+        if count == 0 {
+            return invalid(format!("{path}: the table has no cells"));
+        }
+        for (r, row) in self.rows.iter().enumerate() {
+            let r = r + 1;
+            if row.grid_before > 0 || row.grid_after > 0 {
+                return unsupported(format!("row {r} skips grid columns"));
+            }
+            if let Some(c) = row.cells.iter().position(|c| c.grid_span > 1) {
+                return unsupported(format!("row {r} cell {} spans columns", c + 1));
+            }
+            if let Some(c) = row.cells.iter().position(|c| c.v_merge.is_some()) {
+                return unsupported(format!("row {r} cell {} is merged vertically", c + 1));
+            }
+            if row.cells.len() != count {
+                let cells = row.cells.len();
+                return unsupported(format!("row {r} has {cells} cells, row 1 has {count}"));
+            }
+        }
+        Ok(count)
+    }
+
+    /// The width columns share: what the grid adds up to, or the page when it says nothing.
+    fn width(&self) -> u32 {
+        match self.grid_sum {
+            0 => PAGE_DXA,
+            sum => sum,
+        }
+    }
+
+    /// The splice that makes `<w:tblGrid>` hold `widths`.
+    fn set_grid(&self, widths: &[u32]) -> (Range<usize>, String) {
+        let at = self.tblpr_end.unwrap_or(self.open_end);
+        (self.grid.clone().unwrap_or(at..at), grid_xml(widths))
+    }
+}
+
+/// Reads the table at `path`: its own rows, cells and their properties, never a nested table's.
+fn scan_table(xml: &str, part: &str, path: &str) -> Result<Table, DocxError> {
+    let (mut reader, mut tracker) = (xml_reader(xml), Tracker::default());
+    let (mut table, mut done) = (None::<(Table, usize)>, None);
+    let mut names: Vec<String> = Vec::new();
+    loop {
+        let start = reader.buffer_position() as usize;
+        let (ns, event) = next(&mut reader, part)?;
+        let span = start..reader.buffer_position() as usize;
+        let closes = match &event {
+            Event::Start(e) | Event::Empty(e) => {
+                let local = e.local_name();
+                let name = if ns == Ns::W { local.as_ref() } else { "" };
+                let mark = tracker.open(ns, local.as_ref());
+                if let Some((table, _)) = table.as_mut() {
+                    let at: Vec<&str> = names.iter().map(String::as_str).collect();
+                    table.start(&at, name, e, span.clone());
+                    names.push(name.to_string());
+                } else if matches!(mark, Mark::Table(found) if found == path) {
+                    let open_end = span.end;
+                    table = Some((
+                        Table {
+                            open_end,
+                            ..Table::default()
+                        },
+                        tracker.depth,
+                    ));
+                }
+                matches!(event, Event::Empty(_))
+            }
+            Event::End(_) => true,
+            Event::Eof => break,
+            _ => false,
+        };
+        if closes {
+            if table.as_ref().is_some_and(|t| t.1 == tracker.depth) {
+                done = table.take().map(|t| t.0);
+            } else if let (Some((table, _)), Some(name)) = (table.as_mut(), names.pop()) {
+                let at: Vec<&str> = names.iter().map(String::as_str).collect();
+                table.end(&at, &name, span.end);
+            }
+            tracker.close();
+        }
+    }
+    done.ok_or_else(|| DocxError::TargetNotFound(path.to_string()))
+}
+
+/// `n` column widths that add up to `total`; the last column takes the remainder.
+fn widths(total: u32, n: usize) -> Vec<u32> {
+    let count = u32::try_from(n).unwrap_or(u32::MAX).max(1);
+    let each = (total / count).max(1);
+    let mut widths = vec![each; n];
+    if let Some(last) = widths.last_mut() {
+        *last = total.saturating_sub(each.saturating_mul(count - 1)).max(1);
+    }
+    widths
+}
+
+fn grid_xml(widths: &[u32]) -> String {
+    let col = |w: &u32| format!(r#"<w:gridCol w:w="{w}"/>"#);
+    let cols: String = widths.iter().map(col).collect();
+    format!("<w:tblGrid>{cols}</w:tblGrid>")
+}
+
+fn tcw(width: u32) -> String {
+    format!(r#"<w:tcW w:w="{width}" w:type="dxa"/>"#)
+}
+
+/// `<w:tc>` holding one paragraph with `text` (`\t` as `<w:tab/>`, `\n` as `<w:br/>`).
+fn cell_xml(tcpr: &str, text: &str) -> String {
+    let text = text.replace("\r\n", "\n");
+    if text.is_empty() {
+        return format!("<w:tc>{tcpr}<w:p/></w:tc>");
+    }
+    format!("<w:tc>{tcpr}<w:p>{}</w:p></w:tc>", run_xml("", &text, "t"))
+}
+
+// ---- images ----
+
+const CONTENT_TYPES: &str = "[Content_Types].xml";
+const RELS_TYPE: &str = "application/vnd.openxmlformats-package.relationships+xml";
+const EMPTY_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#;
+const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const DML: &str = "http://schemas.openxmlformats.org/drawingml/2006";
+const EMU_PER_PX: u64 = 9525;
+/// Widest picture placed at its natural size (6.25 in).
+const MAX_NATURAL_EMU: u64 = 5_715_000;
+
+/// Largest `id` of any `<wp:docPr>` in the part, in or outside the body.
+fn max_docpr(xml: &str, part: &str) -> Result<u64, DocxError> {
+    let (mut reader, mut max) = (xml_reader(xml), 0);
+    loop {
+        match next(&mut reader, part)?.1 {
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "docPr" => {
+                max = max.max(attr(&e, "id").and_then(|v| v.parse().ok()).unwrap_or(0));
+            }
+            Event::Eof => return Ok(max),
+            _ => {}
+        }
+    }
+}
+
+/// The size in EMU a picture of `w_px` x `h_px` is shown at: as asked, with a missing side
+/// following the aspect ratio, or the 96 dpi natural size scaled down to fit the page width.
+fn image_extent(
+    w_px: u32,
+    h_px: u32,
+    width: Option<u64>,
+    height: Option<u64>,
+) -> Result<(u64, u64), DocxError> {
+    if width == Some(0) || height == Some(0) {
+        return invalid("an image width or height of 0 EMU".into());
+    }
+    let scale = |side: u64, num: u32, den: u32| {
+        let scaled = u128::from(side) * u128::from(num) / u128::from(den);
+        u64::try_from(scaled.max(1)).unwrap_or(u64::MAX)
+    };
+    let natural = (u64::from(w_px) * EMU_PER_PX, u64::from(h_px) * EMU_PER_PX);
+    Ok(match (width, height) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, scale(w, h_px, w_px)),
+        (None, Some(h)) => (scale(h, w_px, h_px), h),
+        (None, None) if natural.0 > MAX_NATURAL_EMU => {
+            (MAX_NATURAL_EMU, scale(MAX_NATURAL_EMU, h_px, w_px))
+        }
+        (None, None) => natural,
+    })
+}
+
+/// Pixel size and MIME type of an image, read from its header; `ext` (lowercase, no dot) has to
+/// name the format the bytes are in.
+fn image_size(bytes: &[u8], ext: &str) -> Result<(u32, u32, &'static str), DocxError> {
+    let bad = |what: &str| DocxError::InvalidImage(format!(".{ext}: {what}"));
+    let at = |range: Range<usize>| bytes.get(range).ok_or_else(|| bad("the header is cut off"));
+    let be16 = |i: usize| at(i..i + 2).map(|b| u32::from(u16::from_be_bytes([b[0], b[1]])));
+    let le16 = |i: usize| at(i..i + 2).map(|b| u32::from(u16::from_le_bytes([b[0], b[1]])));
+    let le24 = |i: usize| at(i..i + 3).map(|b| u32::from_le_bytes([b[0], b[1], b[2], 0]));
+    let be32 = |i: usize| at(i..i + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let le32 = |i: usize| at(i..i + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let wrong = || bad("the bytes are not in this format");
+    let (width, height, mime) = match ext {
+        "png" => {
+            if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return Err(wrong());
+            }
+            if at(12..16)? != b"IHDR" {
+                return Err(bad("no IHDR chunk"));
+            }
+            (be32(16)?, be32(20)?, "image/png")
+        }
+        "jpg" | "jpeg" => {
+            if !bytes.starts_with(b"\xFF\xD8") {
+                return Err(wrong());
+            }
+            let mut pos = 2;
+            loop {
+                if at(pos..pos + 1)?[0] != 0xFF {
+                    return Err(bad("no frame header before the image data"));
+                }
+                let marker = at(pos + 1..pos + 2)?[0];
+                match marker {
+                    // padding
+                    0xFF => pos += 1,
+                    // TEM, RSTn and SOI carry no length
+                    0x01 | 0xD0..=0xD8 => pos += 2,
+                    // SOFn, but not DHT, JPG or DAC: length, precision, height, width
+                    0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
+                        break (be16(pos + 7)?, be16(pos + 5)?, "image/jpeg");
+                    }
+                    0xD9 | 0xDA => return Err(bad("no frame header before the image data")),
+                    _ => {
+                        let length = be16(pos + 2)? as usize;
+                        if length < 2 {
+                            return Err(bad("a segment length below 2"));
+                        }
+                        pos += 2 + length;
+                    }
+                }
+            }
+        }
+        "bmp" => {
+            if !bytes.starts_with(b"BM") {
+                return Err(wrong());
+            }
+            match le32(14)? {
+                12 => (le16(18)?, le16(20)?, "image/bmp"),
+                // a negative height is a top-down bitmap; a negative width is nothing
+                40.. => {
+                    let width = u32::try_from(le32(18)?).unwrap_or(0);
+                    (width, le32(22)?.unsigned_abs(), "image/bmp")
+                }
+                size => return Err(bad(&format!("unknown DIB header size {size}"))),
+            }
+        }
+        "webp" => {
+            if !bytes.starts_with(b"RIFF") || at(8..12)? != b"WEBP" {
+                return Err(wrong());
+            }
+            let (width, height) = match at(12..16)? {
+                b"VP8 " => {
+                    if at(20..21)?[0] & 1 != 0 || at(23..26)? != b"\x9D\x01\x2A" {
+                        return Err(bad("the VP8 data does not start with a key frame"));
+                    }
+                    (le16(26)? & 0x3FFF, le16(28)? & 0x3FFF)
+                }
+                b"VP8L" => {
+                    if at(20..21)?[0] != 0x2F {
+                        return Err(bad("no VP8L signature"));
+                    }
+                    let bits = le32(21)? as u32;
+                    ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+                }
+                b"VP8X" => (le24(24)? + 1, le24(27)? + 1),
+                _ => return Err(bad("unknown WebP chunk")),
+            };
+            (width, height, "image/webp")
+        }
+        _ => {
+            return Err(DocxError::InvalidImage(format!(
+                "extension {ext:?} is not png, jpg, jpeg, bmp or webp"
+            )))
+        }
+    };
+    if width == 0 || height == 0 {
+        return Err(bad(&format!("the image is {width} x {height} pixels")));
+    }
+    Ok((width, height, mime))
+}
