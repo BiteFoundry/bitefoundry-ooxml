@@ -3,22 +3,32 @@
 //! optional `ratatui 0.30` viewer (`tui`).
 
 pub mod blank;
+pub mod comments;
+pub mod compare;
 pub mod edit;
 pub mod fill;
+pub mod markdown;
+pub mod numbering;
 pub mod reader;
+pub mod revisions;
+pub mod table_ops;
 pub mod types;
 
 #[cfg(feature = "tui")]
 pub mod tui;
 
+pub use bitefoundry_opc::OpcConfig;
+pub use table_ops::{resolve_table_footprints, CellFootprint};
 pub use types::{
-    BodyBlock, CommentItem, DocEdit, DocOutline, DocStats, DocTarget, DocxError, EditOptions,
-    EditOutcome, FillChange, FillOutcome, GetContent, HeadingItem, InlineSegment, ParagraphAlign,
-    ParagraphData, ParagraphIndent, ParagraphSpacing, RevisionItem, RevisionKind, StyledRunInput,
-    TableCellData, TableCellStep, TableData, TableRowData, VMerge, VertAlign,
+    BodyBlock, BorderSpec, CellBorders, CellVAlign, CommentItem, CompareOutcome, DiffEntry,
+    DiffKind, DocDiff, DocEdit, DocOutline, DocStats, DocTarget, DocxError, EditOptions,
+    EditOutcome, FillChange, FillOutcome, GetContent, HeadingItem, InlineSegment, ListKind,
+    ListMarker, ListSpec, ParagraphAlign, ParagraphData, ParagraphIndent, ParagraphSpacing,
+    PropChange, RevisionItem, RevisionKind, StyledRunInput, TableCellData, TableCellStep,
+    TableData, TableRowData, VMerge, VertAlign,
 };
 
-use bitefoundry_opc::{OpcConfig, OpcPackage};
+use bitefoundry_opc::OpcPackage;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -58,6 +68,11 @@ impl DocxDocument {
     /// Creates a minimal Word-compliant blank `.docx` document in memory.
     pub fn create_blank() -> Result<Self, DocxError> {
         blank::create_blank()
+    }
+
+    /// Original compressed `.docx` package bytes held in memory.
+    pub fn source_bytes(&self) -> &[u8] {
+        self.package.source_bytes()
     }
 
     /// Reads raw bytes of an internal OPC part (e.g. `"word/media/image1.png"`).
@@ -140,5 +155,37 @@ impl DocxDocument {
         opts: &EditOptions,
     ) -> Result<EditOutcome, DocxError> {
         edit::apply_edits_save(self, dst.as_ref(), edits, opts)
+    }
+
+    /// Renders `target` (`/body`, `/body/p[N]`, `/body/tbl[T]`, ...) as compact agent-friendly
+    /// annotated Markdown.
+    pub fn to_annotated_markdown(&self, target: &DocTarget) -> Result<String, DocxError> {
+        markdown::to_annotated_markdown(self, target)
+    }
+
+    /// Computes structural paragraph and table-cell differences from `self` (old) to `other` (new).
+    pub fn diff(&self, other: &DocxDocument) -> DocDiff {
+        compare::diff_documents(self, other)
+    }
+
+    /// Builds a Word-compatible redline `.docx` (in memory) comparing `self` (original) to
+    /// `revised`.
+    pub fn compare_bytes(
+        &self,
+        revised: &DocxDocument,
+        opts: &EditOptions,
+    ) -> Result<(Vec<u8>, CompareOutcome), DocxError> {
+        compare::compare_bytes(self, revised, opts)
+    }
+
+    /// Builds a Word-compatible redline `.docx` comparing `self` (original) to `revised` and
+    /// writes it atomically to `dst`, refusing to overwrite either input file in place.
+    pub fn compare_save(
+        &self,
+        revised: &DocxDocument,
+        dst: impl AsRef<Path>,
+        opts: &EditOptions,
+    ) -> Result<CompareOutcome, DocxError> {
+        compare::compare_save(self, revised, dst.as_ref(), opts)
     }
 }

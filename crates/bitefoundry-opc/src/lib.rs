@@ -664,6 +664,23 @@ pub fn add_relationship(
     splice_into_root_element("relationships part", rels_xml, "Relationships", &snippet)
 }
 
+/// Splices a new external `<Relationship Id="..." Type="..." Target="..." TargetMode="External"/>`
+/// right before `</Relationships>` (expanding a self-closing `<Relationships .../>` if needed).
+pub fn add_external_relationship(
+    rels_xml: &[u8],
+    id: &str,
+    rel_type: &str,
+    target_url: &str,
+) -> Result<Vec<u8>, OpcError> {
+    let snippet = format!(
+        r#"<Relationship Id="{}" Type="{}" Target="{}" TargetMode="External"/>"#,
+        xml_escape_attr(id),
+        xml_escape_attr(rel_type),
+        xml_escape_attr(target_url)
+    );
+    splice_into_root_element("relationships part", rels_xml, "Relationships", &snippet)
+}
+
 /// Ensures `[Content_Types].xml` has a `<Default Extension="..." ContentType="..."/>`.
 pub fn ensure_content_type_default(
     ct_xml: &[u8],

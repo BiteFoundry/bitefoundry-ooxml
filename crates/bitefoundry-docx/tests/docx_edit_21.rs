@@ -71,6 +71,7 @@ fn echo(p: &ParagraphData) -> Vec<StyledRunInput> {
             color,
             highlight,
             vert_align,
+            hyperlink,
         } => Some(StyledRunInput {
             text: text.clone(),
             bold: *bold,
@@ -82,6 +83,7 @@ fn echo(p: &ParagraphData) -> Vec<StyledRunInput> {
             color: color.clone(),
             highlight: highlight.clone(),
             vert_align: *vert_align,
+            hyperlink: hyperlink.clone(),
         }),
         _ => None,
     });
@@ -95,6 +97,8 @@ fn set(path: &str, runs: Vec<StyledRunInput>) -> DocEdit {
         align: None,
         spacing: None,
         indent: None,
+        page_break_before: None,
+        edit_hyperlinks: false,
         preserve_base_style: true,
     }
 }
@@ -263,6 +267,8 @@ fn run_and_paragraph_properties_are_written_in_schema_order_and_read_back() {
             align: Some(ParagraphAlign::Center),
             spacing: Some(sp.clone()),
             indent: Some(ind.clone()),
+            page_break_before: None,
+            edit_hyperlinks: false,
             preserve_base_style: false,
         },
         DocEdit::SetParagraph {
@@ -271,6 +277,8 @@ fn run_and_paragraph_properties_are_written_in_schema_order_and_read_back() {
             align: None,
             spacing: None,
             indent: Some(indent(None, None, None, Some(200))),
+            page_break_before: None,
+            edit_hyperlinks: false,
             preserve_base_style: false,
         },
         DocEdit::SetParagraph {
@@ -279,6 +287,8 @@ fn run_and_paragraph_properties_are_written_in_schema_order_and_read_back() {
             align: None,
             spacing: Some(spacing(Some(10), None, None, None)),
             indent: Some(indent(Some(2), None, None, None)),
+            page_break_before: None,
+            edit_hyperlinks: false,
             preserve_base_style: true,
         },
     ];
@@ -320,6 +330,8 @@ fn run_and_paragraph_properties_are_written_in_schema_order_and_read_back() {
             align: None,
             spacing: Some(ParagraphSpacing::default()),
             indent: None,
+            page_break_before: None,
+            edit_hyperlinks: false,
             preserve_base_style: true,
         },
         DocEdit::SetParagraph {
@@ -328,6 +340,8 @@ fn run_and_paragraph_properties_are_written_in_schema_order_and_read_back() {
             align: Some(ParagraphAlign::Right),
             spacing: None,
             indent: Some(ParagraphIndent::default()),
+            page_break_before: None,
+            edit_hyperlinks: false,
             preserve_base_style: true,
         },
     ];
@@ -370,6 +384,8 @@ fn formatting_only_edit_leaves_untouched_runs_and_anchors_as_they_are() {
         align: None,
         spacing: Some(spacing(None, Some(80), None, None)),
         indent: Some(indent(None, None, Some(400), None)),
+        page_break_before: None,
+        edit_hyperlinks: false,
         preserve_base_style: true,
     };
     let (xml, out, outcome) = apply(&doc, &[edit], false);
@@ -410,6 +426,8 @@ fn unknown_highlight_or_line_rule_is_refused_and_nothing_is_written() {
         align: None,
         spacing: Some(spacing(None, None, Some(240), Some(rule))),
         indent: None,
+        page_break_before: None,
+        edit_hyperlinks: false,
         preserve_base_style: true,
     };
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("docx_edit_21");

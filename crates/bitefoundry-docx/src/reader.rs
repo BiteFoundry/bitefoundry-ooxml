@@ -2,9 +2,10 @@
 //! `<w:body>` tree (paragraphs, tables, revisions, bookmarks, comment anchors) and comments.
 
 use crate::types::{
-    BodyBlock, CommentItem, DocOutline, DocStats, DocTarget, DocxError, GetContent, HeadingItem,
-    InlineSegment, ParagraphAlign, ParagraphData, ParagraphIndent, ParagraphSpacing, RevisionItem,
-    RevisionKind, TableCellData, TableData, TableRowData, VMerge, VertAlign,
+    BodyBlock, BorderSpec, CellBorders, CellVAlign, DocOutline, DocStats, DocTarget, DocxError,
+    GetContent, HeadingItem, InlineSegment, ParagraphAlign, ParagraphData, ParagraphIndent,
+    ParagraphSpacing, RevisionItem, RevisionKind, TableCellData, TableData, TableRowData, VMerge,
+    VertAlign,
 };
 use crate::DocxDocument;
 use bitefoundry_opc::{parse_relationships, rels_path_for, resolve_rel_target, OpcPackage};
@@ -30,18 +31,25 @@ pub(crate) fn load_document(
         )
     })?;
     let styles = load_styles(&package, &main_part)?;
+    let main_xml = package.read_part_xml_utf8(&main_part)?;
     let mut body = parse_body(
         &main_part,
-        &package.read_part_xml_utf8(&main_part)?,
+        &main_xml,
         &styles,
         internal_targets(&package, &main_part)?,
+        external_targets(&package, &main_part)?,
     )?;
-    let comments = match related_part(&package, &main_part, "/comments")? {
-        Some(part) => parse_comments(&part, &package.read_part_xml_utf8(&part)?, &body)?,
-        None => Vec::new(),
-    };
+    let comments = crate::comments::parse_comments_full(
+        &package,
+        &main_part,
+        &main_xml,
+        &body.range_anchor,
+        &body.ref_anchor,
+    )?;
 
-    let blocks = body.stack.pop().map(|b| b.1).unwrap_or_default();
+    let mut blocks = body.stack.pop().map(|b| b.1).unwrap_or_default();
+    let num_table = crate::numbering::parse_numbering(&package, &main_part)?;
+    crate::numbering::compute_list_markers(&mut blocks, &num_table, &body.raw_num_prs);
     let (mut headings, mut paragraph_count) = (Vec::new(), 0);
     visit(&blocks, &mut |p| {
         paragraph_count += 1;
@@ -170,7 +178,7 @@ fn visit(blocks: &[BodyBlock], f: &mut impl FnMut(&ParagraphData)) {
 }
 
 /// The internal relationship of `source` whose type ends with `type_suffix`, resolved to a part.
-fn related_part(
+pub(crate) fn related_part(
     package: &OpcPackage,
     source: &str,
     type_suffix: &str,
@@ -209,6 +217,27 @@ fn internal_targets(
     });
     Ok(internal
         .filter_map(|r| Some((r.id, resolve_rel_target(source, &r.target).ok()?)))
+        .collect())
+}
+
+/// Relationship id to raw target URL/path for every external relationship of `source`.
+fn external_targets(
+    package: &OpcPackage,
+    source: &str,
+) -> Result<HashMap<String, String>, DocxError> {
+    let rels_part = rels_path_for(source);
+    if !package.has_part(&rels_part) {
+        return Ok(HashMap::new());
+    }
+    let rels = parse_relationships(&rels_part, &package.read_part(&rels_part)?)?;
+    Ok(rels
+        .into_iter()
+        .filter(|r| {
+            r.target_mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("External"))
+        })
+        .map(|r| (r.id, r.target))
         .collect())
 }
 
@@ -558,6 +587,8 @@ struct StyleDef {
     name: Option<String>,
     based_on: Option<String>,
     outline: Option<u8>,
+    num_id: Option<i32>,
+    ilvl: Option<u8>,
     rpr: RunProps,
     ppr: ParaFmt,
 }
@@ -600,12 +631,33 @@ impl Styles {
         }
         fmt.or(&self.para_defaults)
     }
+
+    /// Numbering `(num_id, ilvl)` inherited from the paragraph style's `basedOn` chain.
+    pub(crate) fn para_num_pr(&self, id: Option<&str>) -> Option<(i32, u8)> {
+        let mut seen = HashSet::new();
+        let mut cur = id.or(self.default_para.as_deref());
+        let (mut num_id, mut ilvl) = (None, None);
+        while let Some(def) = cur
+            .filter(|s| seen.insert(*s))
+            .and_then(|s| self.map.get(s))
+        {
+            num_id = num_id.or(def.num_id);
+            ilvl = ilvl.or(def.ilvl);
+            if num_id.is_some() {
+                break;
+            }
+            cur = def.based_on.as_deref();
+        }
+        num_id
+            .filter(|&id| id != 0)
+            .map(|id| (id, ilvl.unwrap_or(0)))
+    }
 }
 
 fn parse_styles(part: &str, xml: &str) -> Result<Styles, DocxError> {
     let (mut reader, mut styles) = (xml_reader(xml), Styles::default());
     let mut current: Option<(String, StyleDef)> = None;
-    let (mut in_defaults, mut in_rpr, mut in_ppr) = (false, false, false);
+    let (mut in_defaults, mut in_rpr, mut in_ppr, mut in_num_pr) = (false, false, false, false);
     loop {
         let (ns, event) = next(&mut reader, part)?;
         let start = matches!(event, Event::Start(_));
@@ -617,6 +669,7 @@ fn parse_styles(part: &str, xml: &str) -> Result<Styles, DocxError> {
                     "docDefaults" => in_defaults = start,
                     "rPr" => in_rpr = start,
                     "pPr" => in_ppr = start,
+                    "numPr" if in_ppr => in_num_pr = start,
                     "style" if attr(&e, "type").as_deref() == Some("paragraph") => {
                         let id = attr(&e, "styleId").unwrap_or_default();
                         if attr(&e, "default").is_some_and(|v| v == "1" || v == "true") {
@@ -640,6 +693,12 @@ fn parse_styles(part: &str, xml: &str) -> Result<Styles, DocxError> {
                         "name" => def.name = attr(&e, "val"),
                         "basedOn" => def.based_on = attr(&e, "val"),
                         "outlineLvl" => def.outline = attr(&e, "val").and_then(|v| v.parse().ok()),
+                        "numId" if in_num_pr => {
+                            def.num_id = attr(&e, "val").and_then(|v| v.parse().ok());
+                        }
+                        "ilvl" if in_num_pr => {
+                            def.ilvl = attr(&e, "val").and_then(|v| v.parse().ok());
+                        }
                         _ if in_ppr => def.ppr.apply(local, &e),
                         _ => {}
                     }
@@ -651,7 +710,11 @@ fn parse_styles(part: &str, xml: &str) -> Result<Styles, DocxError> {
                 "style" => styles.map.extend(current.take()),
                 "docDefaults" => in_defaults = false,
                 "rPr" => in_rpr = false,
-                "pPr" => in_ppr = false,
+                "pPr" => {
+                    in_ppr = false;
+                    in_num_pr = false;
+                }
+                "numPr" => in_num_pr = false,
                 _ => {}
             },
             (_, Event::Eof) => return Ok(styles),
@@ -737,6 +800,11 @@ struct Para {
     outline: Option<u8>,
     /// direct spacing and indentation
     fmt: ParaFmt,
+    /// direct `<w:pPr><w:numPr>` values
+    direct_num_id: Option<i32>,
+    direct_ilvl: Option<u8>,
+    /// active `<w:hyperlink>` (depth, resolved URL or `#anchor`)
+    hyperlink: Option<(usize, String)>,
     /// direct formatting of the current run
     run: RunProps,
     /// formatting inherited from the paragraph style, resolved at the first text run
@@ -757,6 +825,8 @@ impl Para {
             align: ParagraphAlign::Left,
             spacing: None,
             indent: None,
+            list: None,
+            page_break_before: false,
             has_revisions: false,
             text: String::new(),
             segments: Vec::new(),
@@ -767,6 +837,9 @@ impl Para {
             data,
             outline: None,
             fmt: ParaFmt::default(),
+            direct_num_id: None,
+            direct_ilvl: None,
+            hyperlink: None,
             run: RunProps::default(),
             base: None,
             wraps: Vec::new(),
@@ -830,6 +903,7 @@ impl Para {
                     color: run.color().map(str::to_string),
                     highlight: run.highlight().map(str::to_string),
                     vert_align: run.vert_align.filter(|v| *v != VertAlign::Baseline),
+                    hyperlink: self.hyperlink.as_ref().map(|(_, u)| u.clone()),
                 }
             }
         };
@@ -841,6 +915,48 @@ impl Para {
 }
 
 #[derive(Default)]
+struct CellMeta {
+    grid_span: u16,
+    v_merge: Option<VMerge>,
+    shading: Option<String>,
+    v_align: Option<CellVAlign>,
+    borders: Option<CellBorders>,
+}
+
+fn parse_border(e: &BytesStart) -> Option<BorderSpec> {
+    let style = attr(e, "val")?;
+    let size_eighths_pt = attr(e, "sz").and_then(|v| v.parse().ok());
+    let color = attr(e, "color").and_then(|c| {
+        if c.eq_ignore_ascii_case("auto") {
+            Some("auto".to_string())
+        } else {
+            hex_color(&c)
+        }
+    });
+    Some(BorderSpec {
+        style,
+        size_eighths_pt,
+        color,
+    })
+}
+
+fn apply_border_edge(borders: &mut Option<CellBorders>, local: &str, e: &BytesStart) {
+    let Some(spec) = parse_border(e) else {
+        return;
+    };
+    let b = borders.get_or_insert_with(CellBorders::default);
+    match local {
+        "top" => b.top = Some(spec),
+        "bottom" => b.bottom = Some(spec),
+        "left" | "start" => b.left = Some(spec),
+        "right" | "end" => b.right = Some(spec),
+        "insideH" => b.inside_h = Some(spec),
+        "insideV" => b.inside_v = Some(spec),
+        _ => {}
+    }
+}
+
+#[derive(Default)]
 struct BodyWalk {
     tracker: Tracker,
     /// WML local names of open elements (`""` for other namespaces)
@@ -848,10 +964,14 @@ struct BodyWalk {
     /// open block containers: `/body`, then each open `<w:tc>`
     stack: Vec<(String, Vec<BodyBlock>)>,
     tables: Vec<TableData>,
-    /// `gridSpan` and `vMerge` of each open `<w:tc>`
-    cells: Vec<(u16, Option<VMerge>)>,
-    /// relationship id to part, for images
+    /// properties of each open `<w:tc>`
+    cells: Vec<CellMeta>,
+    /// relationship id to part, for images & internal links
     rels: HashMap<String, String>,
+    /// relationship id to external URL, for external hyperlinks
+    external_rels: HashMap<String, String>,
+    /// resolved `(num_id, ilvl)` per paragraph path
+    raw_num_prs: HashMap<String, (i32, u8)>,
     para: Option<Para>,
     revisions: Vec<RevisionItem>,
     range_anchor: HashMap<String, String>,
@@ -863,11 +983,13 @@ fn parse_body(
     xml: &str,
     styles: &Styles,
     rels: HashMap<String, String>,
+    external_rels: HashMap<String, String>,
 ) -> Result<BodyWalk, DocxError> {
     let mut reader = xml_reader(xml);
     let mut walk = BodyWalk {
         stack: vec![("/body".into(), Vec::new())],
         rels,
+        external_rels,
         ..BodyWalk::default()
     };
     let mut root = false;
@@ -996,6 +1118,14 @@ impl BodyWalk {
                     p.data.spacing =
                         Some(fmt.spacing).filter(|s| *s != ParagraphSpacing::default());
                     p.data.indent = Some(fmt.indent).filter(|i| *i != ParagraphIndent::default());
+                    let resolved_num = match p.direct_num_id {
+                        Some(0) => None,
+                        Some(id) => Some((id, p.direct_ilvl.unwrap_or(0))),
+                        None => styles.para_num_pr(p.data.style.as_deref()),
+                    };
+                    if let Some((num_id, ilvl)) = resolved_num {
+                        self.raw_num_prs.insert(p.data.path.clone(), (num_id, ilvl));
+                    }
                     self.push(BodyBlock::Paragraph(p.data));
                 }
             }
@@ -1003,25 +1133,39 @@ impl BodyWalk {
                 path,
                 rows: Vec::new(),
                 grid_cols_dxa: Vec::new(),
+                style: None,
+                borders: None,
             }),
             Mark::Row => {
                 if let Some(t) = self.tables.last_mut() {
-                    t.rows.push(TableRowData { cells: Vec::new() });
+                    t.rows.push(TableRowData {
+                        cells: Vec::new(),
+                        grid_before: 0,
+                    });
                 }
             }
             Mark::Cell(path) => {
                 self.stack.push((path, Vec::new()));
-                self.cells.push((1, None));
+                self.cells.push(CellMeta {
+                    grid_span: 1,
+                    ..CellMeta::default()
+                });
             }
             Mark::CellEnd => {
                 let row = self.tables.last_mut().and_then(|t| t.rows.last_mut());
-                let (grid_span, v_merge) = self.cells.pop().unwrap_or((1, None));
+                let meta = self.cells.pop().unwrap_or(CellMeta {
+                    grid_span: 1,
+                    ..CellMeta::default()
+                });
                 if let (Some((path, blocks)), Some(row)) = (self.stack.pop(), row) {
                     row.cells.push(TableCellData {
                         path,
                         blocks,
-                        grid_span,
-                        v_merge,
+                        grid_span: meta.grid_span,
+                        v_merge: meta.v_merge,
+                        shading: meta.shading,
+                        v_align: meta.v_align,
+                        borders: meta.borders,
                     });
                 }
             }
@@ -1048,30 +1192,78 @@ impl BodyWalk {
             return;
         }
         let owned_by = |kind: &str| self.tracker.top_is(kind, depth - 2);
+        let owned_by_3 = |kind: &str| depth >= 3 && self.tracker.top_is(kind, depth - 3);
+        let grand = if n >= 3 {
+            self.names[n - 3].as_str()
+        } else {
+            ""
+        };
         match (
+            grand,
             self.names[n - 2].as_str(),
             self.names[n - 1].as_str(),
             local,
         ) {
-            ("tbl", "tblGrid", "gridCol") if owned_by("tbl") => {
+            (_, "tbl", "tblGrid", "gridCol") if owned_by("tbl") => {
                 let width = attr(e, "w").and_then(|w| w.parse().ok()).unwrap_or(0);
                 if let Some(table) = self.tables.last_mut() {
                     table.grid_cols_dxa.push(width);
                 }
             }
-            ("tc", "tcPr", "gridSpan") if owned_by("tc") => {
-                let span = attr(e, "val").and_then(|v| v.parse::<u16>().ok());
-                if let Some(cell) = self.cells.last_mut() {
-                    cell.0 = span.unwrap_or(1).max(1);
+            (_, "tbl", "tblPr", "tblStyle") if owned_by("tbl") => {
+                if let Some(table) = self.tables.last_mut() {
+                    table.style = attr(e, "val");
                 }
             }
-            ("tc", "tcPr", "vMerge") if owned_by("tc") => {
+            ("tbl", "tblPr", "tblBorders", edge) if owned_by_3("tbl") => {
+                if let Some(table) = self.tables.last_mut() {
+                    apply_border_edge(&mut table.borders, edge, e);
+                }
+            }
+            (_, "tr", "trPr", "gridBefore") if owned_by("tr") => {
+                let n = attr(e, "val")
+                    .and_then(|v| v.parse::<u16>().ok())
+                    .unwrap_or(0);
+                if let Some(row) = self.tables.last_mut().and_then(|t| t.rows.last_mut()) {
+                    row.grid_before = n;
+                }
+            }
+            (_, "tc", "tcPr", "gridSpan") if owned_by("tc") => {
+                let span = attr(e, "val").and_then(|v| v.parse::<u16>().ok());
+                if let Some(cell) = self.cells.last_mut() {
+                    cell.grid_span = span.unwrap_or(1).max(1);
+                }
+            }
+            (_, "tc", "tcPr", "vMerge") if owned_by("tc") => {
                 let merge = match attr(e, "val").as_deref() {
                     Some("restart") => VMerge::Restart,
                     _ => VMerge::Continue,
                 };
                 if let Some(cell) = self.cells.last_mut() {
-                    cell.1 = Some(merge);
+                    cell.v_merge = Some(merge);
+                }
+            }
+            (_, "tc", "tcPr", "shd") if owned_by("tc") => {
+                if let Some(fill) = attr(e, "fill").and_then(|f| hex_color(&f)) {
+                    if let Some(cell) = self.cells.last_mut() {
+                        cell.shading = Some(fill);
+                    }
+                }
+            }
+            (_, "tc", "tcPr", "vAlign") if owned_by("tc") => {
+                let v_align = match attr(e, "val").as_deref() {
+                    Some("top") => Some(CellVAlign::Top),
+                    Some("center") => Some(CellVAlign::Center),
+                    Some("bottom") => Some(CellVAlign::Bottom),
+                    _ => None,
+                };
+                if let (Some(va), Some(cell)) = (v_align, self.cells.last_mut()) {
+                    cell.v_align = Some(va);
+                }
+            }
+            ("tc", "tcPr", "tcBorders", edge) if owned_by_3("tc") => {
+                if let Some(cell) = self.cells.last_mut() {
+                    apply_border_edge(&mut cell.borders, edge, e);
                 }
             }
             _ => {}
@@ -1125,10 +1317,38 @@ impl BodyWalk {
                 p.outline = attr(e, "val").and_then(|v| v.parse().ok());
             }
             "spacing" | "ind" if (parent, grand) == ("pPr", "p") => p.fmt.apply(local, e),
+            "pageBreakBefore" if (parent, grand) == ("pPr", "p") => {
+                p.data.page_break_before =
+                    attr(e, "val").is_none_or(|v| !matches!(v.as_str(), "0" | "false" | "off"));
+            }
+            "numId" if (parent, grand) == ("numPr", "pPr") => {
+                p.direct_num_id = attr(e, "val").and_then(|v| v.parse().ok());
+            }
+            "ilvl" if (parent, grand) == ("numPr", "pPr") => {
+                p.direct_ilvl = attr(e, "val").and_then(|v| v.parse().ok());
+            }
             "del" if (parent, grand) == ("rPr", "pPr") => {
                 let kind = RevisionKind::ParagraphMarkDelete;
                 self.revisions
                     .push(Wrap::new(e, depth, true).item(kind, &p.data.path, "¶"));
+            }
+            "ins" if (parent, grand) == ("rPr", "pPr") => {
+                let kind = RevisionKind::ParagraphMarkInsert;
+                self.revisions
+                    .push(Wrap::new(e, depth, false).item(kind, &p.data.path, "¶"));
+            }
+            "hyperlink" => {
+                let target = attr(e, "id")
+                    .and_then(|id| {
+                        self.external_rels
+                            .get(&id)
+                            .or_else(|| self.rels.get(&id))
+                            .cloned()
+                    })
+                    .or_else(|| attr(e, "anchor").map(|a| format!("#{a}")));
+                if let Some(url) = target {
+                    p.hyperlink = Some((depth, url));
+                }
             }
             "r" => p.run = RunProps::default(),
             "rFonts" | "sz" | "color" | "b" | "i" | "u" | "strike" | "dstrike" | "highlight"
@@ -1154,6 +1374,11 @@ impl BodyWalk {
                 p.buf = Some((depth, local == "delText", String::new()))
             }
             "tab" if parent == "r" => p.inline(InlineSegment::Tab, '\t'),
+            "br" if parent == "r" && attr(e, "type").as_deref() == Some("page") => {
+                if !p.deleted() {
+                    p.data.segments.push(InlineSegment::PageBreak);
+                }
+            }
             "br" | "cr" if parent == "r" => p.inline(InlineSegment::LineBreak, '\n'),
             "bookmarkStart" => p.data.bookmark_names.extend(attr(e, "name")),
             "commentRangeStart" | "commentReference" => {
@@ -1181,6 +1406,7 @@ impl BodyWalk {
                 p.flush(&mut self.revisions, styles);
             }
             p.wraps.pop_if(|w| w.depth == depth);
+            p.hyperlink.take_if(|(d, _)| *d == depth);
         }
         let mark = self.tracker.close();
         self.mark(mark, styles);
@@ -1189,53 +1415,6 @@ impl BodyWalk {
     fn text(&mut self, s: &str) {
         if let Some((_, _, buf)) = self.para.as_mut().and_then(|p| p.buf.as_mut()) {
             buf.push_str(s);
-        }
-    }
-}
-
-// ---- comments ----
-
-fn parse_comments(part: &str, xml: &str, body: &BodyWalk) -> Result<Vec<CommentItem>, DocxError> {
-    let (mut reader, mut comments) = (xml_reader(xml), Vec::<CommentItem>::new());
-    let (mut in_text, mut paragraphs) = (false, 0);
-    loop {
-        let (ns, event) = next(&mut reader, part)?;
-        let comment = comments.last_mut();
-        match (&event, comment) {
-            (Event::Start(e) | Event::Empty(e), comment) if ns == Ns::W => {
-                match e.local_name().as_ref() {
-                    "comment" => {
-                        let id = attr(e, "id").unwrap_or_default();
-                        let anchor = body
-                            .range_anchor
-                            .get(&id)
-                            .or_else(|| body.ref_anchor.get(&id));
-                        comments.push(CommentItem {
-                            anchor_path: anchor.cloned(),
-                            author: attr(e, "author"),
-                            date: attr(e, "date"),
-                            initials: attr(e, "initials"),
-                            text: String::new(),
-                            id,
-                        });
-                        paragraphs = 0;
-                    }
-                    "p" => {
-                        if let Some(c) = comment.filter(|_| paragraphs > 0) {
-                            c.text.push('\n');
-                        }
-                        paragraphs += 1;
-                    }
-                    "t" => in_text = matches!(event, Event::Start(_)),
-                    _ => {}
-                }
-            }
-            (Event::End(e), _) if ns == Ns::W && e.local_name().as_ref() == "t" => in_text = false,
-            (Event::Text(t), Some(c)) if in_text => c.text.push_str(&t.xml10_content()),
-            (Event::CData(t), Some(c)) if in_text => c.text.push_str(&t.xml10_content()),
-            (Event::GeneralRef(r), Some(c)) if in_text => c.text.push(decode_ref(r, part)?),
-            (Event::Eof, _) => return Ok(comments),
-            _ => {}
         }
     }
 }

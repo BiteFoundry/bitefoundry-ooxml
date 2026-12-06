@@ -99,6 +99,7 @@ fn echo(p: &ParagraphData) -> Vec<StyledRunInput> {
             color,
             highlight,
             vert_align,
+            hyperlink,
         } => Some(StyledRunInput {
             text: text.clone(),
             bold: *bold,
@@ -110,6 +111,7 @@ fn echo(p: &ParagraphData) -> Vec<StyledRunInput> {
             color: color.clone(),
             highlight: highlight.clone(),
             vert_align: *vert_align,
+            hyperlink: hyperlink.clone(),
         }),
         _ => None,
     });
@@ -130,6 +132,8 @@ fn set(path: &str, runs: Vec<StyledRunInput>) -> DocEdit {
         align: None,
         spacing: None,
         indent: None,
+        page_break_before: None,
+        edit_hyperlinks: false,
         preserve_base_style: true,
     }
 }
@@ -280,6 +284,7 @@ fn styles_inherit_through_based_on_and_explicit_off_overrides() {
             color: Some("FF0000".into()),
             highlight: None,
             vert_align: None,
+            hyperlink: None,
         },
         "Child -> Base -> Loop (cycle stops) -> docDefaults"
     );
@@ -296,6 +301,7 @@ fn styles_inherit_through_based_on_and_explicit_off_overrides() {
             color: None,
             highlight: None,
             vert_align: None,
+            hyperlink: None,
         },
         "direct formatting wins; auto color is no color"
     );
@@ -328,6 +334,8 @@ fn blank_document_opens_edits_saves_and_reopens() {
             align: Some(ParagraphAlign::Center),
             spacing: None,
             indent: None,
+            page_break_before: None,
+            edit_hyperlinks: false,
             preserve_base_style: false,
         },
         DocEdit::InsertParagraphAfter {
@@ -464,6 +472,8 @@ fn formatting_only_edit_restyles_runs_without_touching_text_or_parts() {
         align: Some(ParagraphAlign::Justify),
         spacing: None,
         indent: None,
+        page_break_before: None,
+        edit_hyperlinks: false,
         preserve_base_style: true,
     };
     let (_, xml, out) = apply(&doc, &[edit]);
@@ -480,6 +490,8 @@ fn formatting_only_edit_restyles_runs_without_touching_text_or_parts() {
         align: None,
         spacing: None,
         indent: None,
+        page_break_before: None,
+        edit_hyperlinks: false,
         preserve_base_style: false,
     };
     let (_, xml, out) = apply(&doc, &[edit]);
@@ -499,6 +511,8 @@ fn jc_is_replaced_or_placed_in_schema_order() {
         align: Some(ParagraphAlign::Center),
         spacing: None,
         indent: None,
+        page_break_before: None,
+        edit_hyperlinks: false,
         preserve_base_style: true,
     };
     let (_, xml, _) = apply(&doc, &[center(1), center(2), center(3), center(4)]);
@@ -540,7 +554,9 @@ fn editing_inside_an_insertion_splits_it_into_sibling_insertions() {
     let p2 = para(&out, P2);
     assert_eq!(p2.text, "지급 기한은 1X5일 이내입니다.");
     assert_eq!(p2.comment_ids, ["30"]);
-    assert_eq!(out.comments(), doc.comments());
+    let mut expected_comments = doc.comments().to_vec();
+    expected_comments[0].quoted_text = Some("지급 기한은 1X5일".to_string());
+    assert_eq!(out.comments(), expected_comments.as_slice());
     let inserted: Vec<_> = p2
         .segments
         .iter()
