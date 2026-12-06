@@ -97,6 +97,8 @@ fn echo(p: &ParagraphData) -> Vec<StyledRunInput> {
             font,
             font_size_half_pt,
             color,
+            highlight,
+            vert_align,
         } => Some(StyledRunInput {
             text: text.clone(),
             bold: *bold,
@@ -106,6 +108,8 @@ fn echo(p: &ParagraphData) -> Vec<StyledRunInput> {
             font: font.clone(),
             font_size_half_pt: *font_size_half_pt,
             color: color.clone(),
+            highlight: highlight.clone(),
+            vert_align: *vert_align,
         }),
         _ => None,
     });
@@ -124,6 +128,8 @@ fn set(path: &str, runs: Vec<StyledRunInput>) -> DocEdit {
         path: path.to_string(),
         runs,
         align: None,
+        spacing: None,
+        indent: None,
         preserve_base_style: true,
     }
 }
@@ -148,6 +154,7 @@ fn opts() -> EditOptions {
         author: "박편집".to_string(),
         timestamp_utc: Some("2026-12-06T00:00:00Z".to_string()),
         strip_signatures: false,
+        track_all_changes: false,
     }
 }
 
@@ -271,6 +278,8 @@ fn styles_inherit_through_based_on_and_explicit_off_overrides() {
             font: Some("Georgia".into()),
             font_size_half_pt: Some(30),
             color: Some("FF0000".into()),
+            highlight: None,
+            vert_align: None,
         },
         "Child -> Base -> Loop (cycle stops) -> docDefaults"
     );
@@ -285,6 +294,8 @@ fn styles_inherit_through_based_on_and_explicit_off_overrides() {
             font: Some("Batang".into()),
             font_size_half_pt: Some(44),
             color: None,
+            highlight: None,
+            vert_align: None,
         },
         "direct formatting wins; auto color is no color"
     );
@@ -315,6 +326,8 @@ fn blank_document_opens_edits_saves_and_reopens() {
                 ..run("제목")
             }],
             align: Some(ParagraphAlign::Center),
+            spacing: None,
+            indent: None,
             preserve_base_style: false,
         },
         DocEdit::InsertParagraphAfter {
@@ -449,6 +462,8 @@ fn formatting_only_edit_restyles_runs_without_touching_text_or_parts() {
         path: "/body/p[1]".into(),
         runs: echo(&before),
         align: Some(ParagraphAlign::Justify),
+        spacing: None,
+        indent: None,
         preserve_base_style: true,
     };
     let (_, xml, out) = apply(&doc, &[edit]);
@@ -463,6 +478,8 @@ fn formatting_only_edit_restyles_runs_without_touching_text_or_parts() {
         path: "/body/p[1]".into(),
         runs: vec![run(&before.text)],
         align: None,
+        spacing: None,
+        indent: None,
         preserve_base_style: false,
     };
     let (_, xml, out) = apply(&doc, &[edit]);
@@ -480,6 +497,8 @@ fn jc_is_replaced_or_placed_in_schema_order() {
         path: format!("/body/p[{n}]"),
         runs: vec![run("a")],
         align: Some(ParagraphAlign::Center),
+        spacing: None,
+        indent: None,
         preserve_base_style: true,
     };
     let (_, xml, _) = apply(&doc, &[center(1), center(2), center(3), center(4)]);

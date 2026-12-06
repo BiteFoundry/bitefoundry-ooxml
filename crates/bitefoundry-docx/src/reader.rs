@@ -2,9 +2,9 @@
 //! `<w:body>` tree (paragraphs, tables, revisions, bookmarks, comment anchors) and comments.
 
 use crate::types::{
-    BodyBlock, CommentItem, DocOutline, DocTarget, DocxError, GetContent, HeadingItem,
-    InlineSegment, ParagraphAlign, ParagraphData, RevisionItem, RevisionKind, TableCellData,
-    TableData, TableRowData, VMerge,
+    BodyBlock, CommentItem, DocOutline, DocStats, DocTarget, DocxError, GetContent, HeadingItem,
+    InlineSegment, ParagraphAlign, ParagraphData, ParagraphIndent, ParagraphSpacing, RevisionItem,
+    RevisionKind, TableCellData, TableData, TableRowData, VMerge, VertAlign,
 };
 use crate::DocxDocument;
 use bitefoundry_opc::{parse_relationships, rels_path_for, resolve_rel_target, OpcPackage};
@@ -120,6 +120,40 @@ fn find(blocks: &[BodyBlock], path: &str) -> Option<GetContent> {
         }
     }
     None
+}
+
+pub(crate) fn compute_stats(blocks: &[BodyBlock]) -> DocStats {
+    let mut stats = DocStats::default();
+    fn walk(blocks: &[BodyBlock], stats: &mut DocStats) {
+        for block in blocks {
+            match block {
+                BodyBlock::Paragraph(p) => {
+                    stats.paragraphs += 1;
+                    stats.words += p.text.split_whitespace().count();
+                    for ch in p.text.chars() {
+                        stats.chars_with_spaces += 1;
+                        if !ch.is_whitespace() {
+                            stats.chars_without_spaces += 1;
+                        }
+                        if matches!(ch as u32, 0xAC00..=0xD7A3 | 0x3131..=0x318E | 0x1100..=0x11FF)
+                        {
+                            stats.hangul_chars += 1;
+                        }
+                    }
+                }
+                BodyBlock::Table(t) => {
+                    stats.tables += 1;
+                    for row in &t.rows {
+                        for cell in &row.cells {
+                            walk(&cell.blocks, stats);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    walk(blocks, &mut stats);
+    stats
 }
 
 fn visit(blocks: &[BodyBlock], f: &mut impl FnMut(&ParagraphData)) {
@@ -357,7 +391,30 @@ pub(crate) struct RunProps {
     color: Option<String>,
     /// bold, italic, underline, strike
     flags: [Option<bool>; 4],
+    /// an `ST_HighlightColor` name; `""` is an explicit `none`
+    highlight: Option<String>,
+    pub(crate) vert_align: Option<VertAlign>,
 }
+
+/// The `ST_HighlightColor` values other than `none`.
+pub(crate) const HIGHLIGHTS: [&str; 16] = [
+    "yellow",
+    "green",
+    "cyan",
+    "magenta",
+    "blue",
+    "red",
+    "darkBlue",
+    "darkCyan",
+    "darkGreen",
+    "darkMagenta",
+    "darkRed",
+    "darkYellow",
+    "darkGray",
+    "lightGray",
+    "black",
+    "white",
+];
 
 /// `RRGGBB` (uppercase) from `rrggbb` or `#rrggbb`.
 pub(crate) fn hex_color(v: &str) -> Option<String> {
@@ -389,6 +446,17 @@ impl RunProps {
                 let slot = ["b", "i", "u"].iter().position(|n| *n == local);
                 self.flags[slot.unwrap_or(3)] = Some(attr(e, "val").is_none_or(|v| !off(v)));
             }
+            "highlight" => match attr(e, "val") {
+                Some(v) if v == "none" => self.highlight = Some(String::new()),
+                Some(v) if HIGHLIGHTS.contains(&v.as_str()) => self.highlight = Some(v),
+                _ => {}
+            },
+            "vertAlign" => match attr(e, "val").as_deref() {
+                Some("superscript") => self.vert_align = Some(VertAlign::Superscript),
+                Some("subscript") => self.vert_align = Some(VertAlign::Subscript),
+                Some("baseline") => self.vert_align = Some(VertAlign::Baseline),
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -403,6 +471,8 @@ impl RunProps {
         for (flag, inherited) in self.flags.iter_mut().zip(base.flags) {
             *flag = flag.or(inherited);
         }
+        self.highlight = self.highlight.or_else(|| base.highlight.clone());
+        self.vert_align = self.vert_align.or(base.vert_align);
         self
     }
 
@@ -413,6 +483,10 @@ impl RunProps {
 
     pub(crate) fn color(&self) -> Option<&str> {
         self.color.as_deref().filter(|c| !c.is_empty())
+    }
+
+    pub(crate) fn highlight(&self) -> Option<&str> {
+        self.highlight.as_deref().filter(|h| !h.is_empty())
     }
 
     /// East Asian font first for CJK / Hangul text, Latin font first otherwise.
@@ -427,12 +501,65 @@ impl RunProps {
     }
 }
 
+/// Paragraph spacing and indentation as written in one `<w:pPr>`; a `None` field inherits.
+#[derive(Default)]
+struct ParaFmt {
+    spacing: ParagraphSpacing,
+    indent: ParagraphIndent,
+}
+
+impl ParaFmt {
+    /// Reads one direct child of `<w:pPr>`.
+    fn apply(&mut self, local: &str, e: &BytesStart) {
+        fn num<T: std::str::FromStr>(e: &BytesStart, name: &str) -> Option<T> {
+            attr(e, name)?.parse().ok()
+        }
+        match local {
+            "spacing" => {
+                self.spacing = ParagraphSpacing {
+                    before_twips: num(e, "before"),
+                    after_twips: num(e, "after"),
+                    line: num(e, "line"),
+                    line_rule: attr(e, "lineRule"),
+                }
+            }
+            "ind" => {
+                self.indent = ParagraphIndent {
+                    left_twips: num(e, "left").or_else(|| num(e, "start")),
+                    right_twips: num(e, "right").or_else(|| num(e, "end")),
+                    first_line_twips: num(e, "firstLine"),
+                    hanging_twips: num(e, "hanging"),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `self` with everything it leaves unset taken from `base`.
+    fn or(mut self, base: &ParaFmt) -> ParaFmt {
+        let (s, b) = (&mut self.spacing, &base.spacing);
+        s.before_twips = s.before_twips.or(b.before_twips);
+        s.after_twips = s.after_twips.or(b.after_twips);
+        s.line = s.line.or(b.line);
+        s.line_rule = s.line_rule.take().or_else(|| b.line_rule.clone());
+        let (i, b) = (&mut self.indent, &base.indent);
+        i.left_twips = i.left_twips.or(b.left_twips);
+        i.right_twips = i.right_twips.or(b.right_twips);
+        // a first-line indent and a hanging indent replace each other
+        if i.first_line_twips.is_none() && i.hanging_twips.is_none() {
+            (i.first_line_twips, i.hanging_twips) = (b.first_line_twips, b.hanging_twips);
+        }
+        self
+    }
+}
+
 #[derive(Default)]
 struct StyleDef {
     name: Option<String>,
     based_on: Option<String>,
     outline: Option<u8>,
     rpr: RunProps,
+    ppr: ParaFmt,
 }
 
 /// Paragraph styles by id, the `<w:docDefaults>` run formatting and the default paragraph style.
@@ -440,6 +567,7 @@ struct StyleDef {
 pub(crate) struct Styles {
     map: HashMap<String, StyleDef>,
     defaults: RunProps,
+    para_defaults: ParaFmt,
     default_para: Option<String>,
 }
 
@@ -458,12 +586,26 @@ impl Styles {
         }
         props.or(&self.defaults)
     }
+
+    /// Spacing and indentation of a paragraph with direct formatting `fmt` and style `id`.
+    fn para_fmt(&self, mut fmt: ParaFmt, id: Option<&str>) -> ParaFmt {
+        let mut seen = HashSet::new();
+        let mut cur = id.or(self.default_para.as_deref());
+        while let Some(def) = cur
+            .filter(|s| seen.insert(*s))
+            .and_then(|s| self.map.get(s))
+        {
+            fmt = fmt.or(&def.ppr);
+            cur = def.based_on.as_deref();
+        }
+        fmt.or(&self.para_defaults)
+    }
 }
 
 fn parse_styles(part: &str, xml: &str) -> Result<Styles, DocxError> {
     let (mut reader, mut styles) = (xml_reader(xml), Styles::default());
     let mut current: Option<(String, StyleDef)> = None;
-    let (mut in_defaults, mut in_rpr) = (false, false);
+    let (mut in_defaults, mut in_rpr, mut in_ppr) = (false, false, false);
     loop {
         let (ns, event) = next(&mut reader, part)?;
         let start = matches!(event, Event::Start(_));
@@ -474,6 +616,7 @@ fn parse_styles(part: &str, xml: &str) -> Result<Styles, DocxError> {
                 match local {
                     "docDefaults" => in_defaults = start,
                     "rPr" => in_rpr = start,
+                    "pPr" => in_ppr = start,
                     "style" if attr(&e, "type").as_deref() == Some("paragraph") => {
                         let id = attr(&e, "styleId").unwrap_or_default();
                         if attr(&e, "default").is_some_and(|v| v == "1" || v == "true") {
@@ -497,14 +640,18 @@ fn parse_styles(part: &str, xml: &str) -> Result<Styles, DocxError> {
                         "name" => def.name = attr(&e, "val"),
                         "basedOn" => def.based_on = attr(&e, "val"),
                         "outlineLvl" => def.outline = attr(&e, "val").and_then(|v| v.parse().ok()),
+                        _ if in_ppr => def.ppr.apply(local, &e),
                         _ => {}
                     }
+                } else if in_defaults && in_ppr {
+                    styles.para_defaults.apply(local, &e);
                 }
             }
             (Ns::W, Event::End(e)) => match e.local_name().as_ref() {
                 "style" => styles.map.extend(current.take()),
                 "docDefaults" => in_defaults = false,
                 "rPr" => in_rpr = false,
+                "pPr" => in_ppr = false,
                 _ => {}
             },
             (_, Event::Eof) => return Ok(styles),
@@ -588,6 +735,8 @@ impl Wrap {
 struct Para {
     data: ParagraphData,
     outline: Option<u8>,
+    /// direct spacing and indentation
+    fmt: ParaFmt,
     /// direct formatting of the current run
     run: RunProps,
     /// formatting inherited from the paragraph style, resolved at the first text run
@@ -606,6 +755,8 @@ impl Para {
             style: None,
             heading_level: None,
             align: ParagraphAlign::Left,
+            spacing: None,
+            indent: None,
             has_revisions: false,
             text: String::new(),
             segments: Vec::new(),
@@ -615,6 +766,7 @@ impl Para {
         Para {
             data,
             outline: None,
+            fmt: ParaFmt::default(),
             run: RunProps::default(),
             base: None,
             wraps: Vec::new(),
@@ -676,6 +828,8 @@ impl Para {
                     font: run.font_for(&text),
                     font_size_half_pt: run.size,
                     color: run.color().map(str::to_string),
+                    highlight: run.highlight().map(str::to_string),
+                    vert_align: run.vert_align.filter(|v| *v != VertAlign::Baseline),
                 }
             }
         };
@@ -838,6 +992,10 @@ impl BodyWalk {
                         Some(n) => outline_level(n),
                         None => p.data.style.as_deref().and_then(|s| style_level(styles, s)),
                     };
+                    let fmt = styles.para_fmt(p.fmt, p.data.style.as_deref());
+                    p.data.spacing =
+                        Some(fmt.spacing).filter(|s| *s != ParagraphSpacing::default());
+                    p.data.indent = Some(fmt.indent).filter(|i| *i != ParagraphIndent::default());
                     self.push(BodyBlock::Paragraph(p.data));
                 }
             }
@@ -966,13 +1124,15 @@ impl BodyWalk {
             "outlineLvl" if (parent, grand) == ("pPr", "p") => {
                 p.outline = attr(e, "val").and_then(|v| v.parse().ok());
             }
+            "spacing" | "ind" if (parent, grand) == ("pPr", "p") => p.fmt.apply(local, e),
             "del" if (parent, grand) == ("rPr", "pPr") => {
                 let kind = RevisionKind::ParagraphMarkDelete;
                 self.revisions
                     .push(Wrap::new(e, depth, true).item(kind, &p.data.path, "¶"));
             }
             "r" => p.run = RunProps::default(),
-            "rFonts" | "sz" | "color" | "b" | "i" | "u" | "strike" | "dstrike"
+            "rFonts" | "sz" | "color" | "b" | "i" | "u" | "strike" | "dstrike" | "highlight"
+            | "vertAlign"
                 if (parent, grand) == ("rPr", "r") =>
             {
                 p.run.apply(local, e)

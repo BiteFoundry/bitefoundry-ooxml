@@ -10,10 +10,11 @@
 use crate::fill::{illegal_xml_char, track_fld};
 use crate::reader::{
     attr, decode_ref, hex_color, is_opaque, load_styles, next, xml_err, xml_reader, Mark, Ns,
-    RunProps, Styles, Tracker,
+    RunProps, Styles, Tracker, HIGHLIGHTS,
 };
 use crate::types::{
     DocEdit, DocTarget, DocxError, EditOptions, EditOutcome, ParagraphAlign, StyledRunInput,
+    VertAlign,
 };
 use crate::DocxDocument;
 use bitefoundry_opc::{
@@ -67,6 +68,7 @@ fn build_patch(
         styles: load_styles(&doc.package, part)?,
         author: opts.author.clone(),
         date: opts.timestamp_utc.clone().unwrap_or_else(now_utc),
+        track_all: opts.track_all_changes,
         next_id: max_id(&xml, part)? + 1,
         outcome: EditOutcome::default(),
         package: &doc.package,
@@ -113,7 +115,13 @@ fn check_chars(text: &str) -> Result<(), DocxError> {
 
 fn validate(edit: &DocEdit) -> Result<(), DocxError> {
     let (runs, level) = match edit {
-        DocEdit::SetParagraph { runs, .. } => (runs, None),
+        DocEdit::SetParagraph { runs, spacing, .. } => {
+            let rule = spacing.as_ref().and_then(|s| s.line_rule.as_deref());
+            if let Some(r) = rule.filter(|r| !matches!(*r, "auto" | "exact" | "atLeast")) {
+                return invalid(format!("line rule {r:?} is not auto, exact or atLeast"));
+            }
+            (runs, None)
+        }
         DocEdit::InsertParagraphAfter {
             runs,
             heading_level,
@@ -138,6 +146,9 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
         check_chars(run.font.as_deref().unwrap_or(""))?;
         if let Some(c) = run.color.as_deref().filter(|c| hex_color(c).is_none()) {
             return invalid(format!("color {c:?} is not 6 hex digits"));
+        }
+        if let Some(h) = run.highlight.as_deref().filter(|h| !HIGHLIGHTS.contains(h)) {
+            return invalid(format!("highlight {h:?} is not an OOXML highlight color"));
         }
         if let Some(s) = run.font_size_half_pt.filter(|s| !(2..=3200).contains(s)) {
             return invalid(format!("font size {s} half-points is not 2..=3200"));
@@ -269,9 +280,8 @@ struct Para {
     empty: bool,
     ppr: Option<Range<usize>>,
     in_ppr: bool,
-    jc: Option<Range<usize>>,
-    /// start of the first `<w:pPr>` child the schema orders after `<w:jc>`
-    after_jc: Option<usize>,
+    /// direct children of `<w:pPr>`: WML local name and span
+    kids: Vec<(String, Range<usize>)>,
     style: Option<String>,
     revised: bool,
     /// `<w:ins>` start tags with author and date
@@ -293,8 +303,14 @@ struct Para {
     drawings: Vec<Range<usize>>,
 }
 
-/// `<w:pPr>` children that must follow `<w:jc>`.
-const AFTER_JC: [&str; 9] = [
+/// The `<w:pPr>` children from `<w:spacing>` on, in schema order.
+const PPR_TAIL: [&str; 15] = [
+    "spacing",
+    "ind",
+    "contextualSpacing",
+    "mirrorIndents",
+    "suppressOverlap",
+    "jc",
     "textDirection",
     "textAlignment",
     "textboxTightWrap",
@@ -390,14 +406,10 @@ impl Para {
             });
             self.cur = Some(depth);
         } else if rel == 2 && parent == "pPr" {
-            match local {
-                "pStyle" => self.style = attr(e, "val"),
-                "jc" if empty => self.jc = Some(span),
-                _ if AFTER_JC.contains(&local) => {
-                    self.after_jc.get_or_insert(span.start);
-                }
-                _ => {}
+            if local == "pStyle" {
+                self.style = attr(e, "val");
             }
+            self.kids.push((local.to_string(), span));
         }
         self.names.push(local.to_string());
     }
@@ -452,7 +464,51 @@ impl Para {
                 (true, Some(ppr)) => (ppr.end, self.in_ppr) = (span.end, false),
                 _ => self.wrap = None,
             }
+        } else if let (true, Some(kid)) =
+            (self.in_ppr && depth == self.depth + 2, self.kids.last_mut())
+        {
+            kid.1.end = span.end;
         }
+    }
+
+    /// The `<w:pPr>` with each `(name, xml)` of `sets` (names from [`PPR_TAIL`], in schema order)
+    /// in place of that child, or at its schema position when there is none.
+    fn ppr_xml(&self, xml: &str, sets: &[(&str, String)]) -> String {
+        let fresh = || match sets.iter().map(|s| s.1.as_str()).collect::<String>() {
+            new if new.is_empty() => new,
+            new => format!("<w:pPr>{new}</w:pPr>"),
+        };
+        let Some(ppr) = &self.ppr else { return fresh() };
+        let raw = &xml[ppr.clone()];
+        if sets.is_empty() {
+            return raw.to_string();
+        }
+        if raw.ends_with("/>") {
+            return fresh();
+        }
+        let rank = |name: &str| PPR_TAIL.iter().position(|n| *n == name);
+        let close = ppr.start + raw.rfind("</").unwrap_or(raw.len());
+        let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+        for (name, new) in sets {
+            let cut = match self.kids.iter().find(|k| k.0 == *name) {
+                Some(old) => old.1.clone(),
+                None => {
+                    let later = self.kids.iter().find(|k| rank(&k.0) > rank(name));
+                    let at = later.map_or(close, |k| k.1.start);
+                    at..at
+                }
+            };
+            let cut = cut.start - ppr.start..cut.end - ppr.start;
+            // a new child that lands right before a replaced one joins its splice
+            match edits.iter_mut().find(|e| e.0.start == cut.start) {
+                Some(e) => {
+                    e.0.end = e.0.end.max(cut.end);
+                    e.1.push_str(new);
+                }
+                None => edits.push((cut, new.clone())),
+            }
+        }
+        splice(raw, edits)
     }
 
     /// Raw `(end, start)` range markers whose partner is not in this paragraph.
@@ -580,6 +636,8 @@ struct Batch<'a> {
     styles: Styles,
     author: String,
     date: String,
+    /// record every paragraph edit as a tracked change
+    track_all: bool,
     next_id: u64,
     outcome: EditOutcome,
     package: &'a OpcPackage,
@@ -613,6 +671,17 @@ fn jc(align: ParagraphAlign) -> String {
         ParagraphAlign::Justify => "both",
     };
     format!(r#"<w:jc w:val="{val}"/>"#)
+}
+
+/// `<w:{name} .../>` with the attributes that are set; nothing when none is.
+fn ppr_child<const N: usize>(name: &str, attrs: [(&str, Option<String>); N]) -> String {
+    let set = |(k, v): (&str, Option<String>)| Some(format!(r#" w:{k}="{}""#, v?));
+    let attrs: String = attrs.into_iter().filter_map(set).collect();
+    if attrs.is_empty() {
+        attrs
+    } else {
+        format!("<w:{name}{attrs}/>")
+    }
 }
 
 /// `<w:r>` holding `text` in `<w:t>` / `<w:delText>` pieces, with `\n` as `<w:br/>` and `\t` as
@@ -664,8 +733,21 @@ fn gen_rpr(run: &StyledRunInput, base: &RunProps) -> String {
             r#"<w:sz w:val="{size}"/><w:szCs w:val="{size}"/>"#
         ));
     }
+    let highlight = run.highlight.as_deref();
+    if let Some(h) = highlight.filter(|h| base.highlight() != Some(h)) {
+        out.push_str(&format!(r#"<w:highlight w:val="{h}"/>"#));
+    }
     let (single, none) = (r#" w:val="single""#, r#" w:val="none""#);
     toggle(&mut out, 2, run.underline, "u", single, none);
+    let inherited = base.vert_align.unwrap_or_default();
+    if let Some(v) = run.vert_align.filter(|v| *v != inherited) {
+        let val = match v {
+            VertAlign::Baseline => "baseline",
+            VertAlign::Superscript => "superscript",
+            VertAlign::Subscript => "subscript",
+        };
+        out.push_str(&format!(r#"<w:vertAlign w:val="{val}"/>"#));
+    }
     if out.is_empty() {
         out
     } else {
@@ -673,7 +755,8 @@ fn gen_rpr(run: &StyledRunInput, base: &RunProps) -> String {
     }
 }
 
-/// Whether `run` asks for a look other than `now`; an unset font, size or color asks for nothing.
+/// Whether `run` asks for a look other than `now`; an unset font, size, color, highlight or
+/// vertical alignment asks for nothing.
 fn differs(now: &RunProps, run: &StyledRunInput) -> bool {
     let flags = [run.bold, run.italic, run.underline, run.strike];
     let color = run.color.as_deref().and_then(hex_color);
@@ -684,6 +767,10 @@ fn differs(now: &RunProps, run: &StyledRunInput) -> bool {
             .is_some_and(|f| !now.fonts.contains(&Some(f.clone())))
         || run.font_size_half_pt.is_some_and(|s| now.size != Some(s))
         || color.is_some_and(|c| now.color() != Some(c.as_str()))
+        || (run.highlight.is_some() && now.highlight() != run.highlight.as_deref())
+        || run
+            .vert_align
+            .is_some_and(|v| now.vert_align.unwrap_or_default() != v)
 }
 
 /// Matched `(old, new)` character pairs of a longest common subsequence after trimming the common
@@ -747,19 +834,7 @@ struct Emit<'a, 'b> {
 impl Emit<'_, '_> {
     /// A fresh `<w:ins>` / `<w:del>` start tag; `by` is `(author, date)` when it is not ours.
     fn revision(&mut self, name: &str, by: Option<(Option<&str>, Option<&str>)>) -> String {
-        let (author, date) = by.unwrap_or((Some(&self.batch.author), Some(&self.batch.date)));
-        let field = |name: &str, v: Option<&str>| {
-            v.map_or(String::new(), |v| format!(r#" w:{name}="{}""#, escape(v)))
-        };
-        let tag = format!(
-            r#"<w:{name} w:id="{}"{}{}>"#,
-            self.batch.next_id,
-            field("author", author),
-            field("date", date)
-        );
-        self.batch.next_id += 1;
-        self.batch.outcome.tracked_revisions_added += 1;
-        tag
+        self.batch.revision(name, by)
     }
 
     /// Makes wrapper `want` the open one. A wrapper that was interrupted by a new insertion
@@ -816,6 +891,29 @@ impl Emit<'_, '_> {
 }
 
 impl Batch<'_> {
+    /// A fresh `<w:ins>` / `<w:del>` start tag; `by` is `(author, date)` when it is not ours.
+    fn revision(&mut self, name: &str, by: Option<(Option<&str>, Option<&str>)>) -> String {
+        let (author, date) = by.unwrap_or((Some(&self.author), Some(&self.date)));
+        let field = |name: &str, v: Option<&str>| {
+            v.map_or(String::new(), |v| format!(r#" w:{name}="{}""#, escape(v)))
+        };
+        let tag = format!(
+            r#"<w:{name} w:id="{}"{}{}>"#,
+            self.next_id,
+            field("author", author),
+            field("date", date)
+        );
+        self.next_id += 1;
+        self.outcome.tracked_revisions_added += 1;
+        tag
+    }
+
+    /// A fresh `<w:ins/>` / `<w:del/>` for a paragraph mark.
+    fn mark(&mut self, name: &str) -> String {
+        let tag = self.revision(name, None);
+        format!("{}/>", tag.trim_end_matches('>'))
+    }
+
     fn crossing(&self, path: &str, token: String, at: usize, boundary: &str) -> DocxError {
         DocxError::TokenCrossesBoundary {
             token,
@@ -831,14 +929,38 @@ impl Batch<'_> {
                 path,
                 runs,
                 align,
+                spacing,
+                indent,
                 preserve_base_style,
             } => {
                 let path = canonical(path)?;
                 let found = scan(xml, self.part, Some(&path))?;
                 let span = found.blocks[found.index(&path)?].span.clone();
                 let para = found.para.ok_or(DocxError::TargetNotFound(path.clone()))?;
+                let text = |v: Option<u32>| v.map(|v| v.to_string());
+                let signed = |v: Option<i32>| v.map(|v| v.to_string());
+                let spacing = spacing.as_ref().map(|s| {
+                    let attrs = [
+                        ("before", text(s.before_twips)),
+                        ("after", text(s.after_twips)),
+                        ("line", text(s.line)),
+                        ("lineRule", s.line_rule.clone()),
+                    ];
+                    ("spacing", ppr_child("spacing", attrs))
+                });
+                let indent = indent.as_ref().map(|i| {
+                    let attrs = [
+                        ("left", signed(i.left_twips)),
+                        ("right", signed(i.right_twips)),
+                        ("firstLine", text(i.first_line_twips)),
+                        ("hanging", text(i.hanging_twips)),
+                    ];
+                    ("ind", ppr_child("ind", attrs))
+                });
+                let jc = align.map(|a| ("jc", jc(a)));
+                let sets: Vec<_> = [spacing, indent, jc].into_iter().flatten().collect();
                 let new =
-                    self.set_paragraph(xml, &path, &para, runs, *align, *preserve_base_style)?;
+                    self.set_paragraph(xml, &path, &para, runs, &sets, *preserve_base_style)?;
                 Ok(splice(xml, vec![(span, new)]))
             }
             DocEdit::InsertParagraphAfter {
@@ -857,6 +979,9 @@ impl Batch<'_> {
                 if let Some(n) = heading_level {
                     ppr.push_str(&format!(r#"<w:outlineLvl w:val="{}"/>"#, n - 1));
                 }
+                if self.track_all {
+                    ppr.push_str(&format!("<w:rPr>{}</w:rPr>", self.mark("ins")));
+                }
                 if !ppr.is_empty() {
                     ppr = format!("<w:pPr>{ppr}</w:pPr>");
                 }
@@ -865,7 +990,10 @@ impl Batch<'_> {
                     let text = r.text.replace("\r\n", "\n");
                     (!text.is_empty()).then(|| run_xml(&gen_rpr(r, &plain), &text, "t"))
                 };
-                let body: String = runs.iter().filter_map(text).collect();
+                let mut body: String = runs.iter().filter_map(text).collect();
+                if self.track_all && !body.is_empty() {
+                    body = format!("{}{body}</w:ins>", self.revision("ins", None));
+                }
                 self.outcome.created_paths.push(created);
                 Ok(splice(
                     xml,
@@ -878,6 +1006,35 @@ impl Batch<'_> {
                 let i = found.index(&path)?;
                 let (block, missing) = (&found.blocks[i], DocxError::TargetNotFound(path.clone()));
                 let para = found.para.as_ref().ok_or(missing)?;
+                if self.track_all {
+                    // The paragraph stays: its mark and its editable text become deletions, and
+                    // text that cannot be rewritten (hyperlinks, fields) is kept as it is.
+                    let locked = |k: &usize| para.units[para.unit_of[*k]].run.is_none();
+                    let kept = (0..para.old.len()).filter(locked).map(|k| para.old[k]);
+                    let runs = [StyledRunInput {
+                        text: kept.collect(),
+                        ..StyledRunInput::default()
+                    }];
+                    let rpr = para.kids.iter().find(|k| k.0 == "rPr");
+                    let rpr = rpr.map_or("", |k| &xml[k.1.clone()]);
+                    let mut sets = Vec::new();
+                    if !rpr.contains("<w:del ") {
+                        let del = self.mark("del");
+                        let inner = match rpr.strip_suffix("</w:rPr>") {
+                            Some(open) => &open[open.find('>').map_or(0, |i| i + 1)..],
+                            None => "",
+                        };
+                        // the schema puts a paragraph mark's `<w:ins>` before its `<w:del>`
+                        let ins = match inner.starts_with("<w:ins ") {
+                            true => inner.find('>').map_or(0, |i| i + 1),
+                            false => 0,
+                        };
+                        let (ins, rest) = inner.split_at(ins);
+                        sets.push(("rPr", format!("<w:rPr>{ins}{del}{rest}</w:rPr>")));
+                    }
+                    let new = self.set_paragraph(xml, &path, para, &runs, &sets, true)?;
+                    return Ok(splice(xml, vec![(block.span.clone(), new)]));
+                }
                 if block.fld.0 > 0 || block.fld.1 != block.fld.0 {
                     let token = para.old.iter().collect();
                     return Err(self.crossing(&path, token, block.span.start, "<w:fldChar>"));
@@ -1197,7 +1354,7 @@ impl Batch<'_> {
         path: &str,
         p: &Para,
         runs: &[StyledRunInput],
-        align: Option<ParagraphAlign>,
+        ppr: &[(&str, String)],
         preserve: bool,
     ) -> Result<String, DocxError> {
         let base = self.styles.para_props(p.style.as_deref());
@@ -1243,30 +1400,9 @@ impl Batch<'_> {
             true => format!("{}>", open.trim_end_matches("/>")),
             false => open.to_string(),
         };
-        match (&p.ppr, align.map(jc)) {
-            (None, None) => {}
-            (Some(ppr), None) => head.push_str(&xml[ppr.clone()]),
-            (None, Some(jc)) => head.push_str(&format!("<w:pPr>{jc}</w:pPr>")),
-            (Some(ppr), Some(jc)) => {
-                let raw = &xml[ppr.clone()];
-                let (cut, jc) = match (&p.jc, p.after_jc) {
-                    (Some(old), _) => (old.clone(), jc),
-                    (None, Some(at)) => (at..at, jc),
-                    (None, None) if raw.ends_with("/>") => {
-                        (ppr.clone(), format!("<w:pPr>{jc}</w:pPr>"))
-                    }
-                    (None, None) => {
-                        let at = ppr.start + raw.rfind("</").unwrap_or(raw.len());
-                        (at..at, jc)
-                    }
-                };
-                head.push_str(&xml[ppr.start..cut.start]);
-                head.push_str(&jc);
-                head.push_str(&xml[cut.end..ppr.end]);
-            }
-        }
+        head.push_str(&p.ppr_xml(xml, ppr));
 
-        let tracked = p.revised;
+        let tracked = p.revised || self.track_all;
         let mut emit = Emit {
             batch: self,
             xml,

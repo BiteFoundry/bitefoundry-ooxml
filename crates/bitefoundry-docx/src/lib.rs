@@ -12,10 +12,10 @@ pub mod types;
 pub mod tui;
 
 pub use types::{
-    BodyBlock, CommentItem, DocEdit, DocOutline, DocTarget, DocxError, EditOptions, EditOutcome,
-    FillChange, FillOutcome, GetContent, HeadingItem, InlineSegment, ParagraphAlign, ParagraphData,
-    RevisionItem, RevisionKind, StyledRunInput, TableCellData, TableCellStep, TableData,
-    TableRowData, VMerge,
+    BodyBlock, CommentItem, DocEdit, DocOutline, DocStats, DocTarget, DocxError, EditOptions,
+    EditOutcome, FillChange, FillOutcome, GetContent, HeadingItem, InlineSegment, ParagraphAlign,
+    ParagraphData, ParagraphIndent, ParagraphSpacing, RevisionItem, RevisionKind, StyledRunInput,
+    TableCellData, TableCellStep, TableData, TableRowData, VMerge, VertAlign,
 };
 
 use bitefoundry_opc::{OpcConfig, OpcPackage};
@@ -73,6 +73,11 @@ impl DocxDocument {
     /// Document outline and element counts computed at open time.
     pub fn outline(&self) -> &DocOutline {
         &self.outline
+    }
+
+    /// Visible word, character, Hangul, paragraph and table counts across the body and tables.
+    pub fn stats(&self) -> DocStats {
+        reader::compute_stats(&self.blocks)
     }
 
     /// Top-level `<w:body>` blocks (paragraphs and tables in document order).
