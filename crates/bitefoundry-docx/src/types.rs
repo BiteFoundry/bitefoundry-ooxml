@@ -170,6 +170,27 @@ pub struct DocOutline {
     pub digitally_signed: bool,
 }
 
+/// Paragraph horizontal alignment (`<w:pPr><w:jc w:val="..."/>`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum ParagraphAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+/// Vertical cell merge state (`<w:tcPr><w:vMerge .../>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum VMerge {
+    Restart,
+    Continue,
+}
+
 /// Inline content segment inside a paragraph.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -181,6 +202,12 @@ pub enum InlineSegment {
         italic: bool,
         underline: bool,
         strike: bool,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        font: Option<String>,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        font_size_half_pt: Option<u16>,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        color: Option<String>,
     },
     Inserted {
         id: String,
@@ -198,6 +225,17 @@ pub enum InlineSegment {
         date: Option<String>,
         text: String,
     },
+    Image {
+        rel_id: String,
+        /// 0-based `<w:drawing>` occurrence index within this paragraph.
+        drawing_index: usize,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        part_path: Option<String>,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        name: Option<String>,
+        width_emu: u64,
+        height_emu: u64,
+    },
     Tab,
     LineBreak,
 }
@@ -211,6 +249,10 @@ pub struct ParagraphData {
     pub style: Option<String>,
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub heading_level: Option<u8>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub align: ParagraphAlign,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub has_revisions: bool,
     /// Current visible text (plain + inserted + moveTo; excludes deleted & moveFrom).
     pub text: String,
     pub segments: Vec<InlineSegment>,
@@ -224,6 +266,15 @@ pub struct ParagraphData {
 pub struct TableCellData {
     pub path: String,
     pub blocks: Vec<BodyBlock>,
+    #[cfg_attr(feature = "serde", serde(default = "default_grid_span"))]
+    pub grid_span: u16,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub v_merge: Option<VMerge>,
+}
+
+#[cfg(feature = "serde")]
+fn default_grid_span() -> u16 {
+    1
 }
 
 /// One `<w:tr>` row in a table.
@@ -239,6 +290,8 @@ pub struct TableRowData {
 pub struct TableData {
     pub path: String,
     pub rows: Vec<TableRowData>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub grid_cols_dxa: Vec<u32>,
 }
 
 /// Structural block in `<w:body>` or `<w:tc>`.
@@ -318,6 +371,133 @@ pub struct FillOutcome {
     pub unmatched_keys: Vec<String>,
 }
 
+/// Styled run input used by [`DocEdit`] paragraph mutations.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct StyledRunInput {
+    pub text: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub bold: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub italic: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub underline: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub strike: bool,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub font: Option<String>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub font_size_half_pt: Option<u16>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub color: Option<String>,
+}
+
+/// One structural or content edit in a [`crate::DocxDocument::apply_edits_bytes`] batch.
+///
+/// Every semantic path (`path`, `after_path`, `table_path`) is resolved against the document
+/// state immediately *before* that specific operation executes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(tag = "op", rename_all = "snake_case"))]
+pub enum DocEdit {
+    SetParagraph {
+        path: String,
+        runs: Vec<StyledRunInput>,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        align: Option<ParagraphAlign>,
+        /// When `true`, untouched text spans keep their original raw `<w:rPr>` verbatim.
+        #[cfg_attr(feature = "serde", serde(default))]
+        preserve_base_style: bool,
+    },
+    InsertParagraphAfter {
+        /// `None` inserts at the start of `<w:body>`.
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        after_path: Option<String>,
+        runs: Vec<StyledRunInput>,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        heading_level: Option<u8>,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        align: Option<ParagraphAlign>,
+    },
+    DeleteParagraph {
+        path: String,
+    },
+    InsertTable {
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        after_path: Option<String>,
+        rows: usize,
+        cols: usize,
+    },
+    TableAddRow {
+        table_path: String,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        at_row: Option<usize>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        cells: Vec<String>,
+    },
+    TableDeleteRow {
+        table_path: String,
+        row: usize,
+    },
+    TableAddCol {
+        table_path: String,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        at_col: Option<usize>,
+    },
+    TableDeleteCol {
+        table_path: String,
+        col: usize,
+    },
+    InsertImage {
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        after_path: Option<String>,
+        image_bytes: Vec<u8>,
+        extension: String,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        width_emu: Option<u64>,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        height_emu: Option<u64>,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        alt_name: Option<String>,
+    },
+    DeleteImage {
+        path: String,
+        /// 0-based `<w:drawing>` occurrence index inside `path`.
+        drawing_index: usize,
+    },
+}
+
+/// Options controlling tracked-change attribution and signature handling during edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct EditOptions {
+    pub author: String,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub timestamp_utc: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub strip_signatures: bool,
+}
+
+impl Default for EditOptions {
+    fn default() -> Self {
+        Self {
+            author: "user".to_string(),
+            timestamp_utc: None,
+            strip_signatures: false,
+        }
+    }
+}
+
+/// Summary returned by [`crate::DocxDocument::apply_edits_bytes`] and `apply_edits_save`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct EditOutcome {
+    pub applied: usize,
+    pub tracked_revisions_added: usize,
+    pub signature_stripped: bool,
+    pub created_paths: Vec<String>,
+}
+
 /// Errors produced by `bitefoundry-docx`.
 #[derive(Debug)]
 pub enum DocxError {
@@ -337,6 +517,12 @@ pub enum DocxError {
         key: String,
         detail: String,
     },
+    MergedTableUnsupported {
+        path: String,
+        detail: String,
+    },
+    InvalidImage(String),
+    InvalidEdit(String),
     Xml {
         part: String,
         message: String,
@@ -367,6 +553,11 @@ impl fmt::Display for DocxError {
             Self::InvalidFillValue { key, detail } => {
                 write!(f, "invalid value for template key {key:?}: {detail}")
             }
+            Self::MergedTableUnsupported { path, detail } => {
+                write!(f, "{path}: merged table operation not supported ({detail})")
+            }
+            Self::InvalidImage(msg) => write!(f, "invalid image: {msg}"),
+            Self::InvalidEdit(msg) => write!(f, "invalid edit: {msg}"),
             Self::Xml { part, message } => write!(f, "{part}: {message}"),
         }
     }

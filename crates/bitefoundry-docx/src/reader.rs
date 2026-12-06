@@ -3,8 +3,8 @@
 
 use crate::types::{
     BodyBlock, CommentItem, DocOutline, DocTarget, DocxError, GetContent, HeadingItem,
-    InlineSegment, ParagraphData, RevisionItem, RevisionKind, TableCellData, TableData,
-    TableRowData,
+    InlineSegment, ParagraphAlign, ParagraphData, RevisionItem, RevisionKind, TableCellData,
+    TableData, TableRowData, VMerge,
 };
 use crate::DocxDocument;
 use bitefoundry_opc::{parse_relationships, rels_path_for, resolve_rel_target, OpcPackage};
@@ -29,14 +29,12 @@ pub(crate) fn load_document(
             "no internal officeDocument relationship",
         )
     })?;
-    let styles = match related_part(&package, &main_part, "/styles")? {
-        Some(part) => parse_styles(&part, &package.read_part_xml_utf8(&part)?)?,
-        None => Styles::new(),
-    };
+    let styles = load_styles(&package, &main_part)?;
     let mut body = parse_body(
         &main_part,
         &package.read_part_xml_utf8(&main_part)?,
         &styles,
+        internal_targets(&package, &main_part)?,
     )?;
     let comments = match related_part(&package, &main_part, "/comments")? {
         Some(part) => parse_comments(&part, &package.read_part_xml_utf8(&part)?, &body)?,
@@ -79,6 +77,14 @@ pub(crate) fn load_document(
         revisions: body.revisions,
         comments,
     })
+}
+
+/// The styles part related to `main_part` (empty when there is none).
+pub(crate) fn load_styles(package: &OpcPackage, main_part: &str) -> Result<Styles, DocxError> {
+    match related_part(package, main_part, "/styles")? {
+        Some(part) => parse_styles(&part, &package.read_part_xml_utf8(&part)?),
+        None => Ok(Styles::default()),
+    }
 }
 
 pub(crate) fn get_target(
@@ -150,6 +156,26 @@ fn related_part(
     Ok(rel
         .map(|r| resolve_rel_target(source, &r.target))
         .transpose()?)
+}
+
+/// Relationship id to part for every internal relationship of `source`.
+fn internal_targets(
+    package: &OpcPackage,
+    source: &str,
+) -> Result<HashMap<String, String>, DocxError> {
+    let rels_part = rels_path_for(source);
+    if !package.has_part(&rels_part) {
+        return Ok(HashMap::new());
+    }
+    let rels = parse_relationships(&rels_part, &package.read_part(&rels_part)?)?;
+    let internal = rels.into_iter().filter(|r| {
+        !r.target_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("External"))
+    });
+    Ok(internal
+        .filter_map(|r| Some((r.id, resolve_rel_target(source, &r.target).ok()?)))
+        .collect())
 }
 
 // ---- shared XML helpers (also used by `fill`) ----
@@ -301,6 +327,13 @@ impl Tracker {
         }
     }
 
+    /// Whether the innermost open table, row or cell is a `kind` opened at `depth`.
+    fn top_is(&self, kind: &str, depth: usize) -> bool {
+        self.frames
+            .last()
+            .is_some_and(|f| f.kind == kind && f.depth == depth)
+    }
+
     fn push(&mut self, kind: &'static str, depth: usize, path: String) {
         let counts = [0; 4];
         self.frames.push(Frame {
@@ -314,38 +347,166 @@ impl Tracker {
 
 // ---- styles ----
 
+/// Run formatting as written in one `<w:rPr>`; `None` means "inherit".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RunProps {
+    /// `w:ascii` / `w:hAnsi`, then `w:eastAsia`
+    pub(crate) fonts: [Option<String>; 2],
+    pub(crate) size: Option<u16>,
+    /// 6-digit uppercase hex; `""` is an explicit `auto`
+    color: Option<String>,
+    /// bold, italic, underline, strike
+    flags: [Option<bool>; 4],
+}
+
+/// `RRGGBB` (uppercase) from `rrggbb` or `#rrggbb`.
+pub(crate) fn hex_color(v: &str) -> Option<String> {
+    let v = v.strip_prefix('#').unwrap_or(v);
+    (v.len() == 6 && v.bytes().all(|b| b.is_ascii_hexdigit())).then(|| v.to_ascii_uppercase())
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1100..=0x11FF | 0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF
+    )
+}
+
+impl RunProps {
+    /// Reads one direct child of `<w:rPr>`.
+    pub(crate) fn apply(&mut self, local: &str, e: &BytesStart) {
+        match local {
+            "rFonts" => {
+                let latin = attr(e, "ascii").or_else(|| attr(e, "hAnsi"));
+                for (slot, font) in self.fonts.iter_mut().zip([latin, attr(e, "eastAsia")]) {
+                    *slot = font.or(slot.take());
+                }
+            }
+            "sz" => self.size = attr(e, "val").and_then(|v| v.parse().ok()).or(self.size),
+            "color" => self.color = attr(e, "val").map(|v| hex_color(&v).unwrap_or_default()),
+            "b" | "i" | "u" | "strike" | "dstrike" => {
+                let off = |v: String| matches!(v.as_str(), "0" | "false" | "off" | "none");
+                let slot = ["b", "i", "u"].iter().position(|n| *n == local);
+                self.flags[slot.unwrap_or(3)] = Some(attr(e, "val").is_none_or(|v| !off(v)));
+            }
+            _ => {}
+        }
+    }
+
+    /// `self` with everything it leaves unset taken from `base`.
+    pub(crate) fn or(mut self, base: &RunProps) -> RunProps {
+        for (slot, font) in self.fonts.iter_mut().zip(&base.fonts) {
+            *slot = slot.take().or_else(|| font.clone());
+        }
+        self.size = self.size.or(base.size);
+        self.color = self.color.or_else(|| base.color.clone());
+        for (flag, inherited) in self.flags.iter_mut().zip(base.flags) {
+            *flag = flag.or(inherited);
+        }
+        self
+    }
+
+    /// bold (0), italic (1), underline (2), strike (3)
+    pub(crate) fn flag(&self, i: usize) -> bool {
+        self.flags[i] == Some(true)
+    }
+
+    pub(crate) fn color(&self) -> Option<&str> {
+        self.color.as_deref().filter(|c| !c.is_empty())
+    }
+
+    /// East Asian font first for CJK / Hangul text, Latin font first otherwise.
+    fn font_for(&self, text: &str) -> Option<String> {
+        let [latin, east] = &self.fonts;
+        let (first, second) = if text.chars().any(is_cjk) {
+            (east, latin)
+        } else {
+            (latin, east)
+        };
+        first.clone().or_else(|| second.clone())
+    }
+}
+
 #[derive(Default)]
 struct StyleDef {
     name: Option<String>,
     based_on: Option<String>,
     outline: Option<u8>,
+    rpr: RunProps,
 }
 
-type Styles = HashMap<String, StyleDef>;
+/// Paragraph styles by id, the `<w:docDefaults>` run formatting and the default paragraph style.
+#[derive(Default)]
+pub(crate) struct Styles {
+    map: HashMap<String, StyleDef>,
+    defaults: RunProps,
+    default_para: Option<String>,
+}
+
+impl Styles {
+    /// Run formatting a paragraph of style `id` starts from: its `basedOn` chain, then
+    /// `<w:docDefaults>`.
+    pub(crate) fn para_props(&self, id: Option<&str>) -> RunProps {
+        let (mut seen, mut props) = (HashSet::new(), RunProps::default());
+        let mut cur = id.or(self.default_para.as_deref());
+        while let Some(def) = cur
+            .filter(|s| seen.insert(*s))
+            .and_then(|s| self.map.get(s))
+        {
+            props = props.or(&def.rpr);
+            cur = def.based_on.as_deref();
+        }
+        props.or(&self.defaults)
+    }
+}
 
 fn parse_styles(part: &str, xml: &str) -> Result<Styles, DocxError> {
-    let (mut reader, mut styles) = (xml_reader(xml), Styles::new());
+    let (mut reader, mut styles) = (xml_reader(xml), Styles::default());
     let mut current: Option<(String, StyleDef)> = None;
+    let (mut in_defaults, mut in_rpr) = (false, false);
     loop {
-        match next(&mut reader, part)? {
+        let (ns, event) = next(&mut reader, part)?;
+        let start = matches!(event, Event::Start(_));
+        match (ns, event) {
             (Ns::W, Event::Start(e) | Event::Empty(e)) => {
                 let local = e.local_name();
-                if local.as_ref() == "style" && attr(&e, "type").as_deref() == Some("paragraph") {
-                    current = Some((attr(&e, "styleId").unwrap_or_default(), StyleDef::default()));
-                }
-                let Some((_, def)) = current.as_mut() else {
-                    continue;
-                };
-                match local.as_ref() {
-                    "name" => def.name = attr(&e, "val"),
-                    "basedOn" => def.based_on = attr(&e, "val"),
-                    "outlineLvl" => def.outline = attr(&e, "val").and_then(|v| v.parse().ok()),
+                let local = local.as_ref();
+                match local {
+                    "docDefaults" => in_defaults = start,
+                    "rPr" => in_rpr = start,
+                    "style" if attr(&e, "type").as_deref() == Some("paragraph") => {
+                        let id = attr(&e, "styleId").unwrap_or_default();
+                        if attr(&e, "default").is_some_and(|v| v == "1" || v == "true") {
+                            styles.default_para = Some(id.clone());
+                        }
+                        current = Some((id, StyleDef::default()));
+                    }
                     _ => {}
                 }
+                let def = current.as_mut().map(|c| &mut c.1);
+                if in_rpr {
+                    let props = match def {
+                        Some(def) => Some(&mut def.rpr),
+                        None => in_defaults.then_some(&mut styles.defaults),
+                    };
+                    if let Some(props) = props {
+                        props.apply(local, &e);
+                    }
+                } else if let Some(def) = def {
+                    match local {
+                        "name" => def.name = attr(&e, "val"),
+                        "basedOn" => def.based_on = attr(&e, "val"),
+                        "outlineLvl" => def.outline = attr(&e, "val").and_then(|v| v.parse().ok()),
+                        _ => {}
+                    }
+                }
             }
-            (Ns::W, Event::End(e)) if e.local_name().as_ref() == "style" => {
-                styles.extend(current.take());
-            }
+            (Ns::W, Event::End(e)) => match e.local_name().as_ref() {
+                "style" => styles.map.extend(current.take()),
+                "docDefaults" => in_defaults = false,
+                "rPr" => in_rpr = false,
+                _ => {}
+            },
             (_, Event::Eof) => return Ok(styles),
             _ => {}
         }
@@ -360,13 +521,16 @@ fn outline_level(n: u8) -> Option<u8> {
 /// Outline level from the `basedOn` chain, else a `Heading1`..`Heading9` / `heading 1` id or name.
 fn style_level(styles: &Styles, id: &str) -> Option<u8> {
     let (mut seen, mut cur) = (HashSet::new(), Some(id));
-    while let Some(def) = cur.filter(|s| seen.insert(*s)).and_then(|s| styles.get(s)) {
+    while let Some(def) = cur
+        .filter(|s| seen.insert(*s))
+        .and_then(|s| styles.map.get(s))
+    {
         if let Some(n) = def.outline {
             return outline_level(n);
         }
         cur = def.based_on.as_deref();
     }
-    let name = styles.get(id).and_then(|d| d.name.as_deref());
+    let name = styles.map.get(id).and_then(|d| d.name.as_deref());
     [Some(id), name].into_iter().flatten().find_map(|s| {
         let n: u8 = s
             .to_ascii_lowercase()
@@ -424,11 +588,15 @@ impl Wrap {
 struct Para {
     data: ParagraphData,
     outline: Option<u8>,
-    /// bold, italic, underline, strike of the current run
-    fmt: [bool; 4],
+    /// direct formatting of the current run
+    run: RunProps,
+    /// formatting inherited from the paragraph style, resolved at the first text run
+    base: Option<RunProps>,
     wraps: Vec<Wrap>,
     /// open `<w:t>` / `<w:delText>`: depth, is `delText`, decoded text so far
     buf: Option<(usize, bool, String)>,
+    /// `<w:drawing>` elements seen so far
+    drawings: usize,
 }
 
 impl Para {
@@ -437,6 +605,8 @@ impl Para {
             path,
             style: None,
             heading_level: None,
+            align: ParagraphAlign::Left,
+            has_revisions: false,
             text: String::new(),
             segments: Vec::new(),
             bookmark_names: Vec::new(),
@@ -445,9 +615,11 @@ impl Para {
         Para {
             data,
             outline: None,
-            fmt: [false; 4],
+            run: RunProps::default(),
+            base: None,
             wraps: Vec::new(),
             buf: None,
+            drawings: 0,
         }
     }
 
@@ -462,7 +634,7 @@ impl Para {
         }
     }
 
-    fn flush(&mut self, revisions: &mut [RevisionItem]) {
+    fn flush(&mut self, revisions: &mut [RevisionItem], styles: &Styles) {
         let Some((_, del_text, text)) = self.buf.take().filter(|b| !b.2.is_empty()) else {
             return;
         };
@@ -492,13 +664,18 @@ impl Para {
             }
             None if deleted => return,
             None => {
-                let [bold, italic, underline, strike] = self.fmt;
+                let style = self.data.style.as_deref();
+                let base = self.base.get_or_insert_with(|| styles.para_props(style));
+                let run = self.run.clone().or(base);
                 InlineSegment::Text {
                     text: text.clone(),
-                    bold,
-                    italic,
-                    underline,
-                    strike,
+                    bold: run.flag(0),
+                    italic: run.flag(1),
+                    underline: run.flag(2),
+                    strike: run.flag(3),
+                    font: run.font_for(&text),
+                    font_size_half_pt: run.size,
+                    color: run.color().map(str::to_string),
                 }
             }
         };
@@ -517,16 +694,26 @@ struct BodyWalk {
     /// open block containers: `/body`, then each open `<w:tc>`
     stack: Vec<(String, Vec<BodyBlock>)>,
     tables: Vec<TableData>,
+    /// `gridSpan` and `vMerge` of each open `<w:tc>`
+    cells: Vec<(u16, Option<VMerge>)>,
+    /// relationship id to part, for images
+    rels: HashMap<String, String>,
     para: Option<Para>,
     revisions: Vec<RevisionItem>,
     range_anchor: HashMap<String, String>,
     ref_anchor: HashMap<String, String>,
 }
 
-fn parse_body(part: &str, xml: &str, styles: &Styles) -> Result<BodyWalk, DocxError> {
+fn parse_body(
+    part: &str,
+    xml: &str,
+    styles: &Styles,
+    rels: HashMap<String, String>,
+) -> Result<BodyWalk, DocxError> {
     let mut reader = xml_reader(xml);
     let mut walk = BodyWalk {
         stack: vec![("/body".into(), Vec::new())],
+        rels,
         ..BodyWalk::default()
     };
     let mut root = false;
@@ -544,6 +731,15 @@ fn parse_body(part: &str, xml: &str, styles: &Styles) -> Result<BodyWalk, DocxEr
                 }
                 let mark = walk.tracker.open(ns, local);
                 walk.mark(mark, styles);
+                if walk.para.is_some() && (ns, local) == (Ns::W, "drawing") {
+                    let drawing = match event {
+                        Event::Start(_) => read_drawing(&mut reader, part)?,
+                        _ => Drawing::default(),
+                    };
+                    walk.drawing(drawing);
+                    walk.tracker.close();
+                    continue;
+                }
                 if walk.para.is_some() && is_opaque(ns, local) {
                     if matches!(event, Event::Start(_)) {
                         reader
@@ -553,6 +749,7 @@ fn parse_body(part: &str, xml: &str, styles: &Styles) -> Result<BodyWalk, DocxEr
                     walk.tracker.close();
                     continue;
                 }
+                walk.table_start(ns, local, e);
                 walk.para_start(ns, local, e);
                 walk.names.push(if ns == Ns::W {
                     local.to_string()
@@ -574,8 +771,57 @@ fn parse_body(part: &str, xml: &str, styles: &Styles) -> Result<BodyWalk, DocxEr
     }
 }
 
+/// What an inline picture needs from a `<w:drawing>`.
+#[derive(Default)]
+struct Drawing {
+    rel_id: Option<String>,
+    name: Option<String>,
+    extent: Option<(u64, u64)>,
+    /// `<a:ext>` of the picture's own transform
+    ext: Option<(u64, u64)>,
+}
+
+/// Reads to the end of the `<w:drawing>` whose start tag was just read. Text boxes inside it are
+/// passed over like the rest of its content.
+fn read_drawing(reader: &mut NsReader<&[u8]>, part: &str) -> Result<Drawing, DocxError> {
+    let (mut drawing, mut depth) = (Drawing::default(), 1usize);
+    while depth > 0 {
+        let event = next(reader, part)?.1;
+        let e = match &event {
+            Event::Start(e) => {
+                depth += 1;
+                e
+            }
+            Event::Empty(e) => e,
+            Event::End(_) => {
+                depth -= 1;
+                continue;
+            }
+            Event::Eof => return Err(xml_err(part, "<w:drawing> is not closed")),
+            _ => continue,
+        };
+        let size = || {
+            let side = |name: &str| attr(e, name).and_then(|v| v.parse::<u64>().ok());
+            side("cx").zip(side("cy"))
+        };
+        let filled = |v: &String| !v.is_empty();
+        match e.local_name().as_ref() {
+            "extent" => drawing.extent = drawing.extent.or_else(size),
+            "ext" => drawing.ext = drawing.ext.or_else(size),
+            "docPr" if drawing.name.is_none() => {
+                drawing.name = attr(e, "descr")
+                    .filter(filled)
+                    .or_else(|| attr(e, "name").filter(filled));
+            }
+            "blip" => drawing.rel_id = drawing.rel_id.take().or_else(|| attr(e, "embed")),
+            _ => {}
+        }
+    }
+    Ok(drawing)
+}
+
 /// Containers whose inner paragraphs and text are not part of the enclosing paragraph.
-fn is_opaque(ns: Ns, local: &str) -> bool {
+pub(crate) fn is_opaque(ns: Ns, local: &str) -> bool {
     matches!(
         (ns, local),
         (Ns::W, "txbxContent" | "drawing" | "pict") | (Ns::Mc, "AlternateContent")
@@ -598,17 +844,27 @@ impl BodyWalk {
             Mark::Table(path) => self.tables.push(TableData {
                 path,
                 rows: Vec::new(),
+                grid_cols_dxa: Vec::new(),
             }),
             Mark::Row => {
                 if let Some(t) = self.tables.last_mut() {
                     t.rows.push(TableRowData { cells: Vec::new() });
                 }
             }
-            Mark::Cell(path) => self.stack.push((path, Vec::new())),
+            Mark::Cell(path) => {
+                self.stack.push((path, Vec::new()));
+                self.cells.push((1, None));
+            }
             Mark::CellEnd => {
                 let row = self.tables.last_mut().and_then(|t| t.rows.last_mut());
+                let (grid_span, v_merge) = self.cells.pop().unwrap_or((1, None));
                 if let (Some((path, blocks)), Some(row)) = (self.stack.pop(), row) {
-                    row.cells.push(TableCellData { path, blocks });
+                    row.cells.push(TableCellData {
+                        path,
+                        blocks,
+                        grid_span,
+                        v_merge,
+                    });
                 }
             }
             Mark::TableEnd => {
@@ -626,6 +882,63 @@ impl BodyWalk {
         }
     }
 
+    /// Grid columns of the innermost open table and merge settings of the innermost open cell,
+    /// read only from their own `<w:tblGrid>` / `<w:tcPr>`.
+    fn table_start(&mut self, ns: Ns, local: &str, e: &BytesStart) {
+        let (n, depth) = (self.names.len(), self.tracker.depth);
+        if ns != Ns::W || n < 2 || depth < 2 {
+            return;
+        }
+        let owned_by = |kind: &str| self.tracker.top_is(kind, depth - 2);
+        match (
+            self.names[n - 2].as_str(),
+            self.names[n - 1].as_str(),
+            local,
+        ) {
+            ("tbl", "tblGrid", "gridCol") if owned_by("tbl") => {
+                let width = attr(e, "w").and_then(|w| w.parse().ok()).unwrap_or(0);
+                if let Some(table) = self.tables.last_mut() {
+                    table.grid_cols_dxa.push(width);
+                }
+            }
+            ("tc", "tcPr", "gridSpan") if owned_by("tc") => {
+                let span = attr(e, "val").and_then(|v| v.parse::<u16>().ok());
+                if let Some(cell) = self.cells.last_mut() {
+                    cell.0 = span.unwrap_or(1).max(1);
+                }
+            }
+            ("tc", "tcPr", "vMerge") if owned_by("tc") => {
+                let merge = match attr(e, "val").as_deref() {
+                    Some("restart") => VMerge::Restart,
+                    _ => VMerge::Continue,
+                };
+                if let Some(cell) = self.cells.last_mut() {
+                    cell.1 = Some(merge);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Counts a `<w:drawing>` of the open paragraph and records it when it shows a picture.
+    fn drawing(&mut self, drawing: Drawing) {
+        let Some(p) = self.para.as_mut() else { return };
+        let drawing_index = p.drawings;
+        p.drawings += 1;
+        let (Some(rel_id), false) = (drawing.rel_id, p.deleted()) else {
+            return;
+        };
+        let (width_emu, height_emu) = drawing.extent.or(drawing.ext).unwrap_or((0, 0));
+        p.data.segments.push(InlineSegment::Image {
+            part_path: self.rels.get(&rel_id).cloned(),
+            rel_id,
+            drawing_index,
+            name: drawing.name,
+            width_emu,
+            height_emu,
+        });
+    }
+
     fn para_start(&mut self, ns: Ns, local: &str, e: &BytesStart) {
         let Some(p) = self.para.as_mut().filter(|_| ns == Ns::W) else {
             return;
@@ -637,8 +950,19 @@ impl BodyWalk {
                 .map_or("", |i| self.names[i].as_str())
         };
         let (parent, grand, depth) = (up(1), up(2), self.tracker.depth);
+        if matches!(local, "ins" | "del" | "moveFrom" | "moveTo") {
+            p.data.has_revisions = true;
+        }
         match local {
             "pStyle" if (parent, grand) == ("pPr", "p") => p.data.style = attr(e, "val"),
+            "jc" if (parent, grand) == ("pPr", "p") => {
+                p.data.align = match attr(e, "val").as_deref() {
+                    Some("center") => ParagraphAlign::Center,
+                    Some("right" | "end") => ParagraphAlign::Right,
+                    Some("both" | "distribute") => ParagraphAlign::Justify,
+                    _ => ParagraphAlign::Left,
+                };
+            }
             "outlineLvl" if (parent, grand) == ("pPr", "p") => {
                 p.outline = attr(e, "val").and_then(|v| v.parse().ok());
             }
@@ -647,14 +971,11 @@ impl BodyWalk {
                 self.revisions
                     .push(Wrap::new(e, depth, true).item(kind, &p.data.path, "¶"));
             }
-            "r" => p.fmt = [false; 4],
-            "b" | "i" | "u" | "strike" | "dstrike" if (parent, grand) == ("rPr", "r") => {
-                let off = |v: String| matches!(v.as_str(), "0" | "false" | "off" | "none");
-                let on = attr(e, "val").is_none_or(|v| !off(v));
-                p.fmt[["b", "i", "u"]
-                    .iter()
-                    .position(|n| *n == local)
-                    .unwrap_or(3)] = on;
+            "r" => p.run = RunProps::default(),
+            "rFonts" | "sz" | "color" | "b" | "i" | "u" | "strike" | "dstrike"
+                if (parent, grand) == ("rPr", "r") =>
+            {
+                p.run.apply(local, e)
             }
             "ins" | "del" | "moveFrom" | "moveTo" if !matches!(parent, "rPr" | "numPr") => {
                 let mut wrap = Wrap::new(e, depth, matches!(local, "del" | "moveFrom"));
@@ -697,7 +1018,7 @@ impl BodyWalk {
         self.names.pop();
         if let Some(p) = self.para.as_mut() {
             if p.buf.as_ref().is_some_and(|b| b.0 == depth) {
-                p.flush(&mut self.revisions);
+                p.flush(&mut self.revisions, styles);
             }
             p.wraps.pop_if(|w| w.depth == depth);
         }

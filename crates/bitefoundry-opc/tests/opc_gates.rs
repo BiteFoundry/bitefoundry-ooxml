@@ -672,3 +672,135 @@ fn failed_save_leaves_the_original_untouched() {
         .unwrap()
         .contains("₩12.4B"));
 }
+
+#[test]
+fn strip_signatures_handles_bom_and_custom_origin_graph() {
+    use bitefoundry_opc::{
+        add_relationship, ensure_content_type_default, ensure_content_type_override,
+        ContentTypeUpdate,
+    };
+
+    // 1. Real signed_doc.docx has UTF-8 BOMs in `_rels/.rels` and `[Content_Types].xml`.
+    let signed = OpcPackage::open(fixture("negative/signed_doc.docx")).unwrap();
+    assert!(signed.is_digitally_signed().unwrap().is_some());
+    assert!(signed
+        .read_part("_rels/.rels")
+        .unwrap()
+        .starts_with(b"\xEF\xBB\xBF"));
+    assert!(signed
+        .read_part("[Content_Types].xml")
+        .unwrap()
+        .starts_with(b"\xEF\xBB\xBF"));
+
+    let mut patch = PackagePatch::default();
+    patch.strip_signatures();
+    let stripped_bytes = signed.save_patched_to_bytes(&patch).unwrap();
+    let reopened = OpcPackage::from_bytes(stripped_bytes, OpcConfig::default()).unwrap();
+    assert!(reopened.is_digitally_signed().unwrap().is_none());
+    assert!(!reopened
+        .entry_names()
+        .iter()
+        .any(|n| n.to_ascii_lowercase().starts_with("_xmlsignatures/")));
+    let rels_xml = reopened.read_part_xml_utf8("_rels/.rels").unwrap();
+    assert!(!rels_xml.contains("digital-signature/origin"));
+    let ct_xml = reopened.read_part_xml_utf8("[Content_Types].xml").unwrap();
+    assert!(!ct_xml.contains("_xmlsignatures"));
+
+    // 2. Custom-path signature graph (origin -> sig -> cert + paired tags + image content-type edit).
+    let contract = OpcPackage::open(fixture("contract_kr.docx")).unwrap();
+    let root_rels = contract.read_part("_rels/.rels").unwrap();
+    let root_rels_sig = add_relationship(
+        &root_rels,
+        "rIdSig",
+        "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin",
+        "custom/sig/origin.sigs",
+    )
+    .unwrap();
+    let origin_rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/signature" Target="sig1.xml"></Relationship></Relationships>"#;
+    let sig_rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdC" Type="http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/certificate" Target="cert1.cer"/></Relationships>"#;
+    let ct = contract.read_part("[Content_Types].xml").unwrap();
+    let ct_with_sig = ensure_content_type_override(&ct, "/custom/sig/sig1.xml", "application/xml")
+        .unwrap()
+        .unwrap();
+    let mut make_custom = PackagePatch::default();
+    make_custom
+        .replace("_rels/.rels", root_rels_sig)
+        .replace("[Content_Types].xml", ct_with_sig)
+        .add("custom/sig/origin.sigs", Vec::new())
+        .add("custom/sig/_rels/origin.sigs.rels", origin_rels.to_vec())
+        .add("custom/sig/sig1.xml", b"<Signature/>".to_vec())
+        .add("custom/sig/_rels/sig1.xml.rels", sig_rels.to_vec())
+        .add("custom/sig/cert1.cer", b"CERT".to_vec());
+    let custom_bytes = contract.save_patched_to_bytes(&make_custom).unwrap();
+    let custom_pkg = OpcPackage::from_bytes(custom_bytes, OpcConfig::default()).unwrap();
+    assert!(custom_pkg.is_digitally_signed().unwrap().is_some());
+
+    // Compose signature stripping with a pending `[Content_Types].xml` PNG Default addition.
+    let ct2 = custom_pkg.read_part("[Content_Types].xml").unwrap();
+    let ContentTypeUpdate::Updated(ct_png) =
+        ensure_content_type_default(&ct2, "png", "image/png").unwrap()
+    else {
+        panic!("expected png default to be added");
+    };
+    let mut strip_patch = PackagePatch::default();
+    strip_patch
+        .replace("[Content_Types].xml", ct_png)
+        .strip_signatures();
+    let clean_bytes = custom_pkg.save_patched_to_bytes(&strip_patch).unwrap();
+    let clean_pkg = OpcPackage::from_bytes(clean_bytes, OpcConfig::default()).unwrap();
+    assert!(clean_pkg.is_digitally_signed().unwrap().is_none());
+    for gone in [
+        "custom/sig/origin.sigs",
+        "custom/sig/_rels/origin.sigs.rels",
+        "custom/sig/sig1.xml",
+        "custom/sig/_rels/sig1.xml.rels",
+        "custom/sig/cert1.cer",
+    ] {
+        assert!(!clean_pkg.has_part(gone), "expected {gone} to be stripped");
+    }
+    let final_ct = clean_pkg.read_part_xml_utf8("[Content_Types].xml").unwrap();
+    assert!(final_ct.contains(r#"Extension="png""#));
+    assert!(!final_ct.contains("custom/sig/sig1.xml"));
+}
+
+#[test]
+fn create_and_manifest_splice_helpers_handle_bom_empty_roots_and_conflicts() {
+    use bitefoundry_opc::{
+        add_relationship, ensure_content_type_default, ensure_content_type_override,
+        ContentTypeUpdate,
+    };
+
+    let empty_rels = b"\xEF\xBB\xBF<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>";
+    let with_rel = add_relationship(empty_rels, "rId1", "urn:test", "media/a&b.png").unwrap();
+    let parsed = parse_relationships("t.rels", &with_rel).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].target, "media/a&b.png");
+
+    let ct = b"\xEF\xBB\xBF<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>";
+    assert_eq!(
+        ensure_content_type_default(ct, "XML", "application/xml").unwrap(),
+        ContentTypeUpdate::Unchanged
+    );
+    assert!(matches!(
+        ensure_content_type_default(ct, "xml", "text/xml").unwrap(),
+        ContentTypeUpdate::Conflict { existing } if existing == "application/xml"
+    ));
+    let ContentTypeUpdate::Updated(ct2) =
+        ensure_content_type_default(ct, "png", "image/png").unwrap()
+    else {
+        panic!("expected Updated");
+    };
+    let ct3 = ensure_content_type_override(&ct2, "word/media/image1.png", "image/png")
+        .unwrap()
+        .unwrap();
+    assert!(
+        ensure_content_type_override(&ct3, "/word/media/image1.png", "image/png")
+            .unwrap()
+            .is_none()
+    );
+
+    let created =
+        OpcPackage::create(&[("[Content_Types].xml", &ct3), ("_rels/.rels", &with_rel)]).unwrap();
+    assert!(created.has_part("[Content_Types].xml"));
+    assert!(created.has_part("_rels/.rels"));
+}

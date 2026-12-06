@@ -79,8 +79,8 @@ jobs:
           for pkg in bitefoundry-opc bitefoundry-xlsx bitefoundry-docx; do
             cargo tree -p "$pkg" --no-default-features -e normal --locked --prefix none > "${pkg}-tree.txt"
             cat "${pkg}-tree.txt"
-            if grep -E '^(ratatui|reqwest|axum|fontdb|ironcalc[a-z_]*|serde) v' "${pkg}-tree.txt"; then
-              echo "::error::${pkg} default build must stay free of ratatui/reqwest/axum/fontdb/ironcalc/serde"
+            if grep -E '^(ratatui|reqwest|axum|fontdb|ironcalc[a-z_]*|serde|cosmic-text|image) v' "${pkg}-tree.txt"; then
+              echo "::error::${pkg} default build must stay free of ratatui/reqwest/axum/fontdb/ironcalc/serde/cosmic-text/image"
               exit 1
             fi
           done

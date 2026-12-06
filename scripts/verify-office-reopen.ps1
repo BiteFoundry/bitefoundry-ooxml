@@ -17,6 +17,7 @@ param(
     [switch]$RequireOfficeCli,
     [hashtable]$DocxExpectBookmarks,
     [hashtable]$DocxExpectTableCells,
+    [hashtable]$DocxExpectTableDims,
     [hashtable]$DocxExpectCounts
 )
 
@@ -68,19 +69,32 @@ function Test-Docx([string]$Path) {
         $word.DisplayAlerts = 0 # wdAlertsNone
         $doc = $word.Documents.Open($Path, $false, $true, $false)
         $counts = @{
-            Paragraphs = $doc.Paragraphs.Count
-            Bookmarks  = $doc.Bookmarks.Count
-            Revisions  = $doc.Revisions.Count
-            Comments   = $doc.Comments.Count
-            Tables     = $doc.Tables.Count
+            Paragraphs   = $doc.Paragraphs.Count
+            Bookmarks    = $doc.Bookmarks.Count
+            Revisions    = $doc.Revisions.Count
+            Comments     = $doc.Comments.Count
+            Tables       = $doc.Tables.Count
+            InlineShapes = $doc.InlineShapes.Count
         }
-        Write-Output ('  paragraphs={0}, bookmarks={1}, revisions={2}, comments={3}, tables={4}' -f $counts.Paragraphs, $counts.Bookmarks, $counts.Revisions, $counts.Comments, $counts.Tables)
+        Write-Output ('  paragraphs={0}, bookmarks={1}, revisions={2}, comments={3}, tables={4}, inline_shapes={5}' -f $counts.Paragraphs, $counts.Bookmarks, $counts.Revisions, $counts.Comments, $counts.Tables, $counts.InlineShapes)
         if ($DocxExpectCounts) {
             foreach ($k in $DocxExpectCounts.Keys) {
                 $actual = $counts[$k]
                 $expected = $DocxExpectCounts[$k]
                 if ($actual -ne $expected) {
                     throw "docx count mismatch for ${k}: expected $expected, got $actual"
+                }
+            }
+        }
+        if ($DocxExpectTableDims) {
+            foreach ($tKey in $DocxExpectTableDims.Keys) {
+                $t = [int]$tKey
+                $tbl = $doc.Tables.Item($t)
+                $actual = '{0}x{1}' -f $tbl.Rows.Count, $tbl.Columns.Count
+                $expected = $DocxExpectTableDims[$tKey]
+                Write-Output ("  table({0}) dims={1}" -f $t, $actual)
+                if ($actual -ne $expected) {
+                    throw "table($t) dims mismatch: expected '$expected', got '$actual'"
                 }
             }
         }

@@ -1,6 +1,9 @@
 //! Lossless pure-Rust ISO/IEC 29500 (`.docx` / `.docm`) document reader, revision & comment
-//! extractor, boundary-safe split-run `fill` patcher, and optional `ratatui 0.30` viewer (`tui`).
+//! extractor, boundary-safe split-run `fill` patcher, surgical structural/content editor, and
+//! optional `ratatui 0.30` viewer (`tui`).
 
+pub mod blank;
+pub mod edit;
 pub mod fill;
 pub mod reader;
 pub mod types;
@@ -9,9 +12,10 @@ pub mod types;
 pub mod tui;
 
 pub use types::{
-    BodyBlock, CommentItem, DocOutline, DocTarget, DocxError, FillChange, FillOutcome, GetContent,
-    HeadingItem, InlineSegment, ParagraphData, RevisionItem, RevisionKind, TableCellData,
-    TableCellStep, TableData, TableRowData,
+    BodyBlock, CommentItem, DocEdit, DocOutline, DocTarget, DocxError, EditOptions, EditOutcome,
+    FillChange, FillOutcome, GetContent, HeadingItem, InlineSegment, ParagraphAlign, ParagraphData,
+    RevisionItem, RevisionKind, StyledRunInput, TableCellData, TableCellStep, TableData,
+    TableRowData, VMerge,
 };
 
 use bitefoundry_opc::{OpcConfig, OpcPackage};
@@ -49,6 +53,16 @@ impl DocxDocument {
     pub fn from_bytes(bytes: Vec<u8>, cfg: OpcConfig) -> Result<Self, DocxError> {
         let package = OpcPackage::from_bytes(bytes, cfg)?;
         reader::load_document(package, None)
+    }
+
+    /// Creates a minimal Word-compliant blank `.docx` document in memory.
+    pub fn create_blank() -> Result<Self, DocxError> {
+        blank::create_blank()
+    }
+
+    /// Reads raw bytes of an internal OPC part (e.g. `"word/media/image1.png"`).
+    pub fn read_part_bytes(&self, part: &str) -> Result<Vec<u8>, DocxError> {
+        Ok(self.package.read_part(part)?)
     }
 
     /// Main WordprocessingML part path resolved from `_rels/.rels` (e.g. `"word/document.xml"`).
@@ -100,5 +114,26 @@ impl DocxDocument {
         vars: &BTreeMap<String, String>,
     ) -> Result<FillOutcome, DocxError> {
         fill::fill_save(self, dst.as_ref(), vars)
+    }
+
+    /// Applies an ordered batch of [`DocEdit`] operations, returning patched `.docx`/`.docm`
+    /// bytes without touching disk.
+    pub fn apply_edits_bytes(
+        &self,
+        edits: &[DocEdit],
+        opts: &EditOptions,
+    ) -> Result<(Vec<u8>, EditOutcome), DocxError> {
+        edit::apply_edits_bytes(self, edits, opts)
+    }
+
+    /// Applies an ordered batch of [`DocEdit`] operations and atomically writes the result to
+    /// `dst` (may overwrite `self.source_path`). On any failure, `dst` is left untouched.
+    pub fn apply_edits_save(
+        &self,
+        dst: impl AsRef<Path>,
+        edits: &[DocEdit],
+        opts: &EditOptions,
+    ) -> Result<EditOutcome, DocxError> {
+        edit::apply_edits_save(self, dst.as_ref(), edits, opts)
     }
 }

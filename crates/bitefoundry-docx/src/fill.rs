@@ -6,7 +6,7 @@ use crate::reader::{attr, decode_ref, next, xml_reader, Mark, Ns, Tracker};
 use crate::types::{DocxError, FillChange, FillOutcome};
 use crate::DocxDocument;
 use bitefoundry_opc::{xml_escape_text, PackagePatch};
-use quick_xml::events::Event;
+use quick_xml::events::{BytesStart, Event};
 use std::collections::BTreeMap;
 use std::fs;
 use std::mem::take;
@@ -63,15 +63,28 @@ fn same_file(src: &Path, dst: &Path) -> bool {
     false
 }
 
+/// Characters XML 1.0 cannot carry, not even as a character reference.
+pub(crate) fn illegal_xml_char(c: &char) -> bool {
+    (*c < ' ' && !matches!(c, '\t' | '\n' | '\r')) || matches!(c, '\u{FFFE}' | '\u{FFFF}')
+}
+
+/// Follows the complex-field depth across paragraphs: `<w:fldChar>` `begin` opens, `end` closes.
+pub(crate) fn track_fld(ns: Ns, local: &str, e: &BytesStart, fld: &mut usize) {
+    if (ns, local) == (Ns::W, "fldChar") {
+        match attr(e, "fldCharType").as_deref() {
+            Some("begin") => *fld += 1,
+            Some("end") => *fld = fld.saturating_sub(1),
+            _ => {}
+        }
+    }
+}
+
 fn validate(vars: &Vars) -> Result<(), DocxError> {
     for (key, value) in vars {
         if key.is_empty() || key.contains(['\r', '\n', '\0', '{', '}']) {
             return Err(DocxError::InvalidFillKey(key.clone()));
         }
-        let illegal = |c: &char| {
-            (*c < ' ' && !matches!(c, '\t' | '\n' | '\r')) || matches!(c, '\u{FFFE}' | '\u{FFFF}')
-        };
-        if let Some(c) = value.chars().find(illegal) {
+        if let Some(c) = value.chars().find(illegal_xml_char) {
             let detail = format!("character U+{:04X} is not allowed in XML 1.0", c as u32);
             return Err(DocxError::InvalidFillValue {
                 key: key.clone(),
@@ -104,13 +117,7 @@ fn build_patch(doc: &DocxDocument, vars: &Vars) -> Result<(PackagePatch, FillOut
             Event::Start(e) | Event::Empty(e) => {
                 let local = e.local_name();
                 let local = local.as_ref();
-                if (ns, local) == (Ns::W, "fldChar") {
-                    match attr(e, "fldCharType").as_deref() {
-                        Some("begin") => fld += 1,
-                        Some("end") => fld = fld.saturating_sub(1),
-                        _ => {}
-                    }
-                }
+                track_fld(ns, local, e, &mut fld);
                 if let Mark::Para(path) = tracker.open(ns, local) {
                     para = Some(Para {
                         path,

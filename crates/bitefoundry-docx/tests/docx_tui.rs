@@ -22,6 +22,9 @@ fn text(s: &str) -> InlineSegment {
         italic: false,
         underline: false,
         strike: false,
+        font: None,
+        font_size_half_pt: None,
+        color: None,
     }
 }
 
@@ -30,6 +33,8 @@ fn para_data(path: &str, segments: Vec<InlineSegment>) -> ParagraphData {
         path: path.to_string(),
         style: None,
         heading_level: None,
+        align: bitefoundry_docx::ParagraphAlign::Left,
+        has_revisions: false,
         text: String::new(),
         segments,
         bookmark_names: Vec::new(),
@@ -67,10 +72,13 @@ fn table(path: &str, rows: Vec<Vec<Vec<BodyBlock>>>) -> BodyBlock {
                     .map(|(c, blocks)| TableCellData {
                         path: format!("{path}/tr[{}]/tc[{}]", r + 1, c + 1),
                         blocks,
+                        grid_span: 1,
+                        v_merge: None,
                     })
                     .collect(),
             })
             .collect(),
+        grid_cols_dxa: Vec::new(),
     })
 }
 
@@ -256,6 +264,9 @@ fn redlines_show_author_markers_in_color_and_no_color() {
                 italic: false,
                 underline: false,
                 strike: false,
+                font: None,
+                font_size_half_pt: None,
+                color: None,
             },
             InlineSegment::Inserted {
                 id: "1".into(),
@@ -282,6 +293,9 @@ fn redlines_show_author_markers_in_color_and_no_color() {
                 italic: true,
                 underline: false,
                 strike: true,
+                font: None,
+                font_size_half_pt: None,
+                color: None,
             },
             InlineSegment::LineBreak,
             text("다음 줄"),
