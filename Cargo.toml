@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/bitefoundry-opc",
+    "crates/bitefoundry-xlsx",
 ]
 
 [workspace.package]
@@ -12,7 +13,14 @@ repository = "https://github.com/BiteFoundry/bitefoundry-ooxml"
 
 [workspace.dependencies]
 bitefoundry-opc = { path = "crates/bitefoundry-opc", version = "0.1.0" }
+bitefoundry-xlsx = { path = "crates/bitefoundry-xlsx", version = "0.1.0", default-features = false }
+bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.11.1", default-features = false }
+ironcalc = "=0.9.1"
+ironcalc_base = "=0.9.1"
 quick-xml = "0.42.0"
+ratatui = { version = "0.30", default-features = false }
+serde = { version = "1", features = ["derive"] }
+unicode-width = "0.2"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [profile.ci]

@@ -25,8 +25,41 @@ jobs:
       workspace: true
       check-no-default-features: false
 
+  all-features:
+    name: OOXML CI (all-features)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      RUST_BACKTRACE: 1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - name: Install CI tools
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-nextest
+      - name: Cache Rust build # zizmor: ignore[cache-poisoning] - non-publishing CI check
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ooxml-all-features
+      - name: Check (all-features)
+        run: cargo check --workspace --profile ci --locked --all-features --all-targets
+      - name: Clippy (all-features)
+        run: cargo clippy --workspace --profile ci --all-features --all-targets -- -D warnings
+      - name: Test (all-features)
+        run: cargo nextest run --workspace --cargo-profile ci --all-features --all-targets
+      - name: Doc tests (all-features)
+        run: cargo test --workspace --profile ci --all-features --doc
+
   opc-dep-hygiene:
-    name: bitefoundry-opc dependency hygiene
+    name: Default-feature dependency hygiene
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -37,11 +70,13 @@ jobs:
           persist-credentials: false
       - name: Install Rust toolchain
         run: rustup toolchain install --no-self-update
-      - name: Reject TUI/HTTP/font/calc crates in bitefoundry-opc
+      - name: Reject TUI/HTTP/font/calc crates in default builds
         run: |
-          cargo tree -p bitefoundry-opc -e normal --locked --prefix none > opc-tree.txt
-          cat opc-tree.txt
-          if grep -E '^(ratatui|reqwest|axum|fontdb|ironcalc[a-z_]*) v' opc-tree.txt; then
-            echo "::error::bitefoundry-opc must stay pure OPC (no ratatui/reqwest/axum/fontdb/ironcalc)"
-            exit 1
-          fi
+          for pkg in bitefoundry-opc bitefoundry-xlsx; do
+            cargo tree -p "$pkg" --no-default-features -e normal --locked --prefix none > "${pkg}-tree.txt"
+            cat "${pkg}-tree.txt"
+            if grep -E '^(ratatui|reqwest|axum|fontdb|ironcalc[a-z_]*) v' "${pkg}-tree.txt"; then
+              echo "::error::${pkg} default build must stay free of ratatui/reqwest/axum/fontdb/ironcalc"
+              exit 1
+            fi
+          done
