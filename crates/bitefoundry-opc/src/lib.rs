@@ -143,6 +143,7 @@ impl From<ZipError> for OpcError {
 
 /// A checked OPC package, held in memory as its original (compressed) bytes.
 pub struct OpcPackage {
+    bytes: Arc<[u8]>,
     zip: ZipArchive<Cursor<Arc<[u8]>>>,
     names: Vec<String>,
 }
@@ -163,7 +164,8 @@ impl OpcPackage {
     /// Checks every entry: a safe name, no duplicate part, and the total inflated size streamed
     /// through `cfg.max_unpacked_bytes` (reading each entry to its end also verifies its CRC32).
     pub fn from_bytes(bytes: Vec<u8>, cfg: OpcConfig) -> Result<Self, OpcError> {
-        let mut zip = ZipArchive::new(Cursor::new(Arc::<[u8]>::from(bytes)))?;
+        let bytes = Arc::<[u8]>::from(bytes);
+        let mut zip = ZipArchive::new(Cursor::new(Arc::clone(&bytes)))?;
         if zip.has_duplicate_names() {
             return Err(OpcError::DuplicatePart(
                 "two ZIP entries have the same name".into(),
@@ -190,7 +192,12 @@ impl OpcPackage {
             left -= inflated;
             names.push(name);
         }
-        Ok(Self { zip, names })
+        Ok(Self { bytes, zip, names })
+    }
+
+    /// The original compressed package bytes.
+    pub fn source_bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
     /// Entry names in archive order.

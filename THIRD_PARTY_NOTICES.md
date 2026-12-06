@@ -8,3 +8,6 @@ Any selectively ported upstream Rust modules or open-license (`SIL OFL 1.1` / `A
 
 - **`zip`** (MIT) — https://github.com/zip-rs/zip2
 - **`quick-xml`** (MIT) — https://github.com/tafia/quick-xml
+- **`ironcalc` / `ironcalc_base` (`=0.9.1`, optional `calc` feature)** (MIT OR Apache-2.0) — https://github.com/ironcalc/IronCalc
+- **`ratatui` (optional `tui` feature)** (MIT) — https://github.com/ratatui/ratatui
+- **`unicode-width` (optional `tui` feature)** (MIT OR Apache-2.0) — https://github.com/unicode-rs/unicode-width

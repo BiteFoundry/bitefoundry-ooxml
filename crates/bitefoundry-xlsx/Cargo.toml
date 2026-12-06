@@ -1,0 +1,27 @@
+[package]
+name = "bitefoundry-xlsx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lossless pure-Rust ISO/IEC 29500 (.xlsx/.xlsm) spreadsheet reader, surgical cell editor, optional IronCalc recalculation, and Ratatui virtualized grid widget"
+
+[features]
+default = []
+serde = ["dep:serde"]
+calc = ["dep:ironcalc", "dep:ironcalc_base"]
+tui = ["dep:ratatui", "dep:unicode-width", "dep:bitefoundry-theme"]
+
+[dependencies]
+bitefoundry-opc.workspace = true
+quick-xml.workspace = true
+
+bitefoundry-theme = { workspace = true, optional = true }
+ironcalc = { workspace = true, optional = true }
+ironcalc_base = { workspace = true, optional = true }
+ratatui = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+unicode-width = { workspace = true, optional = true }
+
+[dev-dependencies]
+zip.workspace = true
