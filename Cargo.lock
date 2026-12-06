@@ -72,8 +72,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitefoundry-docx"
+version = "0.2.0"
+dependencies = [
+ "bitefoundry-opc",
+ "bitefoundry-theme",
+ "quick-xml",
+ "ratatui",
+ "serde",
+ "unicode-width",
+ "zip",
+]
+
+[[package]]
 name = "bitefoundry-opc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "quick-xml",
  "zip",
@@ -95,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-xlsx"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bitefoundry-opc",
  "bitefoundry-theme",

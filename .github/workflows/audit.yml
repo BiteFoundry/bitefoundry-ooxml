@@ -6,12 +6,14 @@ on:
       - main
     paths:
       - 'Cargo.toml'
+      - 'crates/*/Cargo.toml'
       - 'Cargo.lock'
       - 'deny.toml'
       - '.github/workflows/**'
   pull_request:
     paths:
       - 'Cargo.toml'
+      - 'crates/*/Cargo.toml'
       - 'Cargo.lock'
       - 'deny.toml'
       - '.github/workflows/**'
