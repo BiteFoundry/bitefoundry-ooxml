@@ -40,16 +40,20 @@ pub(crate) fn fill_save(
     Ok(outcome)
 }
 
-/// Same file after resolving links, `..`, relative paths and (on Windows) letter case; on Unix
-/// also the same `(dev, inode)`, which catches hard links.
-fn same_file(src: &Path, dst: &Path) -> bool {
+/// Same file after resolving links, `..`, relative paths and (on Windows) letter case and `\\?\`
+/// verbatim prefix; on Unix also the same `(dev, inode)`, which catches hard links.
+pub(crate) fn same_file(src: &Path, dst: &Path) -> bool {
     let resolve = |p: &Path| -> PathBuf {
         fs::canonicalize(p)
             .or_else(|_| std::path::absolute(p))
             .unwrap_or_else(|_| p.to_path_buf())
     };
     let (a, b) = (resolve(src), resolve(dst));
-    let fold = |p: &Path| p.to_string_lossy().to_lowercase();
+    let fold = |p: &Path| {
+        let s = p.to_string_lossy();
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        s.to_lowercase()
+    };
     if a == b || (cfg!(windows) && fold(&a) == fold(&b)) {
         return true;
     }

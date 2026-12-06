@@ -275,6 +275,10 @@ impl DocViewer<'_> {
         if let Some(level) = p.heading_level {
             let marker = format!("{} ", "#".repeat(usize::from(level)));
             push(&mut cells, &marker, base, None);
+        } else if let Some(list) = &p.list {
+            let indent = "  ".repeat(usize::from(list.ilvl));
+            let marker = format!("{indent}{} ", list.marker);
+            push(&mut cells, &marker, base, None);
         }
         for seg in &p.segments {
             match seg {
@@ -311,6 +315,9 @@ impl DocViewer<'_> {
                 }
                 InlineSegment::Tab => push(&mut cells, "    ", base, None),
                 InlineSegment::LineBreak => push(&mut cells, "\n", base, None),
+                InlineSegment::PageBreak => {
+                    push(&mut cells, "\n─── Page Break ───\n", t.muted_style(), None)
+                }
             }
         }
         for (i, id) in p.comment_ids.iter().enumerate() {

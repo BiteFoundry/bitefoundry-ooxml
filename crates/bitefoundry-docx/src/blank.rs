@@ -6,6 +6,7 @@ use crate::DocxDocument;
 use bitefoundry_opc::OpcPackage;
 
 const W: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+const R: &str = r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
 const HEAD: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
 const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const RELS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
@@ -31,7 +32,7 @@ pub(crate) fn create_blank() -> Result<DocxDocument, DocxError> {
     }
     styles.push_str("</w:styles>");
     let document = format!(
-        r#"{HEAD}<w:document {W}><w:body><w:p/><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>"#
+        r#"{HEAD}<w:document {W} {R}><w:body><w:p/><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>"#
     );
     let package = OpcPackage::create(&[
         ("[Content_Types].xml", content_types.as_bytes()),

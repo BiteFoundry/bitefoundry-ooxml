@@ -1,0 +1,593 @@
+//! Lossless table cell styling (`w:shd`, `w:vAlign`, `w:tcBorders`), grid-footprint resolution,
+//! and rectangular cell merge / split operations.
+
+use crate::edit::{check_chars, invalid, splice, splice_props_container, Batch};
+use crate::reader::{attr, hex_color, next, xml_reader, Mark, Ns, Tracker};
+use crate::types::{
+    BorderSpec, CellBorders, CellVAlign, DocTarget, DocxError, PropChange, TableCellData,
+    TableData, TableRowData, VMerge,
+};
+use quick_xml::escape::escape;
+use quick_xml::events::{BytesStart, Event};
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+/// ECMA-376 `CT_TcPr` child order.
+pub const TCPR_ORDER: &[&str] = &[
+    "cnfStyle",
+    "tcW",
+    "gridSpan",
+    "hMerge",
+    "vMerge",
+    "tcBorders",
+    "shd",
+    "noWrap",
+    "tcMar",
+    "textDirection",
+    "tcFitText",
+    "vAlign",
+    "hideMark",
+    "headers",
+    "cellIns",
+    "cellDel",
+    "cellMerge",
+    "tcPrChange",
+];
+
+/// ECMA-376 `CT_TblPr` child order.
+pub const TBLPR_ORDER: &[&str] = &[
+    "tblStyle",
+    "tblpPr",
+    "tblOverlap",
+    "bidiVisual",
+    "tblStyleRowBandSize",
+    "tblStyleColBandSize",
+    "tblW",
+    "jc",
+    "tblCellSpacing",
+    "tblInd",
+    "tblBorders",
+    "shd",
+    "tblLayout",
+    "tblCellMar",
+    "tblLook",
+    "tblCaption",
+    "tblDescription",
+    "tblPrChange",
+];
+
+/// ECMA-376 `CT_TcBorders` / `CT_TblBorders` child order (`start`/`end` share `left`/`right`).
+pub const BORDERS_ORDER: &[&str] = &[
+    "top", "left", "bottom", "right", "insideH", "insideV", "tl2br", "tr2bl",
+];
+
+/// Resolved visual footprint of one logical master cell in a table grid (0-based indices).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellFootprint {
+    pub physical_row: usize,
+    pub physical_col: usize,
+    pub col_start: usize,
+    pub col_span: usize,
+    pub row_start: usize,
+    pub row_span: usize,
+}
+
+/// Resolves every master cell's visual grid footprint (accounting for `gridBefore`, `gridSpan`,
+/// and vertical `vMerge` chains). Shared by the engine and Canvas table renderer/hit-tester.
+pub fn resolve_table_footprints(table: &TableData) -> Vec<CellFootprint> {
+    let cell = |c: &TableCellData| (usize::from(c.grid_span.max(1)), c.v_merge);
+    let row = |r: &TableRowData| {
+        (
+            usize::from(r.grid_before),
+            r.cells.iter().map(cell).collect(),
+        )
+    };
+    footprints(table.rows.iter().map(row))
+}
+
+/// Footprints of rows given as `(grid_before, [(grid_span, v_merge)])`. A continuation extends
+/// the chain right above it; one with nothing to continue stands as its own cell.
+fn footprints(
+    rows: impl Iterator<Item = (usize, Vec<(usize, Option<VMerge>)>)>,
+) -> Vec<CellFootprint> {
+    let mut out: Vec<CellFootprint> = Vec::new();
+    // grid column -> index in `out` of the vertical chain running down it
+    let mut chains: BTreeMap<usize, usize> = BTreeMap::new();
+    for (r, (grid_before, cells)) in rows.enumerate() {
+        let mut col = grid_before;
+        for (c, (span, v_merge)) in cells.into_iter().enumerate() {
+            let above = chains.get(&col).copied().filter(|&i| {
+                v_merge == Some(VMerge::Continue)
+                    && out[i].row_start + out[i].row_span == r
+                    && out[i].col_span == span
+            });
+            match above {
+                Some(i) => out[i].row_span += 1,
+                None => {
+                    if v_merge.is_some() {
+                        chains.insert(col, out.len());
+                    } else {
+                        chains.remove(&col);
+                    }
+                    out.push(CellFootprint {
+                        physical_row: r,
+                        physical_col: c,
+                        col_start: col,
+                        col_span: span,
+                        row_start: r,
+                        row_span: 1,
+                    });
+                }
+            }
+            col += span;
+        }
+    }
+    out
+}
+
+// ---- scanning the live XML ----
+
+/// One direct `<w:tc>` of the scanned table.
+#[derive(Default)]
+struct Tc {
+    span: Range<usize>,
+    /// end of the `<w:tc>` start tag
+    open_end: usize,
+    /// start of `</w:tc>` (`span.end` for `<w:tc/>`)
+    close: usize,
+    tcpr: Option<Range<usize>>,
+    /// direct children of `<w:tcPr>`
+    props: Vec<(String, Range<usize>)>,
+    /// grid column the cell starts in
+    col: usize,
+    grid_span: usize,
+    v_merge: Option<VMerge>,
+}
+
+impl Tc {
+    /// The block content: everything after `<w:tcPr>` up to `</w:tc>`.
+    fn inner<'a>(&self, xml: &'a str) -> &'a str {
+        &xml[self.tcpr.as_ref().map_or(self.open_end, |t| t.end)..self.close]
+    }
+
+    /// The start tag, never self-closing.
+    fn head(&self, xml: &str) -> String {
+        let tag = &xml[self.span.start..self.open_end];
+        match tag.strip_suffix("/>") {
+            Some(open) => format!("{open}>"),
+            None => tag.to_string(),
+        }
+    }
+
+    fn tcpr_xml(&self, xml: &str, sets: &[(&str, String)]) -> String {
+        let raw = self.tcpr.clone().map(|t| &xml[t]);
+        splice_props_container(raw, "w:tcPr", TCPR_ORDER, sets)
+    }
+}
+
+#[derive(Default)]
+struct Tr {
+    grid_before: usize,
+    cells: Vec<Tc>,
+}
+
+/// The direct rows and cells of one table, never a nested table's.
+#[derive(Default)]
+struct Grid {
+    /// `<w:tblGrid>` column widths
+    cols: Vec<u32>,
+    rows: Vec<Tr>,
+}
+
+impl Grid {
+    /// Takes an element that starts inside the table; `at` names its ancestors below the table.
+    fn start(&mut self, at: &[&str], name: &str, e: &BytesStart, span: Range<usize>) {
+        let number = || attr(e, "val").and_then(|v| v.parse::<usize>().ok());
+        match (at, name) {
+            (["tblGrid"], "gridCol") => {
+                let width = attr(e, "w").and_then(|w| w.parse().ok());
+                self.cols.push(width.unwrap_or(0));
+            }
+            ([], "tr") => self.rows.push(Tr::default()),
+            _ => {}
+        }
+        let Some(row) = self.rows.last_mut() else {
+            return;
+        };
+        match (at, name) {
+            (["tr", "trPr"], "gridBefore") => row.grid_before = number().unwrap_or(0),
+            (["tr"], "tc") => row.cells.push(Tc {
+                open_end: span.end,
+                close: span.end,
+                span: span.clone(),
+                grid_span: 1,
+                ..Tc::default()
+            }),
+            _ => {}
+        }
+        let Some(cell) = row.cells.last_mut() else {
+            return;
+        };
+        match (at, name) {
+            (["tr", "tc"], "tcPr") => cell.tcpr = Some(span),
+            (["tr", "tc", "tcPr"], _) => {
+                match name {
+                    "gridSpan" => cell.grid_span = number().unwrap_or(1).max(1),
+                    "vMerge" => {
+                        cell.v_merge = Some(match attr(e, "val").as_deref() {
+                            Some("restart") => VMerge::Restart,
+                            _ => VMerge::Continue,
+                        });
+                    }
+                    _ => {}
+                }
+                cell.props.push((name.to_string(), span));
+            }
+            _ => {}
+        }
+    }
+
+    /// Takes the end tag (or the whole empty element) of an element [`Grid::start`] saw.
+    fn end(&mut self, at: &[&str], name: &str, span: Range<usize>) {
+        let Some(cell) = self.rows.last_mut().and_then(|r| r.cells.last_mut()) else {
+            return;
+        };
+        match (at, name) {
+            (["tr"], "tc") => {
+                if span.start != cell.span.start {
+                    cell.close = span.start;
+                }
+                cell.span.end = span.end;
+            }
+            (["tr", "tc"], "tcPr") => {
+                if let Some(tcpr) = cell.tcpr.as_mut() {
+                    tcpr.end = span.end;
+                }
+            }
+            (["tr", "tc", "tcPr"], _) => {
+                if let Some(prop) = cell.props.last_mut() {
+                    prop.1.end = span.end;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn footprints(&self) -> Vec<CellFootprint> {
+        let cells = |r: &Tr| r.cells.iter().map(|c| (c.grid_span, c.v_merge)).collect();
+        footprints(self.rows.iter().map(|r| (r.grid_before, cells(r))))
+    }
+
+    /// `<w:tcW>` for grid columns `col..col + span`, when `<w:tblGrid>` has them all.
+    fn tcw(&self, col: usize, span: usize) -> Option<String> {
+        let width: u32 = self.cols.get(col..col + span)?.iter().sum();
+        Some(format!(r#"<w:tcW w:w="{width}" w:type="dxa"/>"#))
+    }
+}
+
+/// Reads the direct rows and cells of the table at `path`.
+fn scan_table(xml: &str, part: &str, path: &str) -> Result<Grid, DocxError> {
+    let (mut reader, mut tracker) = (xml_reader(xml), Tracker::default());
+    let (mut grid, mut base) = (Grid::default(), None::<usize>);
+    let mut names: Vec<String> = Vec::new();
+    loop {
+        let start = reader.buffer_position() as usize;
+        let (ns, event) = next(&mut reader, part)?;
+        let span = start..reader.buffer_position() as usize;
+        let closes = match &event {
+            Event::Start(e) | Event::Empty(e) => {
+                let local = e.local_name();
+                let name = if ns == Ns::W { local.as_ref() } else { "" };
+                let mark = tracker.open(ns, local.as_ref());
+                if base.is_some() {
+                    let at: Vec<&str> = names.iter().map(String::as_str).collect();
+                    grid.start(&at, name, e, span.clone());
+                    names.push(name.to_string());
+                } else if matches!(mark, Mark::Table(found) if found == path) {
+                    base = Some(tracker.depth);
+                }
+                matches!(event, Event::Empty(_))
+            }
+            Event::End(_) => true,
+            Event::Eof => return Err(DocxError::TargetNotFound(path.to_string())),
+            _ => false,
+        };
+        if closes {
+            if base == Some(tracker.depth) {
+                break;
+            }
+            if let Some(name) = names.pop() {
+                let at: Vec<&str> = names.iter().map(String::as_str).collect();
+                grid.end(&at, &name, span);
+            }
+            tracker.close();
+        }
+    }
+    for row in &mut grid.rows {
+        let mut col = row.grid_before;
+        for cell in &mut row.cells {
+            cell.col = col;
+            col += cell.grid_span;
+        }
+    }
+    Ok(grid)
+}
+
+/// The canonical path of a table target.
+fn table_target(path: &str) -> Result<String, DocxError> {
+    match DocTarget::parse(path)? {
+        target @ DocTarget::Table { .. } => Ok(target.to_path_string()),
+        _ => invalid(format!("{path}: not a table path")),
+    }
+}
+
+/// Whether cell content is nothing or one paragraph holding at most its `<w:pPr>`.
+fn is_blank(inner: &str) -> bool {
+    let (mut reader, mut depth, mut paragraphs) = (xml_reader(inner), 0usize, 0usize);
+    loop {
+        let Ok((_, event)) = next(&mut reader, "") else {
+            return false;
+        };
+        match &event {
+            Event::Start(e) | Event::Empty(e) => {
+                let want = ["w:p", "w:pPr"].get(depth);
+                paragraphs += usize::from(depth == 0);
+                if want.is_some_and(|w| e.name().as_ref() != *w) || paragraphs > 1 {
+                    return false;
+                }
+                depth += usize::from(matches!(event, Event::Start(_)));
+            }
+            Event::End(_) => depth = depth.saturating_sub(1),
+            Event::Eof => return true,
+            _ => {}
+        }
+    }
+}
+
+/// A new `<w:tc>` with `props` in its `<w:tcPr>`; empty `inner` becomes the paragraph Word needs.
+fn fresh_tc(props: &str, inner: &str) -> String {
+    let tcpr = match props {
+        "" => String::new(),
+        props => format!("<w:tcPr>{props}</w:tcPr>"),
+    };
+    let inner = if inner.is_empty() { "<w:p/>" } else { inner };
+    format!("<w:tc>{tcpr}{inner}</w:tc>")
+}
+
+// ---- edits ----
+
+fn border_xml(edge: &str, spec: &BorderSpec) -> Result<String, DocxError> {
+    check_chars(&spec.style)?;
+    let color = match spec.color.as_deref() {
+        None => String::new(),
+        Some(c) if c.eq_ignore_ascii_case("auto") => r#" w:color="auto""#.to_string(),
+        Some(c) => match hex_color(c) {
+            Some(rgb) => format!(r#" w:color="{rgb}""#),
+            None => return invalid(format!("border color {c:?} is not 6 hex digits or auto")),
+        },
+    };
+    let size = spec.size_eighths_pt;
+    let size = size.map_or(String::new(), |s| format!(r#" w:sz="{s}""#));
+    let style = escape(spec.style.as_str());
+    Ok(format!(
+        r#"<w:{edge} w:val="{style}"{size} w:space="0"{color}/>"#
+    ))
+}
+
+pub(crate) fn apply_style_cell(
+    batch: &mut Batch<'_>,
+    xml: &str,
+    cell_path: &str,
+    shading: &PropChange<String>,
+    v_align: &PropChange<CellVAlign>,
+    borders: Option<&CellBorders>,
+) -> Result<String, DocxError> {
+    let DocTarget::Cell { steps } = DocTarget::parse(cell_path)? else {
+        return invalid(format!("{cell_path}: not a table cell path"));
+    };
+    let Some((at, prefix)) = steps.split_last() else {
+        return invalid(format!("{cell_path}: not a table cell path"));
+    };
+    let table = DocTarget::Table {
+        prefix: prefix.to_vec(),
+        table: at.table,
+    };
+    let grid = scan_table(xml, batch.part, &table.to_path_string())?;
+    let row = grid.rows.get(at.row - 1);
+    let cell = row
+        .and_then(|r| r.cells.get(at.col - 1))
+        .ok_or_else(|| DocxError::TargetNotFound(cell_path.to_string()))?;
+
+    let mut sets: Vec<(&str, String)> = Vec::new();
+    match shading {
+        PropChange::Keep => {}
+        PropChange::Clear => sets.push(("shd", String::new())),
+        PropChange::Set(color) => match hex_color(color) {
+            Some(rgb) => sets.push((
+                "shd",
+                format!(r#"<w:shd w:val="clear" w:color="auto" w:fill="{rgb}"/>"#),
+            )),
+            None => return invalid(format!("shading {color:?} is not 6 hex digits")),
+        },
+    }
+    match v_align {
+        PropChange::Keep => {}
+        PropChange::Clear => sets.push(("vAlign", String::new())),
+        PropChange::Set(v) => {
+            let v = match v {
+                CellVAlign::Top => "top",
+                CellVAlign::Center => "center",
+                CellVAlign::Bottom => "bottom",
+            };
+            sets.push(("vAlign", format!(r#"<w:vAlign w:val="{v}"/>"#)));
+        }
+    }
+    if let Some(b) = borders {
+        let edges = [
+            ("top", &b.top),
+            ("left", &b.left),
+            ("bottom", &b.bottom),
+            ("right", &b.right),
+            ("insideH", &b.inside_h),
+            ("insideV", &b.inside_v),
+        ];
+        let mut edge_sets = Vec::new();
+        for (edge, spec) in edges {
+            if let Some(spec) = spec {
+                edge_sets.push((edge, border_xml(edge, spec)?));
+            }
+        }
+        if !edge_sets.is_empty() {
+            let old = cell.props.iter().find(|p| p.0 == "tcBorders");
+            let old = old.map(|p| &xml[p.1.clone()]);
+            let new = splice_props_container(old, "w:tcBorders", BORDERS_ORDER, &edge_sets);
+            sets.push(("tcBorders", new));
+        }
+    }
+
+    let tcpr = cell.tcpr_xml(xml, &sets);
+    let edit = match &cell.tcpr {
+        Some(old) => (old.clone(), tcpr),
+        None if cell.close == cell.span.end => (
+            cell.span.clone(),
+            format!("{}{tcpr}<w:p/></w:tc>", cell.head(xml)),
+        ),
+        None => (cell.open_end..cell.open_end, tcpr),
+    };
+    Ok(splice(xml, vec![edit]))
+}
+
+pub(crate) fn apply_merge_cells(
+    batch: &mut Batch<'_>,
+    xml: &str,
+    table_path: &str,
+    start_row: usize,
+    start_col: usize,
+    end_row: usize,
+    end_col: usize,
+) -> Result<String, DocxError> {
+    let path = table_target(table_path)?;
+    let range = format!("({start_row}, {start_col})..=({end_row}, {end_col})");
+    if start_row == 0
+        || start_col == 0
+        || start_row > end_row
+        || start_col > end_col
+        || (start_row, start_col) == (end_row, end_col)
+    {
+        return invalid(format!(
+            "{path}: {range} is not a 1-based range of two or more cells"
+        ));
+    }
+    let grid = scan_table(xml, batch.part, &path)?;
+    // 0-based half-open: rows `r0..end_row`, columns `c0..end_col`
+    let (r0, c0) = (start_row - 1, start_col - 1);
+    let (rows, cols) = (end_row - r0, end_col - c0);
+    let mut area = 0usize;
+    for f in grid.footprints() {
+        let (r1, c1) = (f.row_start + f.row_span, f.col_start + f.col_span);
+        if f.row_start >= r0 && r1 <= end_row && f.col_start >= c0 && c1 <= end_col {
+            area += f.row_span * f.col_span;
+        } else if f.row_start < end_row && r1 > r0 && f.col_start < end_col && c1 > c0 {
+            return invalid(format!(
+                "{path}: the merged cell at row {}, column {} is only partly inside {range}",
+                f.row_start + 1,
+                f.col_start + 1
+            ));
+        }
+    }
+    if area != rows.saturating_mul(cols) {
+        return invalid(format!(
+            "{path}: {range} reaches grid positions that hold no cell"
+        ));
+    }
+
+    let span_xml = match cols {
+        1 => String::new(),
+        n => format!(r#"<w:gridSpan w:val="{n}"/>"#),
+    };
+    let width = grid.tcw(c0, cols);
+    let (mut edits, mut body, mut master) = (Vec::new(), String::new(), None);
+    for row in &grid.rows[r0..end_row] {
+        let mut covered = row.cells.iter().filter(|c| (c0..end_col).contains(&c.col));
+        let Some(first) = covered.next() else {
+            continue;
+        };
+        let mut last = first;
+        for cell in std::iter::once(first).chain(covered) {
+            let inner = cell.inner(xml);
+            if master.is_none() || !is_blank(inner) {
+                body.push_str(inner);
+            }
+            master = master.or(Some(cell));
+            last = cell;
+        }
+        let props = format!(
+            "{}{span_xml}<w:vMerge/>",
+            width.as_deref().unwrap_or_default()
+        );
+        edits.push((first.span.start..last.span.end, fresh_tc(&props, "")));
+    }
+    if let (Some(master), Some(edit)) = (master, edits.first_mut()) {
+        let mut sets = vec![("gridSpan", span_xml.clone())];
+        let restart = r#"<w:vMerge w:val="restart"/>"#;
+        sets.push(("vMerge", if rows > 1 { restart } else { "" }.to_string()));
+        sets.extend(width.clone().map(|w| ("tcW", w)));
+        let tcpr = master.tcpr_xml(xml, &sets);
+        let body = if body.is_empty() { "<w:p/>" } else { &body };
+        edit.1 = format!("{}{tcpr}{body}</w:tc>", master.head(xml));
+    }
+    Ok(splice(xml, edits))
+}
+
+pub(crate) fn apply_split_cell(
+    batch: &mut Batch<'_>,
+    xml: &str,
+    table_path: &str,
+    row: usize,
+    col: usize,
+) -> Result<String, DocxError> {
+    let path = table_target(table_path)?;
+    let grid = scan_table(xml, batch.part, &path)?;
+    let (r, c) = (row.wrapping_sub(1), col.wrapping_sub(1));
+    let covers = |f: &CellFootprint| {
+        (f.row_start..f.row_start + f.row_span).contains(&r)
+            && (f.col_start..f.col_start + f.col_span).contains(&c)
+    };
+    let Some(f) = grid.footprints().into_iter().find(covers) else {
+        return invalid(format!("{path}: no cell at row {row}, column {col}"));
+    };
+    if f.row_span == 1 && f.col_span == 1 {
+        return invalid("cell is not merged".to_string());
+    }
+    let master = &grid.rows[f.physical_row].cells[f.physical_col];
+    let look = |p: &&(String, Range<usize>)| matches!(p.0.as_str(), "tcBorders" | "shd" | "vAlign");
+    let look: String = master
+        .props
+        .iter()
+        .filter(look)
+        .map(|p| &xml[p.1.clone()])
+        .collect();
+    // cells for the footprint's columns from `from` on; the first of them takes `inner`
+    let pieces = |from: usize, inner: &str| -> String {
+        let piece = |i: usize| {
+            let width = grid.tcw(f.col_start + i, 1).unwrap_or_default();
+            fresh_tc(
+                &format!("{width}{look}"),
+                if i == from { inner } else { "" },
+            )
+        };
+        (from..f.col_span).map(piece).collect()
+    };
+    let mut sets = vec![("gridSpan", String::new()), ("vMerge", String::new())];
+    sets.extend(grid.tcw(f.col_start, 1).map(|w| ("tcW", w)));
+    let mut edits = vec![(master.span.end..master.span.end, pieces(1, ""))];
+    if let Some(tcpr) = &master.tcpr {
+        edits.push((tcpr.clone(), master.tcpr_xml(xml, &sets)));
+    }
+    for row in &grid.rows[f.row_start + 1..f.row_start + f.row_span] {
+        if let Some(cell) = row.cells.iter().find(|cell| cell.col == f.col_start) {
+            edits.push((cell.span.clone(), pieces(0, cell.inner(xml))));
+        }
+    }
+    Ok(splice(xml, edits))
+}

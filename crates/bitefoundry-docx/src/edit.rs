@@ -13,18 +13,18 @@ use crate::reader::{
     RunProps, Styles, Tracker, HIGHLIGHTS,
 };
 use crate::types::{
-    DocEdit, DocTarget, DocxError, EditOptions, EditOutcome, ParagraphAlign, StyledRunInput,
-    VertAlign,
+    DocEdit, DocTarget, DocxError, EditOptions, EditOutcome, ParagraphAlign, ParagraphIndent,
+    ParagraphSpacing, StyledRunInput, VertAlign,
 };
 use crate::DocxDocument;
 use bitefoundry_opc::{
-    add_relationship, ensure_content_type_default, ensure_content_type_override,
-    parse_relationships, rels_path_for, strip_utf8_bom, xml_escape_text, ContentTypeUpdate,
-    OpcPackage, PackagePatch,
+    add_external_relationship, add_relationship, ensure_content_type_default,
+    ensure_content_type_override, parse_relationships, rels_path_for, strip_utf8_bom,
+    xml_escape_text, ContentTypeUpdate, OpcPackage, PackagePatch,
 };
 use quick_xml::escape::escape;
 use quick_xml::events::{BytesStart, Event};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -72,26 +72,23 @@ fn build_patch(
         next_id: max_id(&xml, part)? + 1,
         outcome: EditOutcome::default(),
         package: &doc.package,
-        rels: None,
-        types: None,
-        media: BTreeMap::new(),
+        patch: PackagePatch::default(),
+        main_dirty: false,
         next_docpr: None,
+        list_groups: HashMap::new(),
     };
     for edit in edits {
-        xml = batch.apply(&xml, edit)?;
+        let next_xml = batch.apply(&xml, edit)?;
+        if next_xml != xml {
+            xml = next_xml;
+            batch.main_dirty = true;
+        }
         batch.outcome.applied += 1;
     }
-    let (mut patch, mut outcome) = (PackagePatch::default(), batch.outcome);
-    patch.replace(part, [&source.as_bytes()[..bom], xml.as_bytes()].concat());
-    match batch.rels {
-        Some((rels, true)) => patch.add(rels_path_for(part), rels),
-        Some((rels, false)) => patch.replace(rels_path_for(part), rels),
-        None => &mut patch,
-    };
-    if let Some(types) = batch.types {
-        patch.replace(CONTENT_TYPES, types);
+    let (mut patch, mut outcome) = (batch.patch, batch.outcome);
+    if batch.main_dirty {
+        patch.replace(part, [&source.as_bytes()[..bom], xml.as_bytes()].concat());
     }
-    patch.added.extend(batch.media);
     if opts.strip_signatures && doc.outline.digitally_signed {
         patch.strip_signatures();
         outcome.signature_stripped = true;
@@ -99,11 +96,11 @@ fn build_patch(
     Ok((patch, outcome))
 }
 
-fn invalid<T>(message: String) -> Result<T, DocxError> {
+pub(crate) fn invalid<T>(message: String) -> Result<T, DocxError> {
     Err(DocxError::InvalidEdit(message))
 }
 
-fn check_chars(text: &str) -> Result<(), DocxError> {
+pub(crate) fn check_chars(text: &str) -> Result<(), DocxError> {
     match text.chars().find(illegal_xml_char) {
         Some(c) => invalid(format!(
             "character U+{:04X} is not allowed in XML 1.0",
@@ -122,6 +119,21 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
             }
             (runs, None)
         }
+        DocEdit::SetParagraphProps { spacing, .. } => {
+            let rule = spacing.as_ref().and_then(|s| s.line_rule.as_deref());
+            if let Some(r) = rule.filter(|r| !matches!(*r, "auto" | "exact" | "atLeast")) {
+                return invalid(format!("line rule {r:?} is not auto, exact or atLeast"));
+            }
+            return Ok(());
+        }
+        DocEdit::SetParagraphList { list, .. } => {
+            if let Some(spec) = list {
+                if spec.level > 8 {
+                    return invalid(format!("list level {} is not 0..=8", spec.level));
+                }
+            }
+            return Ok(());
+        }
         DocEdit::InsertParagraphAfter {
             runs,
             heading_level,
@@ -136,6 +148,9 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
         DocEdit::InsertImage { alt_name, .. } => {
             return check_chars(alt_name.as_deref().unwrap_or(""));
         }
+        DocEdit::AddComment { text, .. } | DocEdit::ReplyComment { text, .. } => {
+            return check_chars(text);
+        }
         _ => return Ok(()),
     };
     if let Some(n) = level.filter(|n| !(1..=9).contains(n)) {
@@ -144,6 +159,7 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
     for run in runs {
         check_chars(&run.text)?;
         check_chars(run.font.as_deref().unwrap_or(""))?;
+        check_chars(run.hyperlink.as_deref().unwrap_or(""))?;
         if let Some(c) = run.color.as_deref().filter(|c| hex_color(c).is_none()) {
             return invalid(format!("color {c:?} is not 6 hex digits"));
         }
@@ -158,7 +174,7 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` for the current time.
-fn now_utc() -> String {
+pub(crate) fn now_utc() -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let secs = now.map_or(0, |d| d.as_secs());
     // days since 1970-01-01 to a civil date (Howard Hinnant's `civil_from_days`)
@@ -206,35 +222,35 @@ fn max_id(xml: &str, part: &str) -> Result<u64, DocxError> {
 // ---- scanning ----
 
 /// A paragraph or table that has a semantic path.
-struct Block {
-    path: String,
-    para: bool,
-    span: Range<usize>,
+pub(crate) struct Block {
+    pub(crate) path: String,
+    pub(crate) para: bool,
+    pub(crate) span: Range<usize>,
     /// complex-field depth before and after the block
-    fld: (usize, usize),
+    pub(crate) fld: (usize, usize),
 }
 
 impl Block {
-    fn parent(&self) -> &str {
+    pub(crate) fn parent(&self) -> &str {
         self.path.rsplit_once('/').map_or("", |(parent, _)| parent)
     }
 }
 
-struct Scan {
-    blocks: Vec<Block>,
+pub(crate) struct Scan {
+    pub(crate) blocks: Vec<Block>,
     /// end of the `<w:body>` start tag
-    body: Option<usize>,
-    para: Option<Para>,
+    pub(crate) body: Option<usize>,
+    pub(crate) para: Option<Para>,
 }
 
 impl Scan {
-    fn index(&self, path: &str) -> Result<usize, DocxError> {
+    pub(crate) fn index(&self, path: &str) -> Result<usize, DocxError> {
         let found = self.blocks.iter().position(|b| b.path == path);
         found.ok_or_else(|| DocxError::TargetNotFound(path.to_string()))
     }
 
     /// The nearest paragraphs before and after block `i` in the same body or cell.
-    fn siblings(&self, i: usize) -> (Option<&Block>, Option<&Block>) {
+    pub(crate) fn siblings(&self, i: usize) -> (Option<&Block>, Option<&Block>) {
         let parent = self.blocks[i].parent();
         let sibling = |b: &&Block| b.para && b.parent() == parent;
         (
@@ -244,11 +260,13 @@ impl Scan {
     }
 }
 
-/// One child of a paragraph (or of a `<w:ins>` in it), in document order.
+/// One child of a paragraph (or of a `<w:ins>` / `<w:hyperlink>` in it), in document order.
 struct Unit {
     raw: Range<usize>,
     /// index into `Para::wraps` when the unit sits in a `<w:ins>`
     ins: Option<usize>,
+    /// index into `Para::links` when the unit sits in an editable `<w:hyperlink>`
+    link: Option<usize>,
     /// the visible characters (indices into `Para::old`) it holds
     chars: Range<usize>,
     /// a plain text run that may be rewritten; `None` is copied raw and its text is locked
@@ -273,28 +291,37 @@ enum Piece {
 
 /// The target paragraph, split into units.
 #[derive(Default)]
-struct Para {
-    depth: usize,
-    open: Range<usize>,
-    close: Range<usize>,
-    empty: bool,
-    ppr: Option<Range<usize>>,
+pub(crate) struct Para {
+    pub(crate) depth: usize,
+    pub(crate) open: Range<usize>,
+    pub(crate) close: Range<usize>,
+    pub(crate) empty: bool,
+    pub(crate) ppr: Option<Range<usize>>,
     in_ppr: bool,
     /// direct children of `<w:pPr>`: WML local name and span
-    kids: Vec<(String, Range<usize>)>,
-    style: Option<String>,
-    revised: bool,
+    pub(crate) kids: Vec<(String, Range<usize>)>,
+    pub(crate) style: Option<String>,
+    pub(crate) revised: bool,
     /// `<w:ins>` start tags with author and date
     wraps: Vec<(Range<usize>, Option<String>, Option<String>)>,
     wrap: Option<usize>,
+    wrap_depth: Option<usize>,
+    /// when `true`, `<w:hyperlink>` is descended into as an editable link wrapper
+    edit_hyperlinks: bool,
+    /// `rId -> target` map for resolving existing `<w:hyperlink r:id="...">`
+    link_rels: HashMap<String, String>,
+    /// `<w:hyperlink>` start tags with resolved target URL or `#anchor`
+    links: Vec<(Range<usize>, Option<String>)>,
+    active_link: Option<usize>,
+    link_depth: Option<usize>,
     units: Vec<Unit>,
     /// depth of the open unit, and what its open direct child is (1 `<w:rPr>`, 2 raw piece)
     cur: Option<usize>,
     child: u8,
-    old: Vec<char>,
+    pub(crate) old: Vec<char>,
     unit_of: Vec<usize>,
     /// range markers: element name, id, span
-    markers: Vec<(String, String, Range<usize>)>,
+    pub(crate) markers: Vec<(String, String, Range<usize>)>,
     names: Vec<String>,
     hidden: Vec<usize>,
     opaque: Option<usize>,
@@ -303,8 +330,29 @@ struct Para {
     drawings: Vec<Range<usize>>,
 }
 
-/// The `<w:pPr>` children from `<w:spacing>` on, in schema order.
-const PPR_TAIL: [&str; 15] = [
+/// Full ECMA-376 Transitional `CT_PPr` child order.
+pub(crate) const PPR_ORDER: &[&str] = &[
+    "pStyle",
+    "keepNext",
+    "keepLines",
+    "pageBreakBefore",
+    "framePr",
+    "widowControl",
+    "numPr",
+    "suppressLineNumbers",
+    "pBdr",
+    "shd",
+    "tabs",
+    "suppressAutoHyphens",
+    "kinsoku",
+    "wordWrap",
+    "overflowPunct",
+    "topLinePunct",
+    "autoSpaceDE",
+    "autoSpaceDN",
+    "bidi",
+    "adjustRightInd",
+    "snapToGrid",
     "spacing",
     "ind",
     "contextualSpacing",
@@ -359,9 +407,11 @@ impl Para {
                 (unit.run, unit.why) = (None, "<w:fldChar>".into());
             }
             let visible = parent == "r" && self.hidden.is_empty() && self.opaque.is_none();
+            let page_br = local == "br" && attr(e, "type").as_deref() == Some("page");
             let ch = match local {
                 "tab" if visible => Some('\t'),
-                "br" | "cr" if visible => Some('\n'),
+                "br" if visible && !page_br => Some('\n'),
+                "cr" if visible => Some('\n'),
                 _ => None,
             };
             if local == "t" && visible && !empty {
@@ -386,10 +436,24 @@ impl Para {
             }
         } else if (rel, local) == (1, "pPr") {
             (self.ppr, self.in_ppr) = (Some(span), true);
-        } else if (rel, local, empty) == (1, "ins", false) {
+        } else if self.edit_hyperlinks && (rel, local, empty) == (1, "hyperlink", false) {
+            let target = attr(e, "id")
+                .and_then(|id| self.link_rels.get(&id).cloned())
+                .or_else(|| attr(e, "anchor").map(|a| format!("#{a}")));
+            let idx = self.links.len();
+            self.links.push((span, target));
+            self.active_link = Some(idx);
+            self.link_depth = Some(depth);
+        } else if (rel, local, empty) == (1, "ins", false)
+            || (rel == 2 && self.active_link.is_some() && local == "ins" && !empty)
+        {
             self.wrap = Some(self.wraps.len());
+            self.wrap_depth = Some(depth);
             self.wraps.push((span, attr(e, "author"), attr(e, "date")));
-        } else if rel == 1 || (rel == 2 && self.wrap.is_some()) {
+        } else if rel == 1
+            || (rel == 2 && (self.wrap.is_some() || self.active_link.is_some()))
+            || (rel == 3 && self.active_link.is_some() && self.wrap.is_some())
+        {
             let run = (local == "r" && fld == 0).then(Run::default);
             let why = if fld > 0 {
                 "<w:fldChar>".to_string()
@@ -400,6 +464,7 @@ impl Para {
             self.units.push(Unit {
                 raw: span,
                 ins: self.wrap,
+                link: self.active_link,
                 chars: at..at,
                 run,
                 why,
@@ -459,10 +524,19 @@ impl Para {
             }
         } else if depth == self.depth {
             self.close = span;
+        } else if self.wrap_depth == Some(depth) {
+            self.wrap = None;
+            self.wrap_depth = None;
+        } else if self.link_depth == Some(depth) {
+            self.active_link = None;
+            self.link_depth = None;
         } else if depth == self.depth + 1 {
             match (self.in_ppr, self.ppr.as_mut()) {
                 (true, Some(ppr)) => (ppr.end, self.in_ppr) = (span.end, false),
-                _ => self.wrap = None,
+                _ => {
+                    self.wrap = None;
+                    self.wrap_depth = None;
+                }
             }
         } else if let (true, Some(kid)) =
             (self.in_ppr && depth == self.depth + 2, self.kids.last_mut())
@@ -471,29 +545,46 @@ impl Para {
         }
     }
 
-    /// The `<w:pPr>` with each `(name, xml)` of `sets` (names from [`PPR_TAIL`], in schema order)
-    /// in place of that child, or at its schema position when there is none.
-    fn ppr_xml(&self, xml: &str, sets: &[(&str, String)]) -> String {
-        let fresh = || match sets.iter().map(|s| s.1.as_str()).collect::<String>() {
-            new if new.is_empty() => new,
-            new => format!("<w:pPr>{new}</w:pPr>"),
+    /// The `<w:pPr>` with each `(name, xml)` of `sets` placed in schema order (sorted by
+    /// [`PPR_ORDER`]), preserving container attributes and all untouched sibling children.
+    pub(crate) fn ppr_xml(&self, xml: &str, sets: &[(&str, String)]) -> String {
+        let rank = |name: &str| PPR_ORDER.iter().position(|n| *n == name);
+        let mut ordered: Vec<(&str, &str)> = sets.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        ordered.sort_by_key(|(k, _)| rank(k).unwrap_or(usize::MAX));
+        let fresh = |open_attrs: &str| {
+            let inner: String = ordered.iter().map(|(_, v)| *v).collect();
+            if inner.is_empty() && open_attrs.is_empty() {
+                String::new()
+            } else {
+                format!("<w:pPr{open_attrs}>{inner}</w:pPr>")
+            }
         };
-        let Some(ppr) = &self.ppr else { return fresh() };
+        let Some(ppr) = &self.ppr else {
+            return fresh("");
+        };
         let raw = &xml[ppr.clone()];
-        if sets.is_empty() {
+        if ordered.is_empty() {
             return raw.to_string();
         }
         if raw.ends_with("/>") {
-            return fresh();
+            let attrs = raw
+                .strip_prefix("<w:pPr")
+                .and_then(|s| s.strip_suffix("/>"))
+                .unwrap_or("");
+            return fresh(attrs);
         }
-        let rank = |name: &str| PPR_TAIL.iter().position(|n| *n == name);
         let close = ppr.start + raw.rfind("</").unwrap_or(raw.len());
         let mut edits: Vec<(Range<usize>, String)> = Vec::new();
-        for (name, new) in sets {
-            let cut = match self.kids.iter().find(|k| k.0 == *name) {
+        for (name, new) in ordered {
+            let cut = match self.kids.iter().find(|k| k.0 == name) {
                 Some(old) => old.1.clone(),
                 None => {
-                    let later = self.kids.iter().find(|k| rank(&k.0) > rank(name));
+                    if new.is_empty() {
+                        continue;
+                    }
+                    let later = self.kids.iter().find(|k| {
+                        rank(&k.0).unwrap_or(usize::MAX) > rank(name).unwrap_or(usize::MAX)
+                    });
                     let at = later.map_or(close, |k| k.1.start);
                     at..at
                 }
@@ -505,7 +596,7 @@ impl Para {
                     e.0.end = e.0.end.max(cut.end);
                     e.1.push_str(new);
                 }
-                None => edits.push((cut, new.clone())),
+                None => edits.push((cut, new.to_string())),
             }
         }
         splice(raw, edits)
@@ -543,10 +634,21 @@ impl Para {
 }
 
 /// Indexes every paragraph and table of `xml`, and splits the paragraph at `target` into units.
-fn scan(xml: &str, part: &str, target: Option<&str>) -> Result<Scan, DocxError> {
+pub(crate) fn scan(xml: &str, part: &str, target: Option<&str>) -> Result<Scan, DocxError> {
+    scan_with_links(xml, part, target, false, HashMap::new())
+}
+
+fn scan_with_links(
+    xml: &str,
+    part: &str,
+    target: Option<&str>,
+    edit_hyperlinks: bool,
+    link_rels: HashMap<String, String>,
+) -> Result<Scan, DocxError> {
     let mut reader = xml_reader(xml);
     let (mut tracker, mut fld, mut open) = (Tracker::default(), 0usize, Vec::new());
     let (mut blocks, mut body, mut para, mut done) = (Vec::<Block>::new(), None, None, None);
+    let mut link_rels = Some(link_rels);
     loop {
         let start = reader.buffer_position() as usize;
         let (ns, event) = next(&mut reader, part)?;
@@ -571,6 +673,8 @@ fn scan(xml: &str, part: &str, target: Option<&str>) -> Result<Scan, DocxError> 
                             depth: tracker.depth,
                             open: span.clone(),
                             empty,
+                            edit_hyperlinks,
+                            link_rels: link_rels.take().unwrap_or_default(),
                             ..Para::default()
                         });
                     }
@@ -630,37 +734,179 @@ fn scan(xml: &str, part: &str, target: Option<&str>) -> Result<Scan, DocxError> 
 
 // ---- applying ----
 
-struct Batch<'a> {
-    part: &'a str,
-    bom: usize,
-    styles: Styles,
-    author: String,
-    date: String,
+pub(crate) struct Batch<'a> {
+    pub(crate) part: &'a str,
+    pub(crate) bom: usize,
+    pub(crate) styles: Styles,
+    pub(crate) author: String,
+    pub(crate) date: String,
     /// record every paragraph edit as a tracked change
-    track_all: bool,
-    next_id: u64,
-    outcome: EditOutcome,
-    package: &'a OpcPackage,
-    /// the main part's relationships once an image was added, and whether the part is new
-    rels: Option<(Vec<u8>, bool)>,
-    /// `[Content_Types].xml` once an image was added
-    types: Option<Vec<u8>>,
-    media: BTreeMap<String, Vec<u8>>,
+    pub(crate) track_all: bool,
+    pub(crate) next_id: u64,
+    pub(crate) outcome: EditOutcome,
+    pub(crate) package: &'a OpcPackage,
+    /// single staging authority for all non-main parts (rels, content types, media, comments, numbering)
+    pub(crate) patch: PackagePatch,
+    pub(crate) main_dirty: bool,
     next_docpr: Option<u64>,
+    /// Batch-local mapping from negative synthetic group IDs (`ListSpec.num_id < 0`) to freshly allocated `w:numId`.
+    pub(crate) list_groups: HashMap<i32, i32>,
 }
 
-fn canonical(path: &str) -> Result<String, DocxError> {
+pub(crate) fn canonical(path: &str) -> Result<String, DocxError> {
     Ok(DocTarget::parse(path)?.to_path_string())
 }
 
 /// Applies `(range, replacement)` splices, none of which overlap.
-fn splice(xml: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
+pub(crate) fn splice(xml: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
     let mut out = xml.to_string();
     edits.sort_by_key(|e| std::cmp::Reverse(e.0.start));
     for (range, text) in edits {
         out.replace_range(range, &text);
     }
     out
+}
+
+/// Splices direct child elements into any WordprocessingML property container (`w:tcPr`,
+/// `w:tcBorders`, `w:tblPr`, etc.) in strict `order`, preserving container attributes and unknown
+/// siblings. Empty replacement strings delete the named child.
+pub(crate) fn splice_props_container(
+    raw: Option<&str>,
+    tag: &str,
+    order: &[&str],
+    sets: &[(&str, String)],
+) -> String {
+    let rank = |name: &str| {
+        let canon = match name {
+            "start" => "left",
+            "end" => "right",
+            other => other,
+        };
+        order.iter().position(|n| *n == canon).unwrap_or(usize::MAX)
+    };
+    let mut ordered: Vec<(&str, &str)> = sets.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    ordered.sort_by_key(|(k, _)| rank(k));
+    let fresh = |open_attrs: &str| {
+        let inner: String = ordered.iter().map(|(_, v)| *v).collect();
+        if inner.is_empty() && open_attrs.is_empty() {
+            String::new()
+        } else {
+            format!("<{tag}{open_attrs}>{inner}</{tag}>")
+        }
+    };
+    let Some(raw) = raw else {
+        return fresh("");
+    };
+    if ordered.is_empty() {
+        return raw.to_string();
+    }
+    if raw.ends_with("/>") {
+        let attrs = raw
+            .strip_prefix(&format!("<{tag}"))
+            .and_then(|s| s.strip_suffix("/>"))
+            .unwrap_or("");
+        return fresh(attrs);
+    }
+    let mut reader = xml_reader(raw);
+    let mut depth = 0usize;
+    let mut kids: Vec<(String, Range<usize>)> = Vec::new();
+    let mut open_kid: Option<(String, usize)> = None;
+    loop {
+        let start = reader.buffer_position() as usize;
+        let Ok((_, event)) = next(&mut reader, tag) else {
+            break;
+        };
+        let end = reader.buffer_position() as usize;
+        match event {
+            Event::Start(e) => {
+                depth += 1;
+                if depth == 2 {
+                    open_kid = Some((e.local_name().as_ref().to_string(), start));
+                }
+            }
+            Event::Empty(e) => {
+                if depth == 1 {
+                    kids.push((e.local_name().as_ref().to_string(), start..end));
+                }
+            }
+            Event::End(_) => {
+                if depth == 2 {
+                    if let Some((name, s)) = open_kid.take() {
+                        kids.push((name, s..end));
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    let close = raw.rfind("</").unwrap_or(raw.len());
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    for (name, new) in ordered {
+        let cut = match kids.iter().find(|k| k.0 == name) {
+            Some(old) => old.1.clone(),
+            None => {
+                if new.is_empty() {
+                    continue;
+                }
+                let later = kids.iter().find(|k| rank(&k.0) > rank(name));
+                let at = later.map_or(close, |k| k.1.start);
+                at..at
+            }
+        };
+        match edits.iter_mut().find(|e| e.0.start == cut.start) {
+            Some(e) => {
+                e.0.end = e.0.end.max(cut.end);
+                e.1.push_str(new);
+            }
+            None => edits.push((cut, new.to_string())),
+        }
+    }
+    splice(raw, edits)
+}
+
+fn build_ppr_sets(
+    align: Option<&ParagraphAlign>,
+    spacing: Option<&ParagraphSpacing>,
+    indent: Option<&ParagraphIndent>,
+    page_break_before: Option<bool>,
+) -> Vec<(&'static str, String)> {
+    let text = |v: Option<u32>| v.map(|v| v.to_string());
+    let signed = |v: Option<i32>| v.map(|v| v.to_string());
+    let mut sets = Vec::new();
+    if let Some(pb) = page_break_before {
+        sets.push((
+            "pageBreakBefore",
+            if pb {
+                "<w:pageBreakBefore/>".to_string()
+            } else {
+                String::new()
+            },
+        ));
+    }
+    if let Some(s) = spacing {
+        let attrs = [
+            ("before", text(s.before_twips)),
+            ("after", text(s.after_twips)),
+            ("line", text(s.line)),
+            ("lineRule", s.line_rule.clone()),
+        ];
+        sets.push(("spacing", ppr_child("spacing", attrs)));
+    }
+    if let Some(i) = indent {
+        let attrs = [
+            ("left", signed(i.left_twips)),
+            ("right", signed(i.right_twips)),
+            ("firstLine", text(i.first_line_twips)),
+            ("hanging", text(i.hanging_twips)),
+        ];
+        sets.push(("ind", ppr_child("ind", attrs)));
+    }
+    if let Some(a) = align {
+        sets.push(("jc", jc(*a)));
+    }
+    sets
 }
 
 fn jc(align: ParagraphAlign) -> String {
@@ -819,22 +1065,57 @@ enum Mode {
     Del,
 }
 
-/// Writes a paragraph's units, opening and closing `<w:ins>` wrappers as the units ask for them.
+#[derive(Clone, PartialEq, Eq)]
+enum LinkOut {
+    Orig(usize),
+    New(String),
+}
+
+struct PendingRun {
+    mode: Mode,
+    link: Option<LinkOut>,
+    wrap: Option<usize>,
+    rpr: String,
+    text: String,
+}
+
+/// Writes a paragraph's units, opening and closing `<w:hyperlink>` (outer) and `<w:ins>` (inner)
+/// wrappers in ECMA-376 Transitional order.
 struct Emit<'a, 'b> {
     batch: &'a mut Batch<'b>,
     xml: &'a str,
     para: &'a Para,
     out: String,
+    open_link: Option<LinkOut>,
     open: Option<usize>,
     used: Vec<bool>,
-    /// text waiting to become one run: mode, wrapper, `<w:rPr>`, characters
-    pending: Option<(Mode, Option<usize>, String, String)>,
+    pending: Option<PendingRun>,
 }
 
 impl Emit<'_, '_> {
     /// A fresh `<w:ins>` / `<w:del>` start tag; `by` is `(author, date)` when it is not ours.
     fn revision(&mut self, name: &str, by: Option<(Option<&str>, Option<&str>)>) -> String {
         self.batch.revision(name, by)
+    }
+
+    fn link_wrapper(&mut self, want: Option<LinkOut>) -> Result<(), DocxError> {
+        if self.open_link == want {
+            return Ok(());
+        }
+        // Always close inner `<w:ins>` before closing `<w:hyperlink>`.
+        self.wrapper(None);
+        if self.open_link.is_some() {
+            self.out.push_str("</w:hyperlink>");
+        }
+        if let Some(link) = &want {
+            let tag = match link {
+                LinkOut::Orig(k) => self.xml[self.para.links[*k].0.clone()].to_string(),
+                LinkOut::New(target) => self.batch.hyperlink_open_tag(target)?,
+            };
+            self.out.push_str(&tag);
+        }
+        self.open_link = want;
+        Ok(())
     }
 
     /// Makes wrapper `want` the open one. A wrapper that was interrupted by a new insertion
@@ -859,40 +1140,225 @@ impl Emit<'_, '_> {
         self.open = want;
     }
 
-    fn raw(&mut self, wrap: Option<usize>, text: &str) {
-        self.flush();
+    fn raw(
+        &mut self,
+        link: Option<LinkOut>,
+        wrap: Option<usize>,
+        text: &str,
+    ) -> Result<(), DocxError> {
+        self.flush()?;
+        self.link_wrapper(link)?;
         self.wrapper(wrap);
         self.out.push_str(text);
+        Ok(())
     }
 
-    fn put(&mut self, mode: Mode, wrap: Option<usize>, rpr: &str, c: char) {
-        let same = |p: &(Mode, Option<usize>, String, String)| {
-            (p.0, p.1, p.2.as_str()) == (mode, wrap, rpr)
+    fn put(
+        &mut self,
+        mode: Mode,
+        link: Option<LinkOut>,
+        wrap: Option<usize>,
+        rpr: &str,
+        c: char,
+    ) -> Result<(), DocxError> {
+        let same = |p: &PendingRun| {
+            p.mode == mode && p.link == link && p.wrap == wrap && p.rpr.as_str() == rpr
         };
         if !self.pending.as_ref().is_some_and(same) {
-            self.flush();
+            self.flush()?;
         }
-        let fresh = || (mode, wrap, rpr.to_string(), String::new());
-        self.pending.get_or_insert_with(fresh).3.push(c);
+        let fresh = || PendingRun {
+            mode,
+            link,
+            wrap,
+            rpr: rpr.to_string(),
+            text: String::new(),
+        };
+        self.pending.get_or_insert_with(fresh).text.push(c);
+        Ok(())
     }
 
-    fn flush(&mut self) {
-        let Some((mode, wrap, rpr, text)) = self.pending.take() else {
-            return;
+    fn flush(&mut self) -> Result<(), DocxError> {
+        let Some(p) = self.pending.take() else {
+            return Ok(());
         };
-        self.wrapper(wrap);
-        let run = match mode {
-            Mode::Text => run_xml(&rpr, &text, "t"),
-            Mode::Ins => self.revision("ins", None) + &run_xml(&rpr, &text, "t") + "</w:ins>",
-            Mode::Del => self.revision("del", None) + &run_xml(&rpr, &text, "delText") + "</w:del>",
+        self.link_wrapper(p.link)?;
+        self.wrapper(p.wrap);
+        let run = match p.mode {
+            Mode::Text => run_xml(&p.rpr, &p.text, "t"),
+            Mode::Ins => self.revision("ins", None) + &run_xml(&p.rpr, &p.text, "t") + "</w:ins>",
+            Mode::Del => {
+                self.revision("del", None) + &run_xml(&p.rpr, &p.text, "delText") + "</w:del>"
+            }
         };
         self.out.push_str(&run);
+        Ok(())
     }
 }
 
 impl Batch<'_> {
+    /// Directory prefix of the main part (e.g. `"word/"`).
+    pub(crate) fn part_dir(&self) -> String {
+        match self.part.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/"),
+            None => String::new(),
+        }
+    }
+
+    pub(crate) fn has_part_pending(&self, part: &str) -> bool {
+        if self.patch.removed.contains(part) {
+            return false;
+        }
+        self.patch.added.contains_key(part)
+            || self.patch.modified.contains_key(part)
+            || self.package.has_part(part)
+    }
+
+    pub(crate) fn read_part_pending(&self, part: &str) -> Result<Option<Vec<u8>>, DocxError> {
+        if self.patch.removed.contains(part) {
+            return Ok(None);
+        }
+        if let Some(b) = self.patch.added.get(part) {
+            return Ok(Some(b.clone()));
+        }
+        if let Some(b) = self.patch.modified.get(part) {
+            return Ok(Some(b.clone()));
+        }
+        if self.package.has_part(part) {
+            return Ok(Some(self.package.read_part(part)?));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn stage_part(&mut self, part: String, bytes: Vec<u8>) {
+        self.patch.removed.remove(&part);
+        if self.package.has_part(&part) {
+            self.patch.modified.insert(part, bytes);
+        } else {
+            self.patch.added.insert(part, bytes);
+        }
+    }
+
+    /// Allocates a fresh `rIdN` on the main part's `.rels` for `(rel_type, target, external)`.
+    pub(crate) fn add_rel(
+        &mut self,
+        rel_type: &str,
+        target: &str,
+        external: bool,
+    ) -> Result<String, DocxError> {
+        let rels_part = rels_path_for(self.part);
+        let (rels, fresh) = match self.read_part_pending(&rels_part)? {
+            Some(b) => (b, false),
+            None => (EMPTY_RELS.as_bytes().to_vec(), true),
+        };
+        let used = parse_relationships(&rels_part, &rels)?;
+        let free = |m: &usize| !used.iter().any(|r| r.id == format!("rId{m}"));
+        let rel_id = format!("rId{}", (1..).find(free).unwrap_or_default());
+        let updated = if external {
+            add_external_relationship(&rels, &rel_id, rel_type, target)?
+        } else {
+            add_relationship(&rels, &rel_id, rel_type, target)?
+        };
+        self.stage_part(rels_part, updated);
+        if fresh {
+            self.ensure_default_ct("rels", RELS_TYPE, None)?;
+        }
+        Ok(rel_id)
+    }
+
+    /// Ensures a relationship on the main part's `.rels` exists (reusing an equivalent existing
+    /// relationship of the same type/target/mode), allocating the next free `rIdN` otherwise.
+    pub(crate) fn ensure_rel(
+        &mut self,
+        rel_type: &str,
+        target: &str,
+        external: bool,
+    ) -> Result<String, DocxError> {
+        let rels_part = rels_path_for(self.part);
+        if let Some(rels) = self.read_part_pending(&rels_part)? {
+            let used = parse_relationships(&rels_part, &rels)?;
+            if let Some(existing) = used.iter().find(|r| {
+                let is_ext = r
+                    .target_mode
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("External"));
+                r.rel_type == rel_type && r.target == target && is_ext == external
+            }) {
+                return Ok(existing.id.clone());
+            }
+        }
+        self.add_rel(rel_type, target, external)
+    }
+
+    pub(crate) fn ensure_override(
+        &mut self,
+        part_name: &str,
+        content_type: &str,
+    ) -> Result<(), DocxError> {
+        let types = self
+            .read_part_pending(CONTENT_TYPES)?
+            .ok_or_else(|| DocxError::TargetNotFound(CONTENT_TYPES.to_string()))?;
+        if let Some(updated) = ensure_content_type_override(&types, part_name, content_type)? {
+            self.stage_part(CONTENT_TYPES.to_string(), updated);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_default_ct(
+        &mut self,
+        ext: &str,
+        mime: &str,
+        fallback_part: Option<&str>,
+    ) -> Result<(), DocxError> {
+        let types = self
+            .read_part_pending(CONTENT_TYPES)?
+            .ok_or_else(|| DocxError::TargetNotFound(CONTENT_TYPES.to_string()))?;
+        match ensure_content_type_default(&types, ext, mime)? {
+            ContentTypeUpdate::Unchanged => {}
+            ContentTypeUpdate::Updated(updated) => {
+                self.stage_part(CONTENT_TYPES.to_string(), updated);
+            }
+            ContentTypeUpdate::Conflict { .. } => {
+                if let Some(part) = fallback_part {
+                    let part_name = format!("/{}", part.trim_start_matches('/'));
+                    if let Some(updated) = ensure_content_type_override(&types, &part_name, mime)? {
+                        self.stage_part(CONTENT_TYPES.to_string(), updated);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn hyperlink_open_tag(&mut self, target: &str) -> Result<String, DocxError> {
+        if let Some(anchor) = target.strip_prefix('#') {
+            Ok(format!(
+                r#"<w:hyperlink w:anchor="{}" w:history="1">"#,
+                escape(anchor)
+            ))
+        } else {
+            let rid = self.ensure_rel(&format!("{REL}/hyperlink"), target, true)?;
+            Ok(format!(
+                r#"<w:hyperlink xmlns:r="{REL}" r:id="{rid}" w:history="1">"#
+            ))
+        }
+    }
+
+    fn pending_link_rels(&self) -> Result<HashMap<String, String>, DocxError> {
+        let rels_part = rels_path_for(self.part);
+        let Some(bytes) = self.read_part_pending(&rels_part)? else {
+            return Ok(HashMap::new());
+        };
+        let rels = parse_relationships(&rels_part, &bytes)?;
+        Ok(rels.into_iter().map(|r| (r.id, r.target)).collect())
+    }
+
     /// A fresh `<w:ins>` / `<w:del>` start tag; `by` is `(author, date)` when it is not ours.
-    fn revision(&mut self, name: &str, by: Option<(Option<&str>, Option<&str>)>) -> String {
+    pub(crate) fn revision(
+        &mut self,
+        name: &str,
+        by: Option<(Option<&str>, Option<&str>)>,
+    ) -> String {
         let (author, date) = by.unwrap_or((Some(&self.author), Some(&self.date)));
         let field = |name: &str, v: Option<&str>| {
             v.map_or(String::new(), |v| format!(r#" w:{name}="{}""#, escape(v)))
@@ -931,37 +1397,64 @@ impl Batch<'_> {
                 align,
                 spacing,
                 indent,
+                page_break_before,
+                edit_hyperlinks,
                 preserve_base_style,
+            } => {
+                let path = canonical(path)?;
+                let link_rels = if *edit_hyperlinks {
+                    self.pending_link_rels()?
+                } else {
+                    HashMap::new()
+                };
+                let found =
+                    scan_with_links(xml, self.part, Some(&path), *edit_hyperlinks, link_rels)?;
+                let span = found.blocks[found.index(&path)?].span.clone();
+                let para = found.para.ok_or(DocxError::TargetNotFound(path.clone()))?;
+                let sets = build_ppr_sets(
+                    align.as_ref(),
+                    spacing.as_ref(),
+                    indent.as_ref(),
+                    *page_break_before,
+                );
+                let new =
+                    self.set_paragraph(xml, &path, &para, runs, &sets, *preserve_base_style)?;
+                Ok(splice(xml, vec![(span, new)]))
+            }
+            DocEdit::SetParagraphProps {
+                path,
+                align,
+                spacing,
+                indent,
+                page_break_before,
             } => {
                 let path = canonical(path)?;
                 let found = scan(xml, self.part, Some(&path))?;
                 let span = found.blocks[found.index(&path)?].span.clone();
                 let para = found.para.ok_or(DocxError::TargetNotFound(path.clone()))?;
-                let text = |v: Option<u32>| v.map(|v| v.to_string());
-                let signed = |v: Option<i32>| v.map(|v| v.to_string());
-                let spacing = spacing.as_ref().map(|s| {
-                    let attrs = [
-                        ("before", text(s.before_twips)),
-                        ("after", text(s.after_twips)),
-                        ("line", text(s.line)),
-                        ("lineRule", s.line_rule.clone()),
-                    ];
-                    ("spacing", ppr_child("spacing", attrs))
-                });
-                let indent = indent.as_ref().map(|i| {
-                    let attrs = [
-                        ("left", signed(i.left_twips)),
-                        ("right", signed(i.right_twips)),
-                        ("firstLine", text(i.first_line_twips)),
-                        ("hanging", text(i.hanging_twips)),
-                    ];
-                    ("ind", ppr_child("ind", attrs))
-                });
-                let jc = align.map(|a| ("jc", jc(a)));
-                let sets: Vec<_> = [spacing, indent, jc].into_iter().flatten().collect();
-                let new =
-                    self.set_paragraph(xml, &path, &para, runs, &sets, *preserve_base_style)?;
-                Ok(splice(xml, vec![(span, new)]))
+                let sets = build_ppr_sets(
+                    align.as_ref(),
+                    spacing.as_ref(),
+                    indent.as_ref(),
+                    *page_break_before,
+                );
+                if sets.is_empty() {
+                    return Ok(xml.to_string());
+                }
+                let ppr = para.ppr_xml(xml, &sets);
+                if para.empty {
+                    let open = &xml[para.open.start..para.open.end - 2];
+                    let rebuilt = format!("{open}>{ppr}</w:p>");
+                    return Ok(splice(xml, vec![(span, rebuilt)]));
+                }
+                let edit_span = match &para.ppr {
+                    Some(r) => r.clone(),
+                    None => para.open.end..para.open.end,
+                };
+                Ok(splice(xml, vec![(edit_span, ppr)]))
+            }
+            DocEdit::SetParagraphList { path, list } => {
+                crate::numbering::apply_set_list(self, xml, path, list.as_ref())
             }
             DocEdit::InsertParagraphAfter {
                 after_path,
@@ -986,13 +1479,22 @@ impl Batch<'_> {
                     ppr = format!("<w:pPr>{ppr}</w:pPr>");
                 }
                 let plain = RunProps::default();
-                let text = |r: &StyledRunInput| {
+                let mut body = String::new();
+                for r in runs {
                     let text = r.text.replace("\r\n", "\n");
-                    (!text.is_empty()).then(|| run_xml(&gen_rpr(r, &plain), &text, "t"))
-                };
-                let mut body: String = runs.iter().filter_map(text).collect();
-                if self.track_all && !body.is_empty() {
-                    body = format!("{}{body}</w:ins>", self.revision("ins", None));
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let mut piece = run_xml(&gen_rpr(r, &plain), &text, "t");
+                    if self.track_all {
+                        piece = format!("{}{piece}</w:ins>", self.revision("ins", None));
+                    }
+                    if let Some(url) = r.hyperlink.as_deref() {
+                        let open = self.hyperlink_open_tag(url)?;
+                        body.push_str(&format!("{open}{piece}</w:hyperlink>"));
+                    } else {
+                        body.push_str(&piece);
+                    }
                 }
                 self.outcome.created_paths.push(created);
                 Ok(splice(
@@ -1243,6 +1745,63 @@ impl Batch<'_> {
                     )),
                 }
             }
+            DocEdit::TableStyleCell {
+                cell_path,
+                shading,
+                v_align,
+                borders,
+            } => crate::table_ops::apply_style_cell(
+                self,
+                xml,
+                cell_path,
+                shading,
+                v_align,
+                borders.as_deref(),
+            ),
+            DocEdit::TableMergeCells {
+                table_path,
+                start_row,
+                start_col,
+                end_row,
+                end_col,
+            } => crate::table_ops::apply_merge_cells(
+                self, xml, table_path, *start_row, *start_col, *end_row, *end_col,
+            ),
+            DocEdit::TableSplitCell {
+                table_path,
+                row,
+                col,
+            } => crate::table_ops::apply_split_cell(self, xml, table_path, *row, *col),
+            DocEdit::AcceptRevision { id } => {
+                crate::revisions::apply_accept_revision(self, xml, id)
+            }
+            DocEdit::RejectRevision { id } => {
+                crate::revisions::apply_reject_revision(self, xml, id)
+            }
+            DocEdit::AcceptAllRevisions => crate::revisions::apply_accept_all_revisions(self, xml),
+            DocEdit::RejectAllRevisions => crate::revisions::apply_reject_all_revisions(self, xml),
+            DocEdit::AddComment {
+                start_path,
+                start_char,
+                end_path,
+                end_char,
+                text,
+            } => crate::comments::apply_add_comment(
+                self,
+                xml,
+                start_path,
+                *start_char,
+                end_path.as_deref(),
+                *end_char,
+                text,
+            ),
+            DocEdit::ReplyComment { parent_id, text } => {
+                crate::comments::apply_reply_comment(self, xml, parent_id, text)
+            }
+            DocEdit::ResolveComment { id, resolved } => {
+                crate::comments::apply_resolve_comment(self, xml, id, *resolved)
+            }
+            DocEdit::DeleteComment { id } => crate::comments::apply_delete_comment(self, xml, id),
         }
     }
 
@@ -1297,54 +1856,16 @@ impl Batch<'_> {
         ext: &str,
         mime: &str,
     ) -> Result<(usize, String), DocxError> {
-        let dir = match self.part.rsplit_once('/') {
-            Some((dir, _)) => format!("{dir}/"),
-            None => String::new(),
-        };
+        let dir = self.part_dir();
         let media = |n: usize| format!("{dir}media/image{n}.{ext}");
-        let taken =
-            |n: &usize| self.package.has_part(&media(*n)) || self.media.contains_key(&media(*n));
-        let n = (1..).find(|n| !taken(n)).unwrap_or_default();
+        let n = (1..)
+            .find(|n| !self.has_part_pending(&media(*n)))
+            .unwrap_or_default();
         let part = media(n);
-
-        let rels_part = rels_path_for(self.part);
-        let (rels, fresh) = match self.rels.take() {
-            Some(rels) => rels,
-            None if self.package.has_part(&rels_part) => {
-                (self.package.read_part(&rels_part)?, false)
-            }
-            None => (EMPTY_RELS.as_bytes().to_vec(), true),
-        };
-        let used = parse_relationships(&rels_part, &rels)?;
-        let free = |m: &usize| !used.iter().any(|r| r.id == format!("rId{m}"));
-        let rel_id = format!("rId{}", (1..).find(free).unwrap_or_default());
         let target = format!("media/image{n}.{ext}");
-        let rels = add_relationship(&rels, &rel_id, &format!("{REL}/image"), &target)?;
-        self.rels = Some((rels, fresh));
-
-        let mut types = match self.types.take() {
-            Some(types) => types,
-            None => self.package.read_part(CONTENT_TYPES)?,
-        };
-        if fresh {
-            if let ContentTypeUpdate::Updated(new) =
-                ensure_content_type_default(&types, "rels", RELS_TYPE)?
-            {
-                types = new;
-            }
-        }
-        match ensure_content_type_default(&types, ext, mime)? {
-            ContentTypeUpdate::Unchanged => {}
-            ContentTypeUpdate::Updated(new) => types = new,
-            ContentTypeUpdate::Conflict { .. } => {
-                let part_name = format!("/{part}");
-                if let Some(new) = ensure_content_type_override(&types, &part_name, mime)? {
-                    types = new;
-                }
-            }
-        }
-        self.types = Some(types);
-        self.media.insert(part, bytes.to_vec());
+        let rel_id = self.add_rel(&format!("{REL}/image"), &target, false)?;
+        self.ensure_default_ct(ext, mime, Some(&part))?;
+        self.stage_part(part, bytes.to_vec());
         Ok((n, rel_id))
     }
 
@@ -1408,77 +1929,117 @@ impl Batch<'_> {
             xml,
             para: p,
             out: head,
+            open_link: None,
             open: None,
             used: vec![false; p.wraps.len()],
             pending: None,
         };
-        // New text takes the `<w:rPr>` of the run it lands in when it asks for that run's look.
-        type Host<'h> = Option<(&'h dyn Fn(usize) -> bool, &'h str)>;
-        let insert = |emit: &mut Emit, range: &Range<usize>, host: Host| {
-            for &(c, r) in &new[range.clone()] {
-                let rpr = match host {
-                    Some((same_look, raw)) if same_look(r) => raw.to_string(),
-                    _ => gen_rpr(&runs[r], &base),
-                };
-                emit.put(if tracked { Mode::Ins } else { Mode::Text }, None, &rpr, c);
+        let link_for = |orig: Option<usize>, target: Option<&str>| -> Option<LinkOut> {
+            let url = target?;
+            if let Some(k) = orig {
+                if p.links[k].1.as_deref() == Some(url) {
+                    return Some(LinkOut::Orig(k));
+                }
             }
+            Some(LinkOut::New(url.to_string()))
+        };
+        // New text takes the `<w:rPr>` of the run it lands in when it asks for that run's look.
+        type Host<'h> = Option<(&'h dyn Fn(usize) -> bool, &'h str, Option<usize>)>;
+        let insert = |emit: &mut Emit, range: &Range<usize>, host: Host| -> Result<(), DocxError> {
+            for &(c, r) in &new[range.clone()] {
+                let (rpr, orig_link) = match host {
+                    Some((same_look, raw, orig)) if same_look(r) => (raw.to_string(), orig),
+                    Some((_, _, orig)) => (gen_rpr(&runs[r], &base), orig),
+                    None => (gen_rpr(&runs[r], &base), None),
+                };
+                let link = if p.edit_hyperlinks {
+                    link_for(orig_link, runs[r].hyperlink.as_deref())
+                } else {
+                    None
+                };
+                emit.put(
+                    if tracked { Mode::Ins } else { Mode::Text },
+                    link,
+                    None,
+                    &rpr,
+                    c,
+                )?;
+            }
+            Ok(())
         };
         for unit in &p.units {
+            let orig_link = unit.link.map(LinkOut::Orig);
+            let orig_url = unit.link.and_then(|k| p.links[k].1.as_deref());
             let (first, last) = (unit.chars.start, unit.chars.end.wrapping_sub(1));
             let Some(run) = &unit.run else {
                 if !unit.chars.is_empty() {
-                    insert(&mut emit, &before[first], None);
+                    insert(&mut emit, &before[first], None)?;
                 }
-                emit.raw(unit.ins, &xml[unit.raw.clone()]);
+                emit.raw(orig_link, unit.ins, &xml[unit.raw.clone()])?;
                 if !unit.chars.is_empty() {
-                    insert(&mut emit, &after[last], None);
+                    insert(&mut emit, &after[last], None)?;
                 }
                 continue;
             };
             let (raw_rpr, now) = (&xml[run.rpr.clone()], run.props.clone().or(&base));
             // Text inside an existing `<w:ins>` is read without its formatting, so with
-            // `preserve` its look is never taken to have changed.
-            let same_look = |r: usize| preserve && (unit.ins.is_some() || !differs(&now, &runs[r]));
+            // `preserve` its look is never taken to have changed (unless its hyperlink target changed).
+            let same_link =
+                |r: usize| !p.edit_hyperlinks || orig_url == runs[r].hyperlink.as_deref();
+            let same_look = |r: usize| {
+                preserve && same_link(r) && (unit.ins.is_some() || !differs(&now, &runs[r]))
+            };
             let restyled = |j: usize| !same_look(new[j].1);
             let untouched = |k: usize| {
                 keep[k].is_some_and(|j| !restyled(j)) && before[k].is_empty() && after[k].is_empty()
             };
             if unit.chars.clone().all(untouched) {
-                emit.raw(unit.ins, &xml[unit.raw.clone()]);
+                emit.raw(orig_link, unit.ins, &xml[unit.raw.clone()])?;
                 continue;
             }
-            let host: Host = Some((&same_look, raw_rpr));
+            let host: Host = Some((&same_look, raw_rpr, unit.link));
             for piece in &run.pieces {
                 let (k, raw) = match piece {
                     Piece::Raw(raw) => {
                         let raw = format!("<w:r>{raw_rpr}{}</w:r>", &xml[raw.clone()]);
-                        emit.raw(unit.ins, &raw);
+                        emit.raw(orig_link.clone(), unit.ins, &raw)?;
                         continue;
                     }
                     Piece::Ch(k, raw) => (*k, raw),
                 };
-                insert(&mut emit, &before[k], host);
+                insert(&mut emit, &before[k], host)?;
                 match keep[k] {
                     Some(j) if restyled(j) => {
-                        let rpr = gen_rpr(&runs[new[j].1], &base);
-                        emit.put(Mode::Text, unit.ins, &rpr, old[k]);
+                        let r_idx = new[j].1;
+                        let rpr = gen_rpr(&runs[r_idx], &base);
+                        let link = if p.edit_hyperlinks {
+                            link_for(unit.link, runs[r_idx].hyperlink.as_deref())
+                        } else {
+                            orig_link.clone()
+                        };
+                        emit.put(Mode::Text, link, unit.ins, &rpr, old[k])?;
                     }
                     Some(_) if !raw.is_empty() => {
                         let raw = format!("<w:r>{raw_rpr}{}</w:r>", &xml[raw.clone()]);
-                        emit.raw(unit.ins, &raw);
+                        emit.raw(orig_link.clone(), unit.ins, &raw)?;
                     }
-                    Some(_) => emit.put(Mode::Text, unit.ins, raw_rpr, old[k]),
-                    None if tracked => emit.put(Mode::Del, unit.ins, raw_rpr, old[k]),
+                    Some(_) => {
+                        emit.put(Mode::Text, orig_link.clone(), unit.ins, raw_rpr, old[k])?
+                    }
+                    None if tracked => {
+                        emit.put(Mode::Del, orig_link.clone(), unit.ins, raw_rpr, old[k])?
+                    }
                     None => {}
                 }
-                insert(&mut emit, &after[k], host);
+                insert(&mut emit, &after[k], host)?;
             }
         }
         if n == 0 {
-            insert(&mut emit, &before[0], None);
+            insert(&mut emit, &before[0], None)?;
         }
-        emit.flush();
+        emit.flush()?;
         emit.wrapper(None);
+        emit.link_wrapper(None)?;
         Ok(emit.out + "</w:p>")
     }
 }

@@ -202,6 +202,199 @@ pub enum VertAlign {
     Subscript,
 }
 
+/// Authorable built-in list templates for [`ListSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum ListKind {
+    Bullet,
+    Decimal,
+    Ganada,
+}
+
+/// Resolved list membership & computed marker for a paragraph (`word/numbering.xml`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ListMarker {
+    pub num_id: i32,
+    pub ilvl: u8,
+    pub marker: String,
+    pub ordered: bool,
+}
+
+/// Specification for assigning or continuing a list on a paragraph via [`DocEdit::SetParagraphList`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ListSpec {
+    pub kind: ListKind,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub level: u8,
+    /// When `Some`, continue that existing `w:numId` instance; when `None`, allocate a new list instance.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub num_id: Option<i32>,
+}
+
+/// Table cell vertical alignment (`<w:tcPr><w:vAlign w:val="..."/>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum CellVAlign {
+    Top,
+    Center,
+    Bottom,
+}
+
+/// One OOXML border edge (`<w:top>`, `<w:bottom>`, `<w:left>`, `<w:right>`, `<w:insideH>`, `<w:insideV>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BorderSpec {
+    /// OOXML border style, e.g. `"single"`, `"double"`, `"dashed"`, `"dotted"`, `"none"`.
+    pub style: String,
+    /// Width in eighths of a point (`w:sz`, e.g. `4` = 0.5pt, `8` = 1pt).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub size_eighths_pt: Option<u32>,
+    /// 6-hex RGB color (`RRGGBB`) or `"auto"`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub color: Option<String>,
+}
+
+/// Cell or table border set (`<w:tcBorders>` / `<w:tblBorders>`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CellBorders {
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub top: Option<BorderSpec>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub bottom: Option<BorderSpec>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub left: Option<BorderSpec>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub right: Option<BorderSpec>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub inside_h: Option<BorderSpec>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub inside_v: Option<BorderSpec>,
+}
+
+/// Explicit tri-state property mutation (unambiguous on JSON wire vs `Option<Option<T>>`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    serde(tag = "op", content = "value", rename_all = "snake_case")
+)]
+pub enum PropChange<T> {
+    #[default]
+    Keep,
+    Set(T),
+    Clear,
+}
+
+/// Summary returned by [`crate::DocxDocument::compare_bytes`] and [`crate::DocxDocument::compare_save`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CompareOutcome {
+    pub insertions: usize,
+    pub deletions: usize,
+    pub modified_paragraphs: usize,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub skipped_table_paths: Vec<String>,
+}
+
+/// Structural diff entry kind between two documents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum DiffKind {
+    Inserted,
+    Deleted,
+    Modified,
+}
+
+/// One changed paragraph or table cell between two documents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DiffEntry {
+    pub kind: DiffKind,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub old_path: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub new_path: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub old_text: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub new_text: Option<String>,
+}
+
+/// Structural diff returned by [`crate::DocxDocument::diff`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DocDiff {
+    pub entries: Vec<DiffEntry>,
+}
+
+impl DocDiff {
+    pub fn inserted(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.kind == DiffKind::Inserted)
+            .count()
+    }
+
+    pub fn deleted(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.kind == DiffKind::Deleted)
+            .count()
+    }
+
+    pub fn modified(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.kind == DiffKind::Modified)
+            .count()
+    }
+}
+
 /// Paragraph spacing (`<w:pPr><w:spacing .../>`) in twips (1 pt = 20 twips) and 240ths of a line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -264,6 +457,12 @@ pub enum InlineSegment {
         highlight: Option<String>,
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         vert_align: Option<VertAlign>,
+        /// External URL or `#bookmark` anchor when this run is inside a `<w:hyperlink>`.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        hyperlink: Option<String>,
     },
     Inserted {
         id: String,
@@ -294,6 +493,8 @@ pub enum InlineSegment {
     },
     Tab,
     LineBreak,
+    /// Inline hard page break (`<w:br w:type="page"/>`).
+    PageBreak,
 }
 
 /// Parsed paragraph with current visible text and inline attribution segments.
@@ -317,6 +518,13 @@ pub struct ParagraphData {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub indent: Option<ParagraphIndent>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub list: Option<ListMarker>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub page_break_before: bool,
     #[cfg_attr(feature = "serde", serde(default))]
     pub has_revisions: bool,
     /// Current visible text (plain + inserted + moveTo; excludes deleted & moveFrom).
@@ -336,6 +544,22 @@ pub struct TableCellData {
     pub grid_span: u16,
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub v_merge: Option<VMerge>,
+    /// Cell background fill (`w:shd w:fill`, 6-hex RGB).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub shading: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub v_align: Option<CellVAlign>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub borders: Option<CellBorders>,
 }
 
 #[cfg(feature = "serde")]
@@ -348,6 +572,9 @@ fn default_grid_span() -> u16 {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TableRowData {
     pub cells: Vec<TableCellData>,
+    /// Leading skipped grid columns (`<w:trPr><w:gridBefore w:val="..."/>`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub grid_before: u16,
 }
 
 /// One `<w:tbl>` table.
@@ -358,6 +585,16 @@ pub struct TableData {
     pub rows: Vec<TableRowData>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub grid_cols_dxa: Vec<u32>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub style: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub borders: Option<CellBorders>,
 }
 
 /// Structural block in `<w:body>` or `<w:tc>`.
@@ -389,6 +626,8 @@ pub enum RevisionKind {
     Delete,
     /// `<w:pPr><w:rPr><w:del/></w:rPr></w:pPr>` paragraph-mark deletion.
     ParagraphMarkDelete,
+    /// `<w:pPr><w:rPr><w:ins/></w:rPr></w:pPr>` paragraph-mark insertion.
+    ParagraphMarkInsert,
 }
 
 /// One tracked change found in `<w:body>`.
@@ -419,6 +658,21 @@ pub struct CommentItem {
     pub text: String,
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub anchor_path: Option<String>,
+    /// Parent comment id when this comment is a threaded reply (`commentsExtended.xml`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub parent_id: Option<String>,
+    /// Resolved state (`w15:done` in `commentsExtended.xml`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub resolved: bool,
+    /// Visible document text between `<w:commentRangeStart>` and `<w:commentRangeEnd>`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub quoted_text: Option<String>,
 }
 
 /// One placeholder replacement performed by `fill`.
@@ -466,6 +720,12 @@ pub struct StyledRunInput {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub vert_align: Option<VertAlign>,
+    /// External URL or `#bookmark` anchor when emitted as a `<w:hyperlink>`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub hyperlink: Option<String>,
 }
 
 /// One structural or content edit in a [`crate::DocxDocument::apply_edits_bytes`] batch.
@@ -491,9 +751,51 @@ pub enum DocEdit {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         indent: Option<ParagraphIndent>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        page_break_before: Option<bool>,
+        /// When `true`, `<w:hyperlink>` runs are editable and `StyledRunInput.hyperlink` is emitted.
+        /// When `false` (default), existing `<w:hyperlink>` elements stay locked for backwards compatibility.
+        #[cfg_attr(feature = "serde", serde(default))]
+        edit_hyperlinks: bool,
         /// When `true`, untouched text spans keep their original raw `<w:rPr>` verbatim.
         #[cfg_attr(feature = "serde", serde(default))]
         preserve_base_style: bool,
+    },
+    /// Mutates paragraph properties without modifying or flattening existing runs.
+    SetParagraphProps {
+        path: String,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        align: Option<ParagraphAlign>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        spacing: Option<ParagraphSpacing>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        indent: Option<ParagraphIndent>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        page_break_before: Option<bool>,
+    },
+    /// Assigns, updates, or clears list membership (`<w:numPr>` + `word/numbering.xml`).
+    SetParagraphList {
+        path: String,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        list: Option<ListSpec>,
     },
     InsertParagraphAfter {
         /// `None` inserts at the start of `<w:body>`.
@@ -551,6 +853,72 @@ pub enum DocEdit {
         /// 0-based `<w:drawing>` occurrence index inside `path`.
         drawing_index: usize,
     },
+    /// Styles one physical table cell (`w:shd`, `w:vAlign`, `w:tcBorders`).
+    TableStyleCell {
+        cell_path: String,
+        #[cfg_attr(feature = "serde", serde(default))]
+        shading: PropChange<String>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        v_align: PropChange<CellVAlign>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        borders: Option<Box<CellBorders>>,
+    },
+    /// Merges a rectangular 1-based inclusive grid region `(start_row..=end_row, start_col..=end_col)`.
+    TableMergeCells {
+        table_path: String,
+        start_row: usize,
+        start_col: usize,
+        end_row: usize,
+        end_col: usize,
+    },
+    /// Splits the merged cell covering 1-based grid coordinate `(row, col)` back into 1x1 cells.
+    TableSplitCell {
+        table_path: String,
+        row: usize,
+        col: usize,
+    },
+    AcceptRevision {
+        id: String,
+    },
+    RejectRevision {
+        id: String,
+    },
+    AcceptAllRevisions,
+    RejectAllRevisions,
+    /// Anchors a new comment to a half-open Unicode scalar range in accepted text.
+    AddComment {
+        start_path: String,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        start_char: Option<usize>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        end_path: Option<String>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        end_char: Option<usize>,
+        text: String,
+    },
+    ReplyComment {
+        parent_id: String,
+        text: String,
+    },
+    ResolveComment {
+        id: String,
+        resolved: bool,
+    },
+    DeleteComment {
+        id: String,
+    },
 }
 
 /// Options controlling tracked-change attribution and signature handling during edits.
@@ -587,6 +955,9 @@ pub struct EditOutcome {
     pub tracked_revisions_added: usize,
     pub signature_stripped: bool,
     pub created_paths: Vec<String>,
+    /// Unsupported revisions (such as move/property changes) left untouched by bulk accept/reject.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub skipped_revisions: usize,
 }
 
 /// Errors produced by `bitefoundry-docx`.

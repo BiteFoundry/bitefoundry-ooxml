@@ -27,6 +27,7 @@ fn text(s: &str) -> InlineSegment {
         color: None,
         highlight: None,
         vert_align: None,
+        hyperlink: None,
     }
 }
 
@@ -38,6 +39,8 @@ fn para_data(path: &str, segments: Vec<InlineSegment>) -> ParagraphData {
         align: bitefoundry_docx::ParagraphAlign::Left,
         spacing: None,
         indent: None,
+        list: None,
+        page_break_before: false,
         has_revisions: false,
         text: String::new(),
         segments,
@@ -78,11 +81,17 @@ fn table(path: &str, rows: Vec<Vec<Vec<BodyBlock>>>) -> BodyBlock {
                         blocks,
                         grid_span: 1,
                         v_merge: None,
+                        shading: None,
+                        v_align: None,
+                        borders: None,
                     })
                     .collect(),
+                grid_before: 0,
             })
             .collect(),
         grid_cols_dxa: Vec::new(),
+        style: None,
+        borders: None,
     })
 }
 
@@ -273,6 +282,7 @@ fn redlines_show_author_markers_in_color_and_no_color() {
                 color: None,
                 highlight: None,
                 vert_align: None,
+                hyperlink: None,
             },
             InlineSegment::Inserted {
                 id: "1".into(),
@@ -304,6 +314,7 @@ fn redlines_show_author_markers_in_color_and_no_color() {
                 color: None,
                 highlight: None,
                 vert_align: None,
+                hyperlink: None,
             },
             InlineSegment::LineBreak,
             text("다음 줄"),
@@ -356,6 +367,9 @@ fn comment_badges_are_hit_targets_only_while_visible() {
         initials: None,
         text: "검토 필요".into(),
         anchor_path: Some("/body/p[1]".into()),
+        parent_id: None,
+        resolved: false,
+        quoted_text: None,
     }];
     let mut state = DocViewState::new();
     let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
