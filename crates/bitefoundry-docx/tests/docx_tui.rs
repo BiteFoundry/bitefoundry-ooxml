@@ -25,6 +25,8 @@ fn text(s: &str) -> InlineSegment {
         font: None,
         font_size_half_pt: None,
         color: None,
+        highlight: None,
+        vert_align: None,
     }
 }
 
@@ -34,6 +36,8 @@ fn para_data(path: &str, segments: Vec<InlineSegment>) -> ParagraphData {
         style: None,
         heading_level: None,
         align: bitefoundry_docx::ParagraphAlign::Left,
+        spacing: None,
+        indent: None,
         has_revisions: false,
         text: String::new(),
         segments,
@@ -267,6 +271,8 @@ fn redlines_show_author_markers_in_color_and_no_color() {
                 font: None,
                 font_size_half_pt: None,
                 color: None,
+                highlight: None,
+                vert_align: None,
             },
             InlineSegment::Inserted {
                 id: "1".into(),
@@ -296,6 +302,8 @@ fn redlines_show_author_markers_in_color_and_no_color() {
                 font: None,
                 font_size_half_pt: None,
                 color: None,
+                highlight: None,
+                vert_align: None,
             },
             InlineSegment::LineBreak,
             text("다음 줄"),

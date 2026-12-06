@@ -191,6 +191,58 @@ pub enum VMerge {
     Continue,
 }
 
+/// Vertical run alignment (`<w:rPr><w:vertAlign w:val="..."/>`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum VertAlign {
+    #[default]
+    Baseline,
+    Superscript,
+    Subscript,
+}
+
+/// Paragraph spacing (`<w:pPr><w:spacing .../>`) in twips (1 pt = 20 twips) and 240ths of a line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ParagraphSpacing {
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub before_twips: Option<u32>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub after_twips: Option<u32>,
+    /// Line spacing value (`240` = 1.0x, `360` = 1.5x, `480` = 2.0x when `line_rule` is `"auto"` or absent).
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub line: Option<u32>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub line_rule: Option<String>,
+}
+
+/// Paragraph indentation (`<w:pPr><w:ind .../>`) in twips (1 pt = 20 twips).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ParagraphIndent {
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub left_twips: Option<i32>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub right_twips: Option<i32>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub first_line_twips: Option<u32>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub hanging_twips: Option<u32>,
+}
+
+/// Visible text and structure counts computed across body paragraphs and table cells.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DocStats {
+    pub paragraphs: usize,
+    pub words: usize,
+    pub chars_with_spaces: usize,
+    pub chars_without_spaces: usize,
+    pub hangul_chars: usize,
+    pub tables: usize,
+}
+
 /// Inline content segment inside a paragraph.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -208,6 +260,10 @@ pub enum InlineSegment {
         font_size_half_pt: Option<u16>,
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         color: Option<String>,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        highlight: Option<String>,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        vert_align: Option<VertAlign>,
     },
     Inserted {
         id: String,
@@ -251,6 +307,16 @@ pub struct ParagraphData {
     pub heading_level: Option<u8>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub align: ParagraphAlign,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub spacing: Option<ParagraphSpacing>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub indent: Option<ParagraphIndent>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub has_revisions: bool,
     /// Current visible text (plain + inserted + moveTo; excludes deleted & moveFrom).
@@ -390,6 +456,16 @@ pub struct StyledRunInput {
     pub font_size_half_pt: Option<u16>,
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub color: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub highlight: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub vert_align: Option<VertAlign>,
 }
 
 /// One structural or content edit in a [`crate::DocxDocument::apply_edits_bytes`] batch.
@@ -405,6 +481,16 @@ pub enum DocEdit {
         runs: Vec<StyledRunInput>,
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         align: Option<ParagraphAlign>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        spacing: Option<ParagraphSpacing>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        indent: Option<ParagraphIndent>,
         /// When `true`, untouched text spans keep their original raw `<w:rPr>` verbatim.
         #[cfg_attr(feature = "serde", serde(default))]
         preserve_base_style: bool,
@@ -476,6 +562,10 @@ pub struct EditOptions {
     pub timestamp_utc: Option<String>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub strip_signatures: bool,
+    /// When `true`, record all paragraph edits/inserts/deletes as OOXML Track Changes
+    /// (`<w:ins>`/`<w:del>`), even on paragraphs that had no prior revisions.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub track_all_changes: bool,
 }
 
 impl Default for EditOptions {
@@ -484,6 +574,7 @@ impl Default for EditOptions {
             author: "user".to_string(),
             timestamp_utc: None,
             strip_signatures: false,
+            track_all_changes: false,
         }
     }
 }
