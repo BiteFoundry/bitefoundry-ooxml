@@ -1,0 +1,24 @@
+[package]
+name = "bitefoundry-docx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lossless pure-Rust ISO/IEC 29500 (.docx/.docm) document reader, revision & comment extractor, boundary-safe split-run template fill, and optional Ratatui document viewer"
+
+[features]
+default = []
+serde = ["dep:serde"]
+tui = ["dep:ratatui", "dep:unicode-width", "dep:bitefoundry-theme"]
+
+[dependencies]
+bitefoundry-opc.workspace = true
+quick-xml.workspace = true
+
+bitefoundry-theme = { workspace = true, optional = true }
+ratatui = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+unicode-width = { workspace = true, optional = true }
+
+[dev-dependencies]
+zip.workspace = true

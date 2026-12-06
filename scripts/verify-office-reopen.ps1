@@ -13,14 +13,21 @@ pwsh -File scripts\verify-office-reopen.ps1 -XlsxPath out\budget_kr.xlsx -DocxPa
 param(
     [string]$XlsxPath,
     [string]$DocxPath,
-    [string]$PptxPath
+    [string]$PptxPath,
+    [switch]$RequireOfficeCli,
+    [hashtable]$DocxExpectBookmarks,
+    [hashtable]$DocxExpectTableCells,
+    [hashtable]$DocxExpectCounts
 )
 
 $ErrorActionPreference = 'Stop'
 
-# Returns $true when officecli is absent or reports no errors.
+# Returns $true when officecli reports no errors (or is absent unless -RequireOfficeCli is set).
 function Invoke-OfficeCliValidate([string]$Path) {
     if (-not (Get-Command officecli -ErrorAction SilentlyContinue)) {
+        if ($RequireOfficeCli) {
+            throw 'officecli is not on PATH (required by -RequireOfficeCli)'
+        }
         Write-Host '  officecli: not on PATH, skipped'
         return $true
     }
@@ -60,7 +67,48 @@ function Test-Docx([string]$Path) {
         $word.Visible = $false
         $word.DisplayAlerts = 0 # wdAlertsNone
         $doc = $word.Documents.Open($Path, $false, $true, $false)
-        Write-Output ('  paragraphs={0}, bookmarks={1}, revisions={2}, comments={3}, tables={4}' -f $doc.Paragraphs.Count, $doc.Bookmarks.Count, $doc.Revisions.Count, $doc.Comments.Count, $doc.Tables.Count)
+        $counts = @{
+            Paragraphs = $doc.Paragraphs.Count
+            Bookmarks  = $doc.Bookmarks.Count
+            Revisions  = $doc.Revisions.Count
+            Comments   = $doc.Comments.Count
+            Tables     = $doc.Tables.Count
+        }
+        Write-Output ('  paragraphs={0}, bookmarks={1}, revisions={2}, comments={3}, tables={4}' -f $counts.Paragraphs, $counts.Bookmarks, $counts.Revisions, $counts.Comments, $counts.Tables)
+        if ($DocxExpectCounts) {
+            foreach ($k in $DocxExpectCounts.Keys) {
+                $actual = $counts[$k]
+                $expected = $DocxExpectCounts[$k]
+                if ($actual -ne $expected) {
+                    throw "docx count mismatch for ${k}: expected $expected, got $actual"
+                }
+            }
+        }
+        if ($DocxExpectBookmarks) {
+            foreach ($name in $DocxExpectBookmarks.Keys) {
+                if (-not $doc.Bookmarks.Exists($name)) {
+                    throw "missing expected bookmark '$name'"
+                }
+                $actual = $doc.Bookmarks.Item($name).Range.Text
+                $expected = $DocxExpectBookmarks[$name]
+                Write-Output ("  bookmark {0}='{1}'" -f $name, $actual)
+                if ($actual -ne $expected) {
+                    throw "bookmark '$name' mismatch: expected '$expected', got '$actual'"
+                }
+            }
+        }
+        if ($DocxExpectTableCells) {
+            foreach ($coord in $DocxExpectTableCells.Keys) {
+                $parts = $coord -split ','
+                $t = [int]$parts[0]; $r = [int]$parts[1]; $c = [int]$parts[2]
+                $actual = ($doc.Tables.Item($t).Cell($r, $c).Range.Text -replace "[\r\a]+$", '')
+                $expected = $DocxExpectTableCells[$coord]
+                Write-Output ("  table({0})[{1},{2}]='{3}'" -f $t, $r, $c, $actual)
+                if ($actual -notlike "*$expected*") {
+                    throw "table($t) cell($r,$c) expected to contain '$expected', got '$actual'"
+                }
+            }
+        }
     } finally {
         if ($doc) { $doc.Close($false) }
         Close-OfficeApp $word $word.Documents.Count

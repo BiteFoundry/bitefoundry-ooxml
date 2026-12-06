@@ -57,6 +57,10 @@ jobs:
         run: cargo nextest run --workspace --cargo-profile ci --all-features --all-targets
       - name: Doc tests (all-features)
         run: cargo test --workspace --profile ci --all-features --doc
+      - name: Independent optional-feature checks (bitefoundry-docx)
+        run: |
+          cargo check -p bitefoundry-docx --profile ci --locked --features serde --all-targets
+          cargo check -p bitefoundry-docx --profile ci --locked --features tui --all-targets
 
   opc-dep-hygiene:
     name: Default-feature dependency hygiene
@@ -70,13 +74,13 @@ jobs:
           persist-credentials: false
       - name: Install Rust toolchain
         run: rustup toolchain install --no-self-update
-      - name: Reject TUI/HTTP/font/calc crates in default builds
+      - name: Reject TUI/HTTP/font/calc/serde crates in default builds
         run: |
-          for pkg in bitefoundry-opc bitefoundry-xlsx; do
+          for pkg in bitefoundry-opc bitefoundry-xlsx bitefoundry-docx; do
             cargo tree -p "$pkg" --no-default-features -e normal --locked --prefix none > "${pkg}-tree.txt"
             cat "${pkg}-tree.txt"
-            if grep -E '^(ratatui|reqwest|axum|fontdb|ironcalc[a-z_]*) v' "${pkg}-tree.txt"; then
-              echo "::error::${pkg} default build must stay free of ratatui/reqwest/axum/fontdb/ironcalc"
+            if grep -E '^(ratatui|reqwest|axum|fontdb|ironcalc[a-z_]*|serde) v' "${pkg}-tree.txt"; then
+              echo "::error::${pkg} default build must stay free of ratatui/reqwest/axum/fontdb/ironcalc/serde"
               exit 1
             fi
           done

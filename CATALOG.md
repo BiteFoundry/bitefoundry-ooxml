@@ -6,9 +6,9 @@
 
 | Crate | Version | Status | Purpose | Use When |
 |---|---|---|---|---|
-| `bitefoundry-opc` | `0.1.0` | Shipped | Lossless OPC ZIP packaging: validated open, part reads, multi-part patch save via `raw_copy_file`, `.rels` / `[Content_Types].xml` helpers, streaming unpack budget, traversal/duplicate/XXE/signature guards, ordinary-path atomic replace | Any crate or app that reads or edits `.xlsx` / `.xlsm` / `.docx` / `.pptx` packages |
-| `bitefoundry-xlsx` | `0.1.0` | Shipped | Lossless `.xlsx`/`.xlsm` reader, number/date formatting (`1900` serial-60 + `date1904`), surgical cell editor (SST-safe `inlineStr`, `calcChain` cleanup), optional `ironcalc =0.9.1` recalculation (`calc`), optional `serde`, optional `ratatui 0.30` virtualized `SpreadsheetGrid` (`tui`) | Any crate or app that reads, previews, or edits `.xlsx` / `.xlsm` workbooks |
-| `bitefoundry-docx` | — | Planned (Phase 2) | Revisions/comments read, split-run placeholder `fill` | Not shipped — do not depend on it yet |
+| `bitefoundry-opc` | `0.2.0` | Shipped | Lossless OPC ZIP packaging: validated open, part reads, multi-part patch save via `raw_copy_file`, `.rels` / `[Content_Types].xml` helpers, streaming unpack budget, traversal/duplicate/XXE/signature guards, ordinary-path atomic replace | Any crate or app that reads or edits `.xlsx` / `.xlsm` / `.docx` / `.pptx` packages |
+| `bitefoundry-xlsx` | `0.2.0` | Shipped | Lossless `.xlsx`/`.xlsm` reader, number/date formatting (`1900` serial-60 + `date1904`), surgical cell editor (SST-safe `inlineStr`, `calcChain` cleanup), optional `ironcalc =0.9.1` recalculation (`calc`), optional `serde`, optional `ratatui 0.30` virtualized `SpreadsheetGrid` (`tui`) | Any crate or app that reads, previews, or edits `.xlsx` / `.xlsm` workbooks |
+| `bitefoundry-docx` | `0.2.0` | Shipped | Lossless `.docx`/`.docm` reader, heading outline & semantic paths (`/body/p[N]`, nested `/tbl/tr/tc`), tracked changes (`w:ins`/`w:del`/`ParagraphMarkDelete`) & anchored comments, boundary-safe split-run `fill` with same-file overwrite refusal, optional `serde`, optional `ratatui 0.30` `DocViewer` (`tui`) | Any crate or app that reads, inspects redlines/comments, or fills `.docx` / `.docm` templates |
 | `bitefoundry-pptx` | — | Planned (Phase 3) | Slide/shape outline, lossless `set --text`, narrow PNG `render` | Not shipped — do not depend on it yet |
 
 ## `bitefoundry-opc` Public API
@@ -36,7 +36,7 @@
 |---|---|---|
 | `bitefoundry-opc` | — (none) | `zip` (`deflate-flate2-zlib-rs` only) + `quick-xml`. No TUI, HTTP, font, CLI, or formula-calc crates — enforced by the `opc-dep-hygiene` CI job (`ratatui`, `reqwest`, `axum`, `fontdb`, `ironcalc`). |
 | `bitefoundry-xlsx` | `calc`, `serde`, `tui` (default: none) | `bitefoundry-opc` + `quick-xml` by default. `ironcalc` / `ironcalc_base` `=0.9.1` only behind `calc` (IronCalc's `.xlsx` exporter is never used); `ratatui`/`unicode-width`/`bitefoundry-theme` only behind `tui`. |
-| `bitefoundry-docx` (planned) | `tui` | `bitefoundry-opc`; kit TUI crates only behind `tui`. |
+| `bitefoundry-docx` | `serde`, `tui` (default: none) | `bitefoundry-opc` + `quick-xml` by default. `serde` only behind `serde`; `ratatui`/`unicode-width`/`bitefoundry-theme` only behind `tui`. |
 | `bitefoundry-pptx` (planned) | `render`, `tui` | Free-only (`OFL` / `Apache-2.0` / `MIT`) fonts behind `render`; no bundled commercial fonts. |
 
 Each format crate must build with `default-features = false` without pulling `bitefoundry-runtime` updater/daemon, `bitefoundry-html` js/serve/graphics, or `bitefoundry-media` svg-graphics.
