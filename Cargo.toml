@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bitefoundry-opc",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/BiteFoundry/bitefoundry-ooxml"
+
+[workspace.dependencies]
+bitefoundry-opc = { path = "crates/bitefoundry-opc", version = "0.1.0" }
+quick-xml = "0.42.0"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[profile.ci]
+inherits = "dev"
+debug = 0
+incremental = false
