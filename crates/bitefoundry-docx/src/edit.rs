@@ -92,6 +92,7 @@ fn build_patch(
         main_dirty: false,
         next_docpr: None,
         list_groups: HashMap::new(),
+        detached: Vec::new(),
     };
     for edit in edits {
         let next_xml = batch.apply(&xml, edit)?;
@@ -101,6 +102,7 @@ fn build_patch(
         }
         batch.outcome.applied += 1;
     }
+    crate::orphan_gc::reclaim_detached(&mut batch, &xml)?;
     let (mut patch, mut outcome) = (batch.patch, batch.outcome);
     if batch.main_dirty {
         patch.replace(part, [&source.as_bytes()[..bom], xml.as_bytes()].concat());
@@ -848,6 +850,8 @@ pub(crate) struct Batch<'a> {
     next_docpr: Option<u64>,
     /// Batch-local mapping from negative synthetic group IDs (`ListSpec.num_id < 0`) to freshly allocated `w:numId`.
     pub(crate) list_groups: HashMap<i32, i32>,
+    /// Relationship ids this batch took out of the XML; `orphan_gc` reclaims them at the end.
+    pub(crate) detached: Vec<crate::orphan_gc::DetachedCandidate>,
 }
 
 pub(crate) fn canonical(path: &str) -> Result<String, DocxError> {
@@ -1912,7 +1916,10 @@ impl Batch<'_> {
                 found.index(&path)?;
                 let para = found.para.ok_or(DocxError::TargetNotFound(path.clone()))?;
                 match para.drawings.get(*drawing_index) {
-                    Some(drawing) => Ok(splice(xml, vec![(drawing.clone(), String::new())])),
+                    Some(drawing) => {
+                        crate::orphan_gc::record_span(self, xml, drawing)?;
+                        Ok(splice(xml, vec![(drawing.clone(), String::new())]))
+                    }
                     None => invalid(format!(
                         "{path}: drawing {drawing_index} of {} does not exist",
                         para.drawings.len()

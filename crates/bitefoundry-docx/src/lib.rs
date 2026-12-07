@@ -17,6 +17,7 @@ pub mod math;
 pub mod merge;
 pub mod notes;
 pub mod numbering;
+mod orphan_gc;
 pub mod page_setup;
 mod para_box;
 pub mod protection;

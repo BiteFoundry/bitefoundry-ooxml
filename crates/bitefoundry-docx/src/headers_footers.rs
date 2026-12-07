@@ -2,6 +2,7 @@
 //! page field (`PAGE`, `NUMPAGES`, `SECTIONPAGES`) instruction parser.
 
 use crate::edit::{gen_rpr, jc, run_xml, splice, splice_props_container, Batch, REL};
+use crate::orphan_gc::DetachedCandidate;
 use crate::page_setup::{children, find_section_spans, on, resolve_target_section, SECT_ORDER};
 use crate::reader::{internal_targets, next, parse_story_blocks, xml_err, xml_reader};
 use crate::reader::{RunProps, Styles};
@@ -255,6 +256,20 @@ pub(crate) fn apply_set_header_footer(
         if let Some(at) = unbound_r_prefix(xml, batch.part)? {
             edits.push((at..at, format!(r#" xmlns:r="{REL}""#)));
         }
+    }
+    // The reference this slot loses, if it has one: its part may be left without any user.
+    let old = match span.raw(xml).filter(|r| !r.ends_with("/>")) {
+        Some(raw) => children(raw, batch.part)?,
+        None => Vec::new(),
+    };
+    let same = |k: &&crate::page_setup::Kid| {
+        k.name == tag && k.attr("type").unwrap_or("default") == slot_name
+    };
+    if let Some(rel_id) = old.iter().find(same).and_then(|k| k.attr("id")) {
+        batch.detached.push(DetachedCandidate {
+            source_part: batch.part.to_string(),
+            rel_id: rel_id.to_string(),
+        });
     }
     let mut sect_pr = patch_reference(span.raw(xml), batch.part, tag, slot_name, &reference)?;
     if matches!(action, HeaderFooterAction::Set { .. }) {
