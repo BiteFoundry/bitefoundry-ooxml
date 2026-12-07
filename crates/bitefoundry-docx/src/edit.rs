@@ -2030,6 +2030,13 @@ impl Batch<'_> {
             DocEdit::DeleteNote { kind, id } => {
                 crate::notes::apply_delete_note(self, xml, *kind, *id)
             }
+            DocEdit::SetSdtValue { selector, value } => {
+                crate::sdt::apply_set_sdt_value(self, xml, selector, value)
+            }
+            DocEdit::SetWatermark {
+                section_index,
+                action,
+            } => crate::watermark::apply_set_watermark(self, xml, *section_index, action),
         }
     }
 
@@ -2644,7 +2651,7 @@ fn patch_cx_cy(tag: &str, cx: u64, cy: u64) -> String {
     out
 }
 
-fn replace_xml_attr(tag: &str, name: &str, val: &str) -> String {
+pub(crate) fn replace_xml_attr(tag: &str, name: &str, val: &str) -> String {
     let bytes = tag.as_bytes();
     let mut i = 0;
     while i < bytes.len() {

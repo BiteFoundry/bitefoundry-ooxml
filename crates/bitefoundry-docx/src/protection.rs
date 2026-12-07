@@ -136,8 +136,12 @@ pub fn check_edits_allowed(
     };
     let (offender, why) = match p.kind {
         ProtectionKind::ReadOnly => (edits.first(), "the document is read-only"),
+        // Filling in a content control is what this restriction is for, in a section that
+        // `<w:formProt>` protects and in one it leaves open alike.
         ProtectionKind::Forms => (
-            edits.first(),
+            edits
+                .iter()
+                .find(|e| !matches!(e, DocEdit::SetSdtValue { .. })),
             "only form fields may be filled in, which this edit does not do",
         ),
         ProtectionKind::Comments => (

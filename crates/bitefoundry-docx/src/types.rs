@@ -1524,6 +1524,183 @@ pub enum DocEdit {
         kind: NoteKind,
         id: i32,
     },
+    /// Sets the value of a content control. `selector` is the control's path
+    /// (`/body/sdt[1]`, `/body/p[2]/sdt[1]`), `id:<w:id>` or `tag:<w:tag>`. A control locked
+    /// against content changes or bound to a custom XML part is refused.
+    SetSdtValue {
+        selector: String,
+        value: SdtValue,
+    },
+    /// Sets or clears the text watermark of a section's headers, leaving everything else in
+    /// them as it is. `None` targets every section.
+    SetWatermark {
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        section_index: Option<usize>,
+        action: WatermarkAction,
+    },
+}
+
+/// What kind of content control a `<w:sdt>` is, with the state that kind keeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum SdtKind {
+    /// `<w14:checkbox>`, with the characters it shows when checked and when not.
+    Checkbox {
+        checked: bool,
+        checked_char: String,
+        unchecked_char: String,
+    },
+    /// `<w:dropDownList>` or `<w:comboBox>`.
+    Dropdown {
+        options: Vec<SdtOption>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        selected_value: Option<String>,
+    },
+    /// `<w:date>`, with its `w:fullDate` and its `<w:dateFormat>` picture.
+    Date {
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        full_date: Option<String>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        format: Option<String>,
+    },
+    PlainText,
+    RichText,
+    /// Any other kind, by the name of its `<w:sdtPr>` element (`picture`, `docPartObj`, ...).
+    Other(String),
+}
+
+/// One `<w:listItem>` of a drop-down list or combo box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SdtOption {
+    pub display_text: String,
+    pub value: String,
+}
+
+/// `<w:lock>` of a content control.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum SdtLock {
+    #[default]
+    Unlocked,
+    /// The content cannot be changed.
+    ContentLocked,
+    /// The control cannot be deleted; its content can be changed.
+    SdtLocked,
+    /// Neither.
+    SdtContentLocked,
+}
+
+/// A content control (`<w:sdt>`) of the main part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SdtControl {
+    /// The control's own path: `/body/sdt[1]`, `/body/p[2]/sdt[1]`,
+    /// `/body/tbl[1]/tr[1]/tc[1]/sdt[1]`. Controls are counted apart from paragraphs and tables,
+    /// whose paths they never change.
+    pub target: String,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub id: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub tag: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub alias: Option<String>,
+    pub kind: SdtKind,
+    /// The text the control shows now.
+    pub text: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub lock: SdtLock,
+    /// `<w:showingPlcHdr/>`: the text is the prompt, not a value.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub showing_placeholder: bool,
+    /// `<w:dataBinding>`: the value lives in a custom XML part.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub data_bound: bool,
+    /// 0-based index of the section the control is in.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub section_index: usize,
+}
+
+/// The value [`DocEdit::SetSdtValue`] gives a content control.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum SdtValue {
+    Checkbox(bool),
+    /// A list item, by its value or its display text; a combo box also takes other text.
+    Dropdown(String),
+    /// `full_date` is `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ`; without `display_text` the
+    /// control shows the date in its own `<w:dateFormat>`.
+    Date {
+        full_date: String,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        display_text: Option<String>,
+    },
+    Text(String),
+}
+
+/// A text watermark behind the pages of a section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct WatermarkSpec {
+    pub text: String,
+    /// `None` writes Malgun Gothic for Korean text and Calibri otherwise.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub font: Option<String>,
+    /// 6 hex digits; `None` writes `C0C0C0`.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub color: Option<String>,
+    /// Across the page from bottom left to top right, instead of level.
+    pub diagonal: bool,
+    pub semitransparent: bool,
+}
+
+impl Default for WatermarkSpec {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            font: None,
+            color: None,
+            diagonal: true,
+            semitransparent: true,
+        }
+    }
+}
+
+/// What [`DocEdit::SetWatermark`] does to a section's watermark.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum WatermarkAction {
+    Set(WatermarkSpec),
+    Clear,
 }
 
 /// Options controlling tracked-change attribution and signature handling during edits.
@@ -1605,6 +1782,8 @@ pub enum DocxError {
         part: String,
         message: String,
     },
+    /// The document holds something this library cannot change correctly.
+    Unsupported(String),
 }
 
 impl fmt::Display for DocxError {
@@ -1650,6 +1829,7 @@ impl fmt::Display for DocxError {
                 )
             }
             Self::Xml { part, message } => write!(f, "{part}: {message}"),
+            Self::Unsupported(msg) => write!(f, "unsupported: {msg}; nothing written"),
         }
     }
 }
