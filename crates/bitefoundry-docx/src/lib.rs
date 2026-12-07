@@ -12,6 +12,7 @@ pub mod markdown;
 pub mod notes;
 pub mod numbering;
 pub mod page_setup;
+pub mod protection;
 pub mod reader;
 pub mod revisions;
 pub mod table_ops;
@@ -25,13 +26,13 @@ pub use bitefoundry_opc::OpcConfig;
 pub use table_ops::{resolve_table_footprints, CellFootprint};
 pub use types::{
     BodyBlock, BorderSpec, CellBorders, CellVAlign, CommentItem, CompareOutcome, DiffEntry,
-    DiffKind, DocDiff, DocEdit, DocOutline, DocStats, DocTarget, DocxError, EditOptions,
-    EditOutcome, FillChange, FillOutcome, GetContent, HeaderFooterAction, HeaderFooterKind,
-    HeaderFooterRef, HeaderFooterSlot, HeadingItem, InlineSegment, ListKind, ListMarker, ListSpec,
-    NoteItem, NoteKind, PageFieldKind, PageMargins, PageNumberStyle, ParagraphAlign, ParagraphData,
-    ParagraphIndent, ParagraphSpacing, PropChange, RevisionItem, RevisionKind, SectionBreakType,
-    SectionSetup, StyledRunInput, TableCellData, TableCellResolvedStyle, TableCellStep, TableData,
-    TableRowData, VMerge, VertAlign,
+    DiffKind, DocDiff, DocEdit, DocOutline, DocStats, DocTarget, DocumentProtection, DocxError,
+    EditOptions, EditOutcome, FillChange, FillOutcome, GetContent, HeaderFooterAction,
+    HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot, HeadingItem, InlineSegment, ListKind,
+    ListMarker, ListSpec, NoteItem, NoteKind, PageFieldKind, PageMargins, PageNumberStyle,
+    ParagraphAlign, ParagraphData, ParagraphIndent, ParagraphSpacing, PropChange, ProtectionKind,
+    RevisionItem, RevisionKind, SectionBreakType, SectionSetup, StyledRunInput, TableCellData,
+    TableCellResolvedStyle, TableCellStep, TableData, TableRowData, VMerge, VertAlign,
 };
 
 use bitefoundry_opc::OpcPackage;
@@ -141,6 +142,11 @@ impl DocxDocument {
         self.even_and_odd_headers
     }
 
+    /// The document's `<w:documentProtection>`; `None` when its settings part has none.
+    pub fn protection(&self) -> Option<&DocumentProtection> {
+        self.outline.protection.as_ref()
+    }
+
     /// All user footnotes and endnotes with reference-order display labels.
     pub fn notes(&self) -> &[NoteItem] {
         &self.notes
@@ -152,7 +158,17 @@ impl DocxDocument {
         &self,
         vars: &BTreeMap<String, String>,
     ) -> Result<(Vec<u8>, FillOutcome), DocxError> {
-        fill::fill_bytes(self, vars)
+        fill::fill_bytes(self, vars, &EditOptions::default())
+    }
+
+    /// [`Self::fill_bytes`] under explicit options: `force_unprotect` fills a protected document
+    /// and removes its protection from the output, `strip_signatures` removes digital signatures.
+    pub fn fill_bytes_with_options(
+        &self,
+        vars: &BTreeMap<String, String>,
+        opts: &EditOptions,
+    ) -> Result<(Vec<u8>, FillOutcome), DocxError> {
+        fill::fill_bytes(self, vars, opts)
     }
 
     /// Replaces `{{key}}` placeholders and atomically writes the patched copy to `dst`.
@@ -164,7 +180,17 @@ impl DocxDocument {
         dst: impl AsRef<Path>,
         vars: &BTreeMap<String, String>,
     ) -> Result<FillOutcome, DocxError> {
-        fill::fill_save(self, dst.as_ref(), vars)
+        fill::fill_save(self, dst.as_ref(), vars, &EditOptions::default())
+    }
+
+    /// [`Self::fill_save`] under explicit options (see [`Self::fill_bytes_with_options`]).
+    pub fn fill_save_with_options(
+        &self,
+        dst: impl AsRef<Path>,
+        vars: &BTreeMap<String, String>,
+        opts: &EditOptions,
+    ) -> Result<FillOutcome, DocxError> {
+        fill::fill_save(self, dst.as_ref(), vars, opts)
     }
 
     /// Applies an ordered batch of [`DocEdit`] operations, returning patched `.docx`/`.docm`

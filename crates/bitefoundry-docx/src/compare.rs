@@ -163,7 +163,7 @@ fn accepted(doc: &DocxDocument, opts: &EditOptions) -> Result<Option<DocxDocumen
     if doc.revisions().is_empty() {
         return Ok(None);
     }
-    let (bytes, _) = doc.apply_edits_bytes(&[DocEdit::AcceptAllRevisions], opts)?;
+    let bytes = crate::edit::apply_edits_unprotected(doc, &[DocEdit::AcceptAllRevisions], opts)?;
     DocxDocument::from_bytes(bytes, OpcConfig::default()).map(Some)
 }
 
@@ -738,6 +738,7 @@ pub fn compare_bytes(
     };
     check_chars(&opts.author)?;
     check_chars(date)?;
+    crate::protection::check_rewrite_allowed(revised.protection(), opts, "compare")?;
     let (a, b) = (accepted(orig, opts)?, accepted(revised, opts)?);
     let (orig, revised) = (a.as_ref().unwrap_or(orig), b.as_ref().unwrap_or(revised));
     let part = revised.main_part.as_str();
@@ -756,6 +757,7 @@ pub fn compare_bytes(
     if opts.strip_signatures && revised.outline.digitally_signed {
         patch.strip_signatures();
     }
+    crate::protection::strip_if_forced(revised, opts, &mut patch)?;
     Ok((revised.package.save_patched_to_bytes(&patch)?, red.outcome))
 }
 

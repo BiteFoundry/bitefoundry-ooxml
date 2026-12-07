@@ -1,0 +1,199 @@
+//! Document protection (`<w:documentProtection>` in the settings part): reading it, deciding
+//! whether a whole batch of edits may run under it, and cutting it out on explicit request.
+//! Every write entry (`apply_edits_*`, `fill_*`, `compare_*`) asks here before it changes anything.
+
+use crate::page_setup::{children, on};
+use crate::reader::{related_part, xml_err};
+use crate::types::{DocEdit, DocumentProtection, DocxError, EditOptions, ProtectionKind};
+use crate::DocxDocument;
+use bitefoundry_opc::{strip_utf8_bom, OpcPackage, PackagePatch};
+
+const ELEMENT: &str = "documentProtection";
+
+/// The settings part the main part points to through its internal `/settings` relationship.
+fn settings_part(package: &OpcPackage, main_part: &str) -> Result<Option<String>, DocxError> {
+    Ok(related_part(package, main_part, "/settings")?.filter(|p| package.has_part(p)))
+}
+
+/// `None` when the settings part has no `<w:documentProtection>`. A present element with no
+/// `w:enforcement` is enforced, as Word does (MS-OI29500 §2.1.402).
+pub(crate) fn parse_protection(
+    package: &OpcPackage,
+    main_part: &str,
+) -> Result<Option<DocumentProtection>, DocxError> {
+    let Some(part) = settings_part(package, main_part)? else {
+        return Ok(None);
+    };
+    let kids = children(&package.read_part_xml_utf8(&part)?, &part)?;
+    let found = kids.iter().find(|k| k.name == ELEMENT);
+    Ok(found.map(|k| DocumentProtection {
+        kind: match k.attr("edit") {
+            Some("readOnly") => ProtectionKind::ReadOnly,
+            Some("comments") => ProtectionKind::Comments,
+            Some("trackedChanges") => ProtectionKind::TrackedChanges,
+            Some("forms") => ProtectionKind::Forms,
+            _ => ProtectionKind::None,
+        },
+        enforced: on(k.attr("enforcement")),
+        formatting: matches!(k.attr("formatting"), Some("1" | "true" | "on")),
+    }))
+}
+
+fn active<'a>(
+    protection: Option<&'a DocumentProtection>,
+    opts: &EditOptions,
+) -> Option<&'a DocumentProtection> {
+    protection.filter(|p| p.enforced && !opts.force_unprotect)
+}
+
+fn blocked(kind: ProtectionKind, detail: String) -> DocxError {
+    DocxError::ProtectedDocument { kind, detail }
+}
+
+/// The variant name of an edit, e.g. `SetParagraph`.
+fn op_name(edit: &DocEdit) -> String {
+    let debug = format!("{edit:?}");
+    let name = debug.split(|c: char| !c.is_alphanumeric()).next();
+    name.unwrap_or_default().to_string()
+}
+
+fn is_comment(edit: &DocEdit) -> bool {
+    matches!(
+        edit,
+        DocEdit::AddComment { .. }
+            | DocEdit::ReplyComment { .. }
+            | DocEdit::ResolveComment { .. }
+            | DocEdit::DeleteComment { .. }
+    )
+}
+
+/// Paragraph edits the engine records as `<w:ins>` / `<w:del>` when tracking is on.
+fn is_tracked(edit: &DocEdit) -> bool {
+    matches!(
+        edit,
+        DocEdit::SetParagraph { .. }
+            | DocEdit::InsertParagraphAfter { .. }
+            | DocEdit::DeleteParagraph { .. }
+    )
+}
+
+/// Whether an edit sets direct formatting, which a formatting restriction forbids.
+fn formats(edit: &DocEdit) -> bool {
+    let styled = |runs: &[crate::types::StyledRunInput]| {
+        runs.iter().any(|r| {
+            r.bold
+                || r.italic
+                || r.underline
+                || r.strike
+                || r.font.is_some()
+                || r.font_size_half_pt.is_some()
+                || r.color.is_some()
+                || r.highlight.is_some()
+                || r.vert_align.is_some()
+        })
+    };
+    match edit {
+        DocEdit::SetParagraphProps { .. }
+        | DocEdit::SetParagraphList { .. }
+        | DocEdit::TableStyleCell { .. }
+        | DocEdit::SetPageSetup { .. } => true,
+        DocEdit::SetParagraph {
+            runs,
+            align,
+            spacing,
+            indent,
+            page_break_before,
+            ..
+        } => {
+            styled(runs)
+                || align.is_some()
+                || spacing.is_some()
+                || indent.is_some()
+                || page_break_before.is_some()
+        }
+        DocEdit::InsertParagraphAfter { runs, align, .. } => styled(runs) || align.is_some(),
+        _ => false,
+    }
+}
+
+/// Decides, before anything is changed, whether the whole `edits` batch may run on a document
+/// with `protection`. Returns whether paragraph edits must be recorded as tracked changes:
+/// `opts.track_all_changes`, or `true` under enforced `trackedChanges` protection.
+///
+/// One disallowed edit refuses the whole batch with [`DocxError::ProtectedDocument`].
+/// `opts.force_unprotect` and unenforced protection allow everything.
+pub fn check_edits_allowed(
+    protection: Option<&DocumentProtection>,
+    edits: &[DocEdit],
+    opts: &EditOptions,
+) -> Result<bool, DocxError> {
+    let Some(p) = active(protection, opts) else {
+        return Ok(opts.track_all_changes);
+    };
+    let (offender, why) = match p.kind {
+        ProtectionKind::ReadOnly => (edits.first(), "the document is read-only"),
+        ProtectionKind::Forms => (
+            edits.first(),
+            "only form fields may be filled in, which this edit does not do",
+        ),
+        ProtectionKind::Comments => (
+            edits.iter().find(|e| !is_comment(e)),
+            "only comment edits are allowed",
+        ),
+        ProtectionKind::TrackedChanges => (
+            edits.iter().find(|e| !is_comment(e) && !is_tracked(e)),
+            "it cannot be recorded as a tracked change",
+        ),
+        ProtectionKind::None if p.formatting => (
+            edits.iter().find(|e| formats(e)),
+            "formatting changes are restricted",
+        ),
+        ProtectionKind::None => (None, ""),
+    };
+    match offender {
+        Some(edit) => Err(blocked(p.kind, format!("{}: {why}", op_name(edit)))),
+        None => Ok(opts.track_all_changes || p.kind == ProtectionKind::TrackedChanges),
+    }
+}
+
+/// Refuses `action` (`fill`, `compare`) on a document under any enforced editing restriction:
+/// both rewrite document text without recording it as tracked changes.
+pub(crate) fn check_rewrite_allowed(
+    protection: Option<&DocumentProtection>,
+    opts: &EditOptions,
+    action: &str,
+) -> Result<(), DocxError> {
+    match active(protection, opts) {
+        Some(p) if p.kind != ProtectionKind::None => Err(blocked(
+            p.kind,
+            format!("{action} rewrites document text outside this restriction"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// With `opts.force_unprotect` on a protected `doc`, cuts `<w:documentProtection>` out of the
+/// settings part as `patch` would write it; every other byte of the part stays as it is.
+pub(crate) fn strip_if_forced(
+    doc: &DocxDocument,
+    opts: &EditOptions,
+    patch: &mut PackagePatch,
+) -> Result<(), DocxError> {
+    if !opts.force_unprotect || doc.protection().is_none() {
+        return Ok(());
+    }
+    let Some(part) = settings_part(&doc.package, &doc.main_part)? else {
+        return Ok(());
+    };
+    let bytes = match patch.modified.get(&part) {
+        Some(staged) => staged.clone(),
+        None => doc.package.read_part(&part)?,
+    };
+    let (body, bom) = strip_utf8_bom(&bytes);
+    let xml = std::str::from_utf8(body).map_err(|e| xml_err(&part, e))?;
+    let kids = children(xml, &part)?;
+    let cuts = kids.into_iter().filter(|k| k.name == ELEMENT);
+    let xml = crate::edit::splice(xml, cuts.map(|k| (k.range, String::new())).collect());
+    patch.replace(part, [&bytes[..bom], xml.as_bytes()].concat());
+    Ok(())
+}

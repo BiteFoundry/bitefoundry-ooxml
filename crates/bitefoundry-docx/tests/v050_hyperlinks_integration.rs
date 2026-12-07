@@ -58,6 +58,7 @@ fn hyperlinks_round_trip_external_bookmark_retarget_unlink_and_tracked_order() {
         timestamp_utc: Some("2026-12-06T00:00:00Z".to_string()),
         strip_signatures: false,
         track_all_changes: false,
+        force_unprotect: false,
     };
     let set1 = DocEdit::SetParagraph {
         path: "/body/p[1]".into(),
@@ -256,6 +257,7 @@ fn mixed_package_batch_image_list_comment_hyperlink_on_blank_and_shipped_contrac
         timestamp_utc: Some("2026-12-06T01:00:00Z".into()),
         strip_signatures: false,
         track_all_changes: false,
+        force_unprotect: false,
     };
 
     // 1. Blank doc: image + list + comment + hyperlink in ONE batch (shared PackagePatch staging!).
@@ -368,6 +370,7 @@ fn generate_word_com_roundtrip_fixtures() {
         timestamp_utc: Some("2026-12-06T09:00:00Z".into()),
         strip_signatures: false,
         track_all_changes: false,
+        force_unprotect: false,
     };
 
     // 1. Full feature showcase document

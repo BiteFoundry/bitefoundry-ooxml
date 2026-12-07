@@ -34,8 +34,19 @@ pub(crate) fn apply_edits_bytes(
     edits: &[DocEdit],
     opts: &EditOptions,
 ) -> Result<(Vec<u8>, EditOutcome), DocxError> {
-    let (patch, outcome) = build_patch(doc, edits, opts)?;
+    let (patch, outcome) = build_patch(doc, edits, opts, true)?;
     Ok((doc.package.save_patched_to_bytes(&patch)?, outcome))
+}
+
+/// `apply_edits_bytes` without the document protection policy, for in-memory views of a document
+/// (the accepted state `compare` and `diff` read) that are never the caller's output as such.
+pub(crate) fn apply_edits_unprotected(
+    doc: &DocxDocument,
+    edits: &[DocEdit],
+    opts: &EditOptions,
+) -> Result<Vec<u8>, DocxError> {
+    let (patch, _) = build_patch(doc, edits, opts, false)?;
+    Ok(doc.package.save_patched_to_bytes(&patch)?)
 }
 
 /// `save_patched` builds the whole package in memory before it creates anything next to `dst`.
@@ -45,7 +56,7 @@ pub(crate) fn apply_edits_save(
     edits: &[DocEdit],
     opts: &EditOptions,
 ) -> Result<EditOutcome, DocxError> {
-    let (patch, outcome) = build_patch(doc, edits, opts)?;
+    let (patch, outcome) = build_patch(doc, edits, opts, true)?;
     doc.package.save_patched(dst, &patch)?;
     Ok(outcome)
 }
@@ -54,7 +65,12 @@ fn build_patch(
     doc: &DocxDocument,
     edits: &[DocEdit],
     opts: &EditOptions,
+    protected: bool,
 ) -> Result<(PackagePatch, EditOutcome), DocxError> {
+    let track_all = match protected {
+        true => crate::protection::check_edits_allowed(doc.protection(), edits, opts)?,
+        false => opts.track_all_changes,
+    };
     edits.iter().try_for_each(validate)?;
     check_chars(&opts.author)?;
     let part = doc.main_part.as_str();
@@ -68,7 +84,7 @@ fn build_patch(
         styles: load_styles(&doc.package, part)?,
         author: opts.author.clone(),
         date: opts.timestamp_utc.clone().unwrap_or_else(now_utc),
-        track_all: opts.track_all_changes,
+        track_all,
         next_id: max_id(&xml, part)? + 1,
         outcome: EditOutcome::default(),
         package: &doc.package,
@@ -92,6 +108,9 @@ fn build_patch(
     if opts.strip_signatures && doc.outline.digitally_signed {
         patch.strip_signatures();
         outcome.signature_stripped = true;
+    }
+    if protected {
+        crate::protection::strip_if_forced(doc, opts, &mut patch)?;
     }
     Ok((patch, outcome))
 }

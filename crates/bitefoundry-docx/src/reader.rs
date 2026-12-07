@@ -83,6 +83,7 @@ pub(crate) fn load_document(
         revision_count: body.revisions.len(),
         comment_count: comments.len(),
         digitally_signed: package.is_digitally_signed()?.is_some(),
+        protection: crate::protection::parse_protection(&package, &main_part)?,
     };
     Ok(DocxDocument {
         package,

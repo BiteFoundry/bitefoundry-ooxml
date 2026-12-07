@@ -602,37 +602,94 @@ pub fn resolve_rel_target(source_part: &str, target: &str) -> Result<String, Opc
     Ok(part)
 }
 
-/// Cuts the first `<Relationship>` whose `Target` equals `target` (compared after unescaping)
-/// out of `rels_xml`; every other byte is kept. `None` if no relationship matches.
+/// Cuts every `<Relationship>` whose `Target` equals `target` (compared after unescaping) out
+/// of `rels_xml`; every other byte is kept. Leading `./` is ignored on both sides for relative
+/// targets, so `./foo.xml` and `foo.xml` match; a target with a scheme (`http://...`) only
+/// matches exactly. `None` if no relationship matches.
 pub fn remove_relationship_by_target(
     rels_xml: &[u8],
     target: &str,
 ) -> Result<Option<Vec<u8>>, OpcError> {
-    let span = find_element(
+    fn relative(s: &str) -> Option<&str> {
+        let mut rest = s;
+        while let Some(stripped) = rest.strip_prefix("./") {
+            rest = stripped;
+        }
+        (!s.contains(':')).then_some(rest)
+    }
+    let wanted = relative(target);
+    remove_elements_matching(
         "relationships part",
         rels_xml,
         "Relationship",
         "Target",
-        target,
-    )?;
-    Ok(span.map(|span| cut(rels_xml, span)))
+        |v| v == target || (wanted.is_some() && relative(v) == wanted),
+    )
 }
 
-/// Cuts the `<Override>` for `part_name` (`xl/calcChain.xml` or `/xl/calcChain.xml`) out of
-/// `[Content_Types].xml`; every other byte is kept. `None` if there is no such override.
+/// Cuts the `<Relationship>` whose `Id` is exactly `id` out of `rels_xml`; every other byte is
+/// kept. `None` if there is no such relationship.
+pub fn remove_relationship_by_id(rels_xml: &[u8], id: &str) -> Result<Option<Vec<u8>>, OpcError> {
+    remove_elements_matching("relationships part", rels_xml, "Relationship", "Id", |v| {
+        v == id
+    })
+}
+
+/// Cuts every internal `<Relationship>` of `source_part` (`""` for package relationships) whose
+/// target resolves (see [`resolve_rel_target`]) to the part `resolved_target`, however the target
+/// is spelled (`vbaProject.bin`, `./vbaProject.bin`, `/word/vbaProject.bin`); part names compare
+/// ASCII case-insensitively. External relationships are never cut. `None` if nothing matches.
+pub fn remove_relationships_by_resolved_target(
+    rels_xml: &[u8],
+    source_part: &str,
+    resolved_target: &str,
+) -> Result<Option<Vec<u8>>, OpcError> {
+    const PART: &str = "relationships part";
+    let wanted = resolved_target.trim_start_matches('/');
+    let spans = find_elements_where(PART, rels_xml, "Relationship", |e| {
+        let mut target = None;
+        let mut external = false;
+        for attr in e.attributes() {
+            let attr = attr.map_err(|err| xml_error(PART, err))?;
+            match attr.key.local_name().as_ref() {
+                "Target" => target = Some(attr_text(PART, &attr)?),
+                "TargetMode" => {
+                    external = attr_text(PART, &attr)?.eq_ignore_ascii_case("External");
+                }
+                _ => {}
+            }
+        }
+        Ok(!external
+            && target
+                .and_then(|t| resolve_rel_target(source_part, &t).ok())
+                .is_some_and(|part| part.eq_ignore_ascii_case(wanted)))
+    })?;
+    Ok(cut_spans(rels_xml, spans))
+}
+
+/// Cuts every `<Override>` for `part_name` (`xl/calcChain.xml` or `/xl/calcChain.xml`, compared
+/// ASCII case-insensitively) out of `[Content_Types].xml`; every other byte is kept. `None` if
+/// there is no such override.
 pub fn remove_content_type_override(
     ct_xml: &[u8],
     part_name: &str,
 ) -> Result<Option<Vec<u8>>, OpcError> {
-    let part_name = format!("/{}", part_name.trim_start_matches('/'));
-    let span = find_element(
-        "[Content_Types].xml",
-        ct_xml,
-        "Override",
-        "PartName",
-        &part_name,
-    )?;
-    Ok(span.map(|span| cut(ct_xml, span)))
+    let wanted = part_name.trim_start_matches('/');
+    remove_elements_matching("[Content_Types].xml", ct_xml, "Override", "PartName", |v| {
+        v.trim_start_matches('/').eq_ignore_ascii_case(wanted)
+    })
+}
+
+/// Cuts every `<Default>` for `extension` (`bin` or `.bin`, compared ASCII case-insensitively)
+/// out of `[Content_Types].xml`; every other byte is kept. `None` if there is no such default.
+pub fn remove_content_type_default(
+    ct_xml: &[u8],
+    extension: &str,
+) -> Result<Option<Vec<u8>>, OpcError> {
+    let wanted = extension.strip_prefix('.').unwrap_or(extension);
+    remove_elements_matching("[Content_Types].xml", ct_xml, "Default", "Extension", |v| {
+        v.eq_ignore_ascii_case(wanted)
+    })
 }
 
 /// Result of [`ensure_content_type_default`].
@@ -815,18 +872,6 @@ fn is_external(rel: &Relationship) -> bool {
         .is_some_and(|m| m.eq_ignore_ascii_case("External"))
 }
 
-/// Byte span of the first empty or paired `<local ...>` whose `attr` equals `value` (BOM-aware).
-fn find_element(
-    part: &str,
-    xml: &[u8],
-    local: &str,
-    attr: &str,
-    value: &str,
-) -> Result<Option<Range<usize>>, OpcError> {
-    let spans = find_elements_matching(part, xml, local, attr, |v| v == value)?;
-    Ok(spans.into_iter().next())
-}
-
 fn remove_elements_matching(
     part: &str,
     xml: &[u8],
@@ -834,23 +879,31 @@ fn remove_elements_matching(
     attr: &str,
     pred: impl Fn(&str) -> bool,
 ) -> Result<Option<Vec<u8>>, OpcError> {
-    let spans = find_elements_matching(part, xml, local, attr, pred)?;
+    let spans = find_elements_where(part, xml, local, |e| {
+        element_attr_matches(part, e, attr, &pred)
+    })?;
+    Ok(cut_spans(xml, spans))
+}
+
+/// `xml` without `spans` (ascending, non-overlapping); `None` if there are none.
+fn cut_spans(xml: &[u8], spans: Vec<Range<usize>>) -> Option<Vec<u8>> {
     if spans.is_empty() {
-        return Ok(None);
+        return None;
     }
     let mut out = xml.to_vec();
     for span in spans.into_iter().rev() {
         out.drain(span);
     }
-    Ok(Some(out))
+    Some(out)
 }
 
-fn find_elements_matching(
+/// Byte spans of every empty or paired `<local ...>` whose start tag satisfies `matches`
+/// (BOM-aware).
+fn find_elements_where(
     part: &str,
     xml: &[u8],
     local: &str,
-    attr: &str,
-    pred: impl Fn(&str) -> bool,
+    matches: impl Fn(&quick_xml::events::BytesStart<'_>) -> Result<bool, OpcError>,
 ) -> Result<Vec<Range<usize>>, OpcError> {
     let (slice, bom) = strip_utf8_bom(xml);
     let mut reader = Reader::from_reader(slice);
@@ -861,16 +914,14 @@ fn find_elements_matching(
         match reader.read_event().map_err(|err| xml_error(part, err))? {
             Event::DocType(_) => return Err(OpcError::DtdForbidden(part.into())),
             Event::Empty(e) if active.is_none() && e.local_name().as_ref() == local => {
-                if element_attr_matches(part, &e, attr, &pred)? {
+                if matches(&e)? {
                     spans.push(start..(bom + reader.buffer_position() as usize));
                 }
             }
             Event::Start(e) => {
                 if let Some((_, depth)) = &mut active {
                     *depth += 1;
-                } else if e.local_name().as_ref() == local
-                    && element_attr_matches(part, &e, attr, &pred)?
-                {
+                } else if e.local_name().as_ref() == local && matches(&e)? {
                     active = Some((start, 1));
                 }
             }
@@ -973,10 +1024,6 @@ fn splice_into_root_element(
 fn attr_text(part: &str, attr: &Attribute<'_>) -> Result<String, OpcError> {
     let value = attr.normalized_value(XmlVersion::Implicit1_0);
     Ok(value.map_err(|err| xml_error(part, err))?.into_owned())
-}
-
-fn cut(xml: &[u8], span: Range<usize>) -> Vec<u8> {
-    [&xml[..span.start], &xml[span.end..]].concat()
 }
 
 /// Refuses names that could leave the package root when extracted or resolved.
