@@ -7,7 +7,7 @@ use crate::types::{
     BodyBlock, BorderSpec, CellBorders, CellVAlign, DocOutline, DocStats, DocTarget, DocxError,
     GetContent, HeadingItem, InlineSegment, NoteKind, PageFieldKind, ParagraphAlign, ParagraphData,
     ParagraphIndent, ParagraphSpacing, RevisionItem, RevisionKind, SectionSetup, StyleSummary,
-    TableCellData, TableData, TableRowData, VMerge, VertAlign,
+    SymbolItem, TableCellData, TableData, TableRowData, VMerge, VertAlign,
 };
 use crate::DocxDocument;
 use bitefoundry_opc::{parse_relationships, rels_path_for, resolve_rel_target, OpcPackage};
@@ -19,8 +19,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::path::PathBuf;
 
-const WML_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
-const MC_NS: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+pub(crate) const WML_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+pub(crate) const MC_NS: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 
 pub(crate) fn load_document(
     package: OpcPackage,
@@ -75,6 +75,7 @@ pub(crate) fn load_document(
     let no_column_balance = crate::page_setup::parse_no_column_balance(&package, &main_part)?;
     let (floating_anchors, textboxes) =
         crate::floating::parse_floating_and_textboxes(&package, &main_part, &main_xml)?;
+    let equations = crate::math::equations(body_xml, &main_part)?;
     let (mut headings, mut paragraph_count) = (Vec::new(), 0);
     visit(&blocks, &mut |p| {
         paragraph_count += 1;
@@ -122,6 +123,8 @@ pub(crate) fn load_document(
         column_breaks: body.column_breaks,
         floating_anchors,
         textboxes,
+        equations,
+        symbols: body.symbols,
     })
 }
 
@@ -1269,6 +1272,8 @@ struct BodyWalk {
     ref_anchor: HashMap<String, String>,
     /// each `<w:br w:type="column"/>`: paragraph path and the character offset of its line feed
     column_breaks: Vec<(String, usize)>,
+    /// every `<w:sym>` of a run
+    symbols: Vec<SymbolItem>,
 }
 
 /// Parses block-level content (`<w:p>`, `<w:tbl>`) from a header (`"hdr"`), footer (`"ftr"`),
@@ -1818,6 +1823,21 @@ impl BodyWalk {
             }
             "t" | "delText" if parent == "r" => {
                 p.buf = Some((depth, local == "delText", String::new()))
+            }
+            // a symbol-font character the tables know reads as text, in the formatting of its run
+            "sym" if parent == "r" => {
+                let font = attr(e, "font").unwrap_or_default();
+                let char_hex = attr(e, "char").unwrap_or_default();
+                let unicode = crate::symbols::map_sym(&font, &char_hex);
+                if let Some(c) = unicode {
+                    p.buf = Some((depth, false, c.to_string()));
+                }
+                self.symbols.push(SymbolItem {
+                    para_path: p.data.path.clone(),
+                    font,
+                    char_hex,
+                    unicode,
+                });
             }
             "tab" if parent == "r" => p.inline(InlineSegment::Tab, '\t'),
             "br" if parent == "r" && attr(e, "type").as_deref() == Some("page") => {

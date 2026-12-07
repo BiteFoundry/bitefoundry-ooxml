@@ -231,6 +231,10 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
         DocEdit::SetTextboxText { paragraphs, .. } => {
             return paragraphs.iter().try_for_each(|p| check_chars(p));
         }
+        DocEdit::InsertEquation { latex, .. } | DocEdit::SetEquation { latex, .. } => {
+            check_chars(latex)?;
+            return crate::math::parse_latex(latex).map(|_| ());
+        }
         DocEdit::SetHeaderFooter { action, .. } => match action {
             HeaderFooterAction::Set { text_runs, .. } => (text_runs, None),
             HeaderFooterAction::Clear | HeaderFooterAction::Inherit => return Ok(()),
@@ -499,6 +503,12 @@ impl Para {
                 "tab" if visible => Some('\t'),
                 "br" if visible && !page_br => Some('\n'),
                 "cr" if visible => Some('\n'),
+                // the character the reader shows for it; its element is kept as written
+                "sym" if visible && empty => {
+                    let (font, code) = (attr(e, "font"), attr(e, "char"));
+                    let (font, code) = (font.unwrap_or_default(), code.unwrap_or_default());
+                    crate::symbols::map_sym(&font, &code)
+                }
                 _ => None,
             };
             if local == "t" && visible && !empty {
@@ -2059,6 +2069,14 @@ impl Batch<'_> {
             } => crate::page_setup::apply_set_section_columns(self, xml, *section_index, columns),
             DocEdit::SetTextboxText { target, paragraphs } => {
                 crate::floating::apply_set_textbox_text(self, xml, target, paragraphs)
+            }
+            DocEdit::InsertEquation {
+                path,
+                latex,
+                display,
+            } => crate::math::apply_insert_equation(self, xml, path, latex, *display),
+            DocEdit::SetEquation { target, latex } => {
+                crate::math::apply_set_equation(self, xml, target, latex)
             }
         }
     }
