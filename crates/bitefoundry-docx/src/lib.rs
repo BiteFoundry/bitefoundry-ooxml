@@ -12,6 +12,7 @@ pub mod markdown;
 pub mod notes;
 pub mod numbering;
 pub mod page_setup;
+mod para_box;
 pub mod protection;
 pub mod reader;
 pub mod revisions;
@@ -35,10 +36,10 @@ pub use types::{
     EditOptions, EditOutcome, FillChange, FillOutcome, GetContent, HeaderFooterAction,
     HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot, HeadingItem, InlineSegment, ListKind,
     ListMarker, ListSpec, NoteItem, NoteKind, PageFieldKind, PageMargins, PageNumberStyle,
-    ParagraphAlign, ParagraphData, ParagraphIndent, ParagraphSpacing, PropChange, ProtectionKind,
-    RevisionItem, RevisionKind, SectionBreakType, SectionSetup, StyleSummary, StyledRunInput,
-    TableCellData, TableCellResolvedStyle, TableCellStep, TableData, TableRowData, VMerge,
-    VertAlign,
+    ParagraphAlign, ParagraphBorders, ParagraphData, ParagraphIndent, ParagraphSpacing, PropChange,
+    ProtectionKind, RevisionItem, RevisionKind, SectionBreakType, SectionSetup, StyleSummary,
+    StyledRunInput, TabAlign, TabLeader, TabStop, TableCellData, TableCellResolvedStyle,
+    TableCellStep, TableData, TableRowData, VMerge, VertAlign,
 };
 
 use bitefoundry_opc::OpcPackage;
@@ -56,6 +57,7 @@ pub struct DocxDocument {
     pub(crate) comments: Vec<CommentItem>,
     pub(crate) sections: Vec<SectionSetup>,
     pub(crate) even_and_odd_headers: bool,
+    pub(crate) default_tab_stop: u32,
     pub(crate) notes: Vec<NoteItem>,
     pub(crate) styles: Vec<StyleSummary>,
 }
@@ -147,6 +149,12 @@ impl DocxDocument {
     /// Whether `<w:evenAndOddHeaders/>` is enabled in `word/settings.xml`.
     pub fn even_and_odd_headers(&self) -> bool {
         self.even_and_odd_headers
+    }
+
+    /// Distance between the automatic tab stops that follow a paragraph's custom ones
+    /// (`<w:defaultTabStop>` of the settings part), in twips; 720 when the document sets none.
+    pub fn default_tab_stop_twips(&self) -> u32 {
+        self.default_tab_stop
     }
 
     /// The document's `<w:documentProtection>`; `None` when its settings part has none.

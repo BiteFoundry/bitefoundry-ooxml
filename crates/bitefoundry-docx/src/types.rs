@@ -379,6 +379,71 @@ pub enum PropChange<T> {
     Clear,
 }
 
+impl<T> PropChange<T> {
+    pub fn is_keep(&self) -> bool {
+        matches!(self, PropChange::Keep)
+    }
+}
+
+#[cfg(feature = "serde")]
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
+/// How text lines up at a tab stop (`<w:tab w:val>`); `Clear` removes the stop a style gives at
+/// that position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum TabAlign {
+    Left,
+    Center,
+    Right,
+    Decimal,
+    Clear,
+}
+
+/// What fills the gap before a tab stop (`<w:tab w:leader>`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum TabLeader {
+    #[default]
+    None,
+    Dot,
+    Hyphen,
+    Underscore,
+}
+
+/// One custom tab stop (`<w:tab>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TabStop {
+    /// Distance from the paragraph's leading text margin (`w:pos`), in twips.
+    pub pos_twips: i32,
+    pub align: TabAlign,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub leader: TabLeader,
+}
+
+/// Paragraph border set (`<w:pBdr>`); `between` is the line between two paragraphs with the
+/// same borders.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct ParagraphBorders {
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub top: Option<BorderSpec>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub bottom: Option<BorderSpec>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub left: Option<BorderSpec>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub right: Option<BorderSpec>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub between: Option<BorderSpec>,
+}
+
 /// Summary returned by [`crate::DocxDocument::compare_bytes`] and [`crate::DocxDocument::compare_save`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -525,6 +590,18 @@ pub enum InlineSegment {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         hyperlink: Option<String>,
+        /// Run background fill (`w:rPr/w:shd`, 6-hex RGB); not the same thing as `highlight`.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        shading: Option<String>,
+        /// `<w:caps/>`: shown in capitals; the text keeps the characters as typed.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+        caps: bool,
+        /// `<w:smallCaps/>`: shown in small capitals; the text keeps the characters as typed.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+        small_caps: bool,
     },
     Inserted {
         id: String,
@@ -852,6 +929,24 @@ pub struct ParagraphData {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub list: Option<ListMarker>,
+    /// Custom tab stops by position, after the style chain and the paragraph's own `<w:tabs>`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub tabs: Vec<TabStop>,
+    /// Border sides that draw a line, after the style chain and the paragraph's own `<w:pBdr>`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub borders: Option<ParagraphBorders>,
+    /// Background fill (`w:pPr/w:shd`, 6-hex RGB) with theme fills and the style chain resolved.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub shading: Option<String>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub page_break_before: bool,
     #[cfg_attr(feature = "serde", serde(default))]
@@ -1084,6 +1179,18 @@ pub struct StyledRunInput {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub hyperlink: Option<String>,
+    /// Run background fill (`w:rPr/w:shd`, 6-hex RGB); not the same thing as `highlight`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub shading: Option<String>,
+    /// `<w:caps/>`: shown in capitals; the text keeps the characters as typed.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+    pub caps: bool,
+    /// `<w:smallCaps/>`: shown in small capitals; the text keeps the characters as typed.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+    pub small_caps: bool,
 }
 
 /// One structural or content edit in a [`crate::DocxDocument::apply_edits_bytes`] batch.
@@ -1145,6 +1252,24 @@ pub enum DocEdit {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         page_break_before: Option<bool>,
+        /// The paragraph's own `<w:tabs>`. A `TabAlign::Clear` stop cancels a stop its style gives.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "PropChange::is_keep")
+        )]
+        tabs: PropChange<Vec<TabStop>>,
+        /// The paragraph's own `<w:pBdr>` sides. A side of style `"none"` cancels one its style gives.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "PropChange::is_keep")
+        )]
+        borders: PropChange<Box<ParagraphBorders>>,
+        /// The paragraph's own `<w:shd>` fill, 6-hex RGB.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "PropChange::is_keep")
+        )]
+        shading: PropChange<String>,
     },
     /// Assigns, updates, or clears list membership (`<w:numPr>` + `word/numbering.xml`).
     /// Gives a body or table-cell paragraph the paragraph style `style_id` and nothing else: its

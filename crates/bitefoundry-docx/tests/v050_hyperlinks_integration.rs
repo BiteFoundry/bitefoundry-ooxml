@@ -221,6 +221,9 @@ fn set_paragraph_props_and_page_break_preserve_existing_styled_runs() {
         spacing: None,
         indent: None,
         page_break_before: Some(true),
+        tabs: bitefoundry_docx::PropChange::Keep,
+        borders: bitefoundry_docx::PropChange::Keep,
+        shading: bitefoundry_docx::PropChange::Keep,
     };
     let (bytes2, _) = styled.apply_edits_bytes(&[prop_only], &opts).unwrap();
     let after = open_bytes(bytes2);
@@ -244,6 +247,9 @@ fn set_paragraph_props_and_page_break_preserve_existing_styled_runs() {
         spacing: None,
         indent: None,
         page_break_before: Some(false),
+        tabs: bitefoundry_docx::PropChange::Keep,
+        borders: bitefoundry_docx::PropChange::Keep,
+        shading: bitefoundry_docx::PropChange::Keep,
     };
     let (bytes3, _) = after.apply_edits_bytes(&[clear_pb], &opts).unwrap();
     let after2 = open_bytes(bytes3);
@@ -474,6 +480,9 @@ fn generate_word_com_roundtrip_fixtures() {
             spacing: None,
             indent: None,
             page_break_before: Some(true),
+            tabs: bitefoundry_docx::PropChange::Keep,
+            borders: bitefoundry_docx::PropChange::Keep,
+            shading: bitefoundry_docx::PropChange::Keep,
         },
         DocEdit::AddComment {
             start_path: "/body/p[1]".into(),

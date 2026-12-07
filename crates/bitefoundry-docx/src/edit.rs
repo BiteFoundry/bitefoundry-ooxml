@@ -138,12 +138,18 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
             }
             (runs, None)
         }
-        DocEdit::SetParagraphProps { spacing, .. } => {
+        DocEdit::SetParagraphProps {
+            spacing,
+            tabs,
+            borders,
+            shading,
+            ..
+        } => {
             let rule = spacing.as_ref().and_then(|s| s.line_rule.as_deref());
             if let Some(r) = rule.filter(|r| !matches!(*r, "auto" | "exact" | "atLeast")) {
                 return invalid(format!("line rule {r:?} is not auto, exact or atLeast"));
             }
-            return Ok(());
+            return crate::para_box::ppr_sets(None, tabs, borders, shading).map(|_| ());
         }
         DocEdit::SetParagraphStyle { style_id, .. } => {
             if style_id.trim().is_empty() {
@@ -224,6 +230,9 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
         check_chars(run.hyperlink.as_deref().unwrap_or(""))?;
         if let Some(c) = run.color.as_deref().filter(|c| hex_color(c).is_none()) {
             return invalid(format!("color {c:?} is not 6 hex digits"));
+        }
+        if let Some(c) = run.shading.as_deref().filter(|c| hex_color(c).is_none()) {
+            return invalid(format!("shading {c:?} is not 6 hex digits"));
         }
         if let Some(h) = run.highlight.as_deref().filter(|h| !HIGHLIGHTS.contains(h)) {
             return invalid(format!("highlight {h:?} is not an OOXML highlight color"));
@@ -1051,6 +1060,15 @@ pub(crate) fn gen_rpr(run: &StyledRunInput, base: &RunProps) -> String {
     }
     toggle(&mut out, 0, run.bold, "b", "", r#" w:val="0""#);
     toggle(&mut out, 1, run.italic, "i", "", r#" w:val="0""#);
+    toggle(&mut out, 4, run.caps, "caps", "", r#" w:val="0""#);
+    toggle(
+        &mut out,
+        5,
+        run.small_caps,
+        "smallCaps",
+        "",
+        r#" w:val="0""#,
+    );
     toggle(&mut out, 3, run.strike, "strike", "", r#" w:val="0""#);
     let color = run.color.as_deref().and_then(hex_color);
     if let Some(color) = color.filter(|c| base.color() != Some(c.as_str())) {
@@ -1067,6 +1085,10 @@ pub(crate) fn gen_rpr(run: &StyledRunInput, base: &RunProps) -> String {
     }
     let (single, none) = (r#" w:val="single""#, r#" w:val="none""#);
     toggle(&mut out, 2, run.underline, "u", single, none);
+    let shading = run.shading.as_deref().and_then(hex_color);
+    if let Some(fill) = shading.filter(|f| base.shading() != Some(f.as_str())) {
+        out.push_str(&crate::para_box::shd_xml(&fill));
+    }
     let inherited = base.vert_align.unwrap_or_default();
     if let Some(v) = run.vert_align.filter(|v| *v != inherited) {
         let val = match v {
@@ -1083,12 +1105,15 @@ pub(crate) fn gen_rpr(run: &StyledRunInput, base: &RunProps) -> String {
     }
 }
 
-/// Whether `run` asks for a look other than `now`; an unset font, size, color, highlight or
-/// vertical alignment asks for nothing.
+/// Whether `run` asks for a look other than `now`; an unset font, size, color, highlight,
+/// shading or vertical alignment asks for nothing.
 fn differs(now: &RunProps, run: &StyledRunInput) -> bool {
-    let flags = [run.bold, run.italic, run.underline, run.strike];
+    let (caps, small) = (run.caps, run.small_caps);
+    let flags = [run.bold, run.italic, run.underline, run.strike, caps, small];
     let color = run.color.as_deref().and_then(hex_color);
-    (0..4).any(|i| flags[i] != now.flag(i))
+    let shading = run.shading.as_deref().and_then(hex_color);
+    (0..flags.len()).any(|i| flags[i] != now.flag(i))
+        || shading.is_some_and(|s| now.shading() != Some(s.as_str()))
         || run
             .font
             .as_ref()
@@ -1551,17 +1576,23 @@ impl Batch<'_> {
                 spacing,
                 indent,
                 page_break_before,
+                tabs,
+                borders,
+                shading,
             } => {
                 let path = canonical(path)?;
                 let found = scan(xml, self.part, Some(&path))?;
                 let span = found.blocks[found.index(&path)?].span.clone();
                 let para = found.para.ok_or(DocxError::TargetNotFound(path.clone()))?;
-                let sets = build_ppr_sets(
+                let mut sets = build_ppr_sets(
                     align.as_ref(),
                     spacing.as_ref(),
                     indent.as_ref(),
                     *page_break_before,
                 );
+                let pbdr = para.kids.iter().find(|k| k.0 == "pBdr");
+                let pbdr = pbdr.map(|k| &xml[k.1.clone()]);
+                sets.extend(crate::para_box::ppr_sets(pbdr, tabs, borders, shading)?);
                 if sets.is_empty() {
                     return Ok(xml.to_string());
                 }

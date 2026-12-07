@@ -72,6 +72,9 @@ fn echo(p: &ParagraphData) -> Vec<StyledRunInput> {
             highlight,
             vert_align,
             hyperlink,
+            shading,
+            caps,
+            small_caps,
         } => Some(StyledRunInput {
             text: text.clone(),
             bold: *bold,
@@ -84,6 +87,9 @@ fn echo(p: &ParagraphData) -> Vec<StyledRunInput> {
             highlight: highlight.clone(),
             vert_align: *vert_align,
             hyperlink: hyperlink.clone(),
+            shading: shading.clone(),
+            caps: *caps,
+            small_caps: *small_caps,
         }),
         _ => None,
     });

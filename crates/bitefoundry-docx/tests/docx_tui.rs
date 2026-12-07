@@ -28,6 +28,9 @@ fn text(s: &str) -> InlineSegment {
         highlight: None,
         vert_align: None,
         hyperlink: None,
+        shading: None,
+        caps: false,
+        small_caps: false,
     }
 }
 
@@ -40,6 +43,9 @@ fn para_data(path: &str, segments: Vec<InlineSegment>) -> ParagraphData {
         spacing: None,
         indent: None,
         list: None,
+        tabs: Vec::new(),
+        borders: None,
+        shading: None,
         page_break_before: false,
         has_revisions: false,
         text: String::new(),
@@ -285,6 +291,9 @@ fn redlines_show_author_markers_in_color_and_no_color() {
                 highlight: None,
                 vert_align: None,
                 hyperlink: None,
+                shading: None,
+                caps: false,
+                small_caps: false,
             },
             InlineSegment::Inserted {
                 id: "1".into(),
@@ -317,6 +326,9 @@ fn redlines_show_author_markers_in_color_and_no_color() {
                 highlight: None,
                 vert_align: None,
                 hyperlink: None,
+                shading: None,
+                caps: false,
+                small_caps: false,
             },
             InlineSegment::LineBreak,
             text("다음 줄"),

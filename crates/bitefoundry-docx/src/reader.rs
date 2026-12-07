@@ -1,6 +1,7 @@
 //! WordprocessingML reader: resolves the main part through `_rels/.rels`, then reads styles, the
 //! `<w:body>` tree (paragraphs, tables, revisions, bookmarks, comment anchors) and comments.
 
+use crate::para_box::{ParaBox, Shd};
 use crate::theme::Theme;
 use crate::types::{
     BodyBlock, BorderSpec, CellBorders, CellVAlign, DocOutline, DocStats, DocTarget, DocxError,
@@ -65,6 +66,7 @@ pub(crate) fn load_document(
     let even_and_odd_headers = crate::page_setup::parse_even_and_odd_headers(&package, &main_part)?;
     crate::headers_footers::load_headers_footers(&package, &main_part, &styles, &mut sections)?;
     let notes = crate::notes::load_notes(&package, &main_part, &styles, &mut blocks)?;
+    let default_tab_stop = crate::para_box::default_tab_stop(&package, &main_part)?;
     let (mut headings, mut paragraph_count) = (Vec::new(), 0);
     visit(&blocks, &mut |p| {
         paragraph_count += 1;
@@ -102,6 +104,7 @@ pub(crate) fn load_document(
         comments,
         sections,
         even_and_odd_headers,
+        default_tab_stop,
         notes,
         styles: styles.summaries(),
     })
@@ -467,8 +470,8 @@ pub(crate) struct RunProps {
     pub(crate) size: Option<u16>,
     /// 6-digit uppercase hex; `""` is an explicit `auto`
     color: Option<String>,
-    /// bold, italic, underline, strike
-    flags: [Option<bool>; 4],
+    /// bold, italic, underline, strike, caps, small caps ([`FLAGS`])
+    flags: [Option<bool>; 6],
     /// an `ST_HighlightColor` name; `""` is an explicit `none`
     highlight: Option<String>,
     pub(crate) vert_align: Option<VertAlign>,
@@ -478,10 +481,16 @@ pub(crate) struct RunProps {
     theme_fonts: [Option<String>; 2],
     /// `w:themeColor` with its `w:themeTint` and `w:themeShade`, until [`RunProps::themed`]
     theme_color: Option<(String, Option<u8>, Option<u8>)>,
+    /// `<w:shd>`: the background fill of a run, its theme fill looked up by [`RunProps::themed`]
+    shd: Option<Shd>,
 }
 
-/// Bold, italic and strike in `RunProps::flags`: the toggle properties (underline is not one).
-const TOGGLES: [usize; 3] = [0, 1, 3];
+/// The on/off elements of `RunProps::flags`, in its order (`<w:dstrike>` counts as strike).
+const FLAGS: [&str; 6] = ["b", "i", "u", "strike", "caps", "smallCaps"];
+
+/// Bold, italic, strike, caps and small caps in `RunProps::flags`: the toggle properties
+/// (underline is not one).
+const TOGGLES: [usize; 5] = [0, 1, 3, 4, 5];
 
 /// The `ST_HighlightColor` values other than `none`.
 pub(crate) const HIGHLIGHTS: [&str; 16] = [
@@ -539,9 +548,9 @@ impl RunProps {
                 let themed = attr(e, "themeColor");
                 self.theme_color = themed.map(|c| (c, byte("themeTint"), byte("themeShade")));
             }
-            "b" | "i" | "u" | "strike" | "dstrike" => {
+            "b" | "i" | "u" | "strike" | "dstrike" | "caps" | "smallCaps" => {
                 let off = |v: String| matches!(v.as_str(), "0" | "false" | "off" | "none");
-                let slot = ["b", "i", "u"].iter().position(|n| *n == local);
+                let slot = FLAGS.iter().position(|n| *n == local);
                 self.flags[slot.unwrap_or(3)] = Some(attr(e, "val").is_none_or(|v| !off(v)));
             }
             "highlight" => match attr(e, "val") {
@@ -555,6 +564,7 @@ impl RunProps {
                 Some("baseline") => self.vert_align = Some(VertAlign::Baseline),
                 _ => {}
             },
+            "shd" => self.shd = Some(Shd::read(e)),
             _ => {}
         }
     }
@@ -568,6 +578,9 @@ impl RunProps {
         }
         if let Some((name, tint, shade)) = self.theme_color.take() {
             self.color = theme.color(&name, tint, shade).or(self.color);
+        }
+        if let Some(shd) = self.shd.as_mut() {
+            shd.resolve(theme);
         }
         self
     }
@@ -584,10 +597,11 @@ impl RunProps {
         }
         self.highlight = self.highlight.or_else(|| base.highlight.clone());
         self.vert_align = self.vert_align.or(base.vert_align);
+        self.shd = self.shd.or_else(|| base.shd.clone());
         self
     }
 
-    /// bold (0), italic (1), underline (2), strike (3)
+    /// bold (0), italic (1), underline (2), strike (3), caps (4), small caps (5)
     pub(crate) fn flag(&self, i: usize) -> bool {
         self.flags[i] == Some(true)
     }
@@ -598,6 +612,11 @@ impl RunProps {
 
     pub(crate) fn highlight(&self) -> Option<&str> {
         self.highlight.as_deref().filter(|h| !h.is_empty())
+    }
+
+    /// The run's background fill, `RRGGBB`.
+    pub(crate) fn shading(&self) -> Option<&str> {
+        self.shd.as_ref().and_then(Shd::fill)
     }
 
     /// East Asian font first for CJK / Hangul text, Latin font first otherwise.
@@ -619,6 +638,8 @@ struct ParaFmt {
     indent: ParagraphIndent,
     align: Option<ParagraphAlign>,
     page_break: Option<bool>,
+    /// tab stops, borders and shading
+    boxes: ParaBox,
 }
 
 impl ParaFmt {
@@ -676,6 +697,7 @@ impl ParaFmt {
         }
         self.align = self.align.or(base.align);
         self.page_break = self.page_break.or(base.page_break);
+        self.boxes = self.boxes.or(&base.boxes);
         self
     }
 }
@@ -847,6 +869,8 @@ pub(crate) fn parse_styles(part: &str, xml: &str, theme: Theme) -> Result<Styles
     let (mut in_defaults, mut in_rpr, mut in_ppr, mut in_num_pr) = (false, false, false, false);
     // the open style is a character style
     let mut in_char = false;
+    // the open child of <w:pPr> whose own children are read: <w:tabs>, <w:pBdr>, else "pPr"
+    let mut group = "pPr";
     loop {
         let (ns, event) = next(&mut reader, part)?;
         let start = matches!(event, Event::Start(_));
@@ -859,6 +883,8 @@ pub(crate) fn parse_styles(part: &str, xml: &str, theme: Theme) -> Result<Styles
                     "rPr" => in_rpr = start,
                     "pPr" => in_ppr = start,
                     "numPr" if in_ppr => in_num_pr = start,
+                    "tabs" if in_ppr && start => group = "tabs",
+                    "pBdr" if in_ppr && start => group = "pBdr",
                     "style" => {
                         let kind = attr(&e, "type");
                         let character = kind.as_deref() == Some("character");
@@ -895,11 +921,16 @@ pub(crate) fn parse_styles(part: &str, xml: &str, theme: Theme) -> Result<Styles
                         "ilvl" if in_num_pr => {
                             def.ilvl = attr(&e, "val").and_then(|v| v.parse().ok());
                         }
-                        _ if in_ppr => def.ppr.apply(local, &e),
+                        _ if in_ppr => {
+                            def.ppr.apply(local, &e);
+                            def.ppr.boxes.apply(group, local, &e, &styles.theme);
+                        }
                         _ => {}
                     }
                 } else if in_defaults && in_ppr {
                     styles.para_defaults.apply(local, &e);
+                    let boxes = &mut styles.para_defaults.boxes;
+                    boxes.apply(group, local, &e, &styles.theme);
                 }
             }
             (Ns::W, Event::End(e)) => match e.local_name().as_ref() {
@@ -923,6 +954,7 @@ pub(crate) fn parse_styles(part: &str, xml: &str, theme: Theme) -> Result<Styles
                     in_num_pr = false;
                 }
                 "numPr" => in_num_pr = false,
+                "tabs" | "pBdr" => group = "pPr",
                 _ => {}
             },
             (_, Event::Eof) => {
@@ -1050,6 +1082,9 @@ impl Para {
             spacing: None,
             indent: None,
             list: None,
+            tabs: Vec::new(),
+            borders: None,
+            shading: None,
             page_break_before: false,
             has_revisions: false,
             text: String::new(),
@@ -1142,6 +1177,9 @@ impl Para {
                     highlight: run.highlight().map(str::to_string),
                     vert_align: run.vert_align.filter(|v| *v != VertAlign::Baseline),
                     hyperlink: self.hyperlink.as_ref().map(|(_, u)| u.clone()),
+                    shading: run.shading().map(str::to_string),
+                    caps: run.flag(4),
+                    small_caps: run.flag(5),
                 }
             }
         };
@@ -1161,7 +1199,7 @@ struct CellMeta {
     borders: Option<CellBorders>,
 }
 
-fn parse_border(e: &BytesStart) -> Option<BorderSpec> {
+pub(crate) fn parse_border(e: &BytesStart) -> Option<BorderSpec> {
     let style = attr(e, "val")?;
     let size_eighths_pt = attr(e, "sz").and_then(|v| v.parse().ok());
     let color = attr(e, "color").and_then(|c| {
@@ -1319,7 +1357,7 @@ fn parse_root(
                 }
                 walk.table_start(ns, local, e);
                 walk.structural_revision(ns, local, e);
-                walk.para_start(ns, local, e);
+                walk.para_start(ns, local, e, &styles.theme);
                 walk.names.push(if ns == Ns::W {
                     local.to_string()
                 } else {
@@ -1413,6 +1451,7 @@ impl BodyWalk {
                     p.data.spacing =
                         Some(fmt.spacing).filter(|s| *s != ParagraphSpacing::default());
                     p.data.indent = Some(fmt.indent).filter(|i| *i != ParagraphIndent::default());
+                    (p.data.tabs, p.data.borders, p.data.shading) = fmt.boxes.resolve();
                     let resolved_num = match p.direct_num_id {
                         Some(0) => None,
                         Some(id) => Some((id, p.direct_ilvl.unwrap_or(0))),
@@ -1620,7 +1659,7 @@ impl BodyWalk {
         });
     }
 
-    fn para_start(&mut self, ns: Ns, local: &str, e: &BytesStart) {
+    fn para_start(&mut self, ns: Ns, local: &str, e: &BytesStart, theme: &Theme) {
         let Some(p) = self.para.as_mut().filter(|_| ns == Ns::W) else {
             return;
         };
@@ -1635,6 +1674,12 @@ impl BodyWalk {
             p.data.has_revisions = true;
         }
         match local {
+            // a tab stop, a border side or the shading of the paragraph itself
+            _ if matches!((parent, grand, up(3)), ("tabs" | "pBdr", "pPr", "p"))
+                || (local, parent, grand) == ("shd", "pPr", "p") =>
+            {
+                p.fmt.boxes.apply(parent, local, e, theme)
+            }
             "pStyle" if (parent, grand) == ("pPr", "p") => p.data.style = attr(e, "val"),
             "outlineLvl" if (parent, grand) == ("pPr", "p") => {
                 p.outline = attr(e, "val").and_then(|v| v.parse().ok());
@@ -1725,7 +1770,7 @@ impl BodyWalk {
             }
             "r" => p.run = RunProps::default(),
             "rStyle" | "rFonts" | "sz" | "color" | "b" | "i" | "u" | "strike" | "dstrike"
-            | "highlight" | "vertAlign"
+            | "highlight" | "vertAlign" | "caps" | "smallCaps" | "shd"
                 if (parent, grand) == ("rPr", "r") =>
             {
                 p.run.apply(local, e)
