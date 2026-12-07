@@ -6,9 +6,11 @@ pub mod blank;
 pub mod comments;
 pub mod compare;
 pub mod edit;
+pub mod export_rtf;
 pub mod fill;
 pub mod headers_footers;
 pub mod markdown;
+pub mod markdown_io;
 pub mod notes;
 pub mod numbering;
 pub mod page_setup;
@@ -28,6 +30,10 @@ pub mod types;
 pub mod tui;
 
 pub use bitefoundry_opc::OpcConfig;
+pub use markdown_io::{
+    CleanMarkdownOptions, MarkdownDoc, MarkdownRevisionView, MdBlock, MdFootnote, MdInline,
+    MdListItem,
+};
 pub use sanitize::{SanitizeOptions, SanitizeOutcome};
 pub use table_ops::{resolve_table_footprints, CellFootprint};
 pub use types::{
@@ -283,6 +289,44 @@ impl DocxDocument {
     /// annotated Markdown.
     pub fn to_annotated_markdown(&self, target: &DocTarget) -> Result<String, DocxError> {
         markdown::to_annotated_markdown(self, target)
+    }
+
+    /// The body as clean GFM Markdown: no path anchors and no comments. Headings, emphasis,
+    /// inline code, links, nested lists, block quotes, pipe tables, images and footnotes are
+    /// rendered; `opts.revisions` picks which side of each tracked change is shown.
+    pub fn to_clean_markdown(&self, opts: &CleanMarkdownOptions) -> String {
+        markdown_io::to_clean_markdown(self, opts)
+    }
+
+    /// Builds a new `.docx` from a Markdown tree and returns its bytes.
+    pub fn from_markdown_doc_bytes(md: &MarkdownDoc) -> Result<Vec<u8>, DocxError> {
+        markdown_io::from_markdown_doc_bytes(md)
+    }
+
+    /// [`Self::from_markdown_doc_bytes`] opened as a document.
+    pub fn from_markdown_doc(md: &MarkdownDoc) -> Result<DocxDocument, DocxError> {
+        markdown_io::from_markdown_doc(md)
+    }
+
+    /// [`Self::from_markdown_doc_bytes`] written atomically to `dst`, replacing a file there.
+    pub fn from_markdown_doc_save(
+        md: &MarkdownDoc,
+        dst: impl AsRef<Path>,
+    ) -> Result<(), DocxError> {
+        markdown_io::from_markdown_doc_save(md, dst.as_ref())
+    }
+
+    /// The document as RTF 1.9.1 in pure ASCII (every non-ASCII character is a signed UTF-16
+    /// escape): body, tables, page setup, default header and footer, footnotes and endnotes,
+    /// with tracked changes as accepted. Pictures are left out.
+    pub fn to_rtf(&self) -> Result<String, DocxError> {
+        Ok(export_rtf::to_rtf(self))
+    }
+
+    /// [`Self::to_rtf`] written atomically to `dst`, which must not be the file this document
+    /// was opened from.
+    pub fn export_rtf_save(&self, dst: impl AsRef<Path>) -> Result<(), DocxError> {
+        export_rtf::export_rtf_save(self, dst.as_ref())
     }
 
     /// Computes structural paragraph and table-cell differences from `self` (old) to `other` (new).
