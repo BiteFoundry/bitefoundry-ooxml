@@ -220,24 +220,40 @@ fn nested_revisions_resolve_completely() {
 }
 
 #[test]
-fn unsupported_revisions_are_counted_and_left_intact() {
-    let row = format!(
-        r#"<w:tbl><w:tblPr><w:tblPrChange w:id="1" {BY}><w:tblPr/></w:tblPrChange></w:tblPr><w:tr><w:trPr><w:ins w:id="4" {BY}/></w:trPr><w:tc>{}</w:tc></w:tr></w:tbl>"#,
-        p(&r("R"))
+fn structural_revisions_resolve_and_unsupported_ones_are_counted() {
+    let table = |tblpr: &str, trpr: &str| {
+        format!(
+            "<w:tbl><w:tblPr>{tblpr}</w:tblPr><w:tr><w:trPr>{trpr}</w:trPr><w:tc>{}</w:tc></w:tr></w:tbl>",
+            p(&r("R"))
+        )
+    };
+    let row = table(
+        &format!(r#"<w:tblPrChange w:id="1" {BY}><w:tblPr/></w:tblPrChange>"#),
+        &format!(r#"<w:ins w:id="4" {BY}/>"#),
     );
-    let sect = format!(
-        r#"<w:p><w:pPr><w:sectPr><w:sectPrChange w:id="2" {BY}><w:sectPr/></w:sectPrChange></w:sectPr></w:pPr></w:p>"#
-    );
+    let sect = |inner: &str| format!("<w:p><w:pPr><w:sectPr>{inner}</w:sectPr></w:pPr></w:p>");
+    let changed = sect(&format!(
+        r#"<w:sectPrChange w:id="2" {BY}><w:sectPr/></w:sectPrChange>"#
+    ));
     let ins = format!(r#"<w:ins w:id="3" {BY}>{}</w:ins>"#, r("O"));
-    let inner = format!("{}{row}{sect}", p(&ins));
-    let kept = format!("{}{row}{sect}", p(&r("O")));
+    // a tracked numbering change is not resolved
+    let num = p(&format!(
+        r#"<w:pPr><w:numPr><w:ins w:id="5" {BY}/><w:numId w:val="1"/></w:numPr></w:pPr>"#
+    ));
+    let inner = format!("{}{row}{num}{changed}", p(&ins));
 
-    let (xml, _, outcome) = apply(&synth(&inner), &[DocEdit::AcceptAllRevisions]);
-    assert_eq!(xml, kept);
-    assert_eq!(outcome.skipped_revisions, 3);
-    let (xml, _, outcome) = apply(&synth(&inner), &[DocEdit::RejectAllRevisions]);
-    assert_eq!(xml, format!("{}{row}{sect}", p("")));
-    assert_eq!(outcome.skipped_revisions, 3);
+    let (xml, doc, outcome) = apply(&synth(&inner), &[DocEdit::AcceptAllRevisions]);
+    assert_eq!(
+        xml,
+        format!("{}{}{num}{}", p(&r("O")), table("", ""), sect(""))
+    );
+    assert!(doc.revisions().is_empty());
+    assert_eq!(outcome.skipped_revisions, 1);
+    // the rejected inserted row was the only one: its table goes with it
+    let (xml, doc, outcome) = apply(&synth(&inner), &[DocEdit::RejectAllRevisions]);
+    assert_eq!(xml, format!("{}{num}{}", p(""), sect("")));
+    assert!(doc.revisions().is_empty());
+    assert_eq!(outcome.skipped_revisions, 1);
 }
 
 #[test]
