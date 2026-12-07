@@ -168,6 +168,38 @@ pub struct DocOutline {
     pub revision_count: usize,
     pub comment_count: usize,
     pub digitally_signed: bool,
+    /// `<w:documentProtection>` of the settings part; `None` when the element is absent.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub protection: Option<DocumentProtection>,
+}
+
+/// Editing restriction of `<w:documentProtection w:edit="...">`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum ProtectionKind {
+    /// `w:edit="none"` or no `w:edit`: no editing restriction (formatting may still be locked).
+    #[default]
+    None,
+    ReadOnly,
+    Comments,
+    TrackedChanges,
+    Forms,
+}
+
+/// A document's `<w:documentProtection>` as Word applies it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DocumentProtection {
+    pub kind: ProtectionKind,
+    /// `false` only for an explicit `w:enforcement` of `0`, `false` or `off`: Word enforces an
+    /// element that omits the attribute (MS-OI29500 §2.1.402).
+    pub enforced: bool,
+    /// `w:formatting`: direct formatting changes are restricted.
+    pub formatting: bool,
 }
 
 /// Paragraph horizontal alignment (`<w:pPr><w:jc w:val="..."/>`).
@@ -1320,6 +1352,7 @@ pub enum DocEdit {
 /// Options controlling tracked-change attribution and signature handling during edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct EditOptions {
     pub author: String,
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
@@ -1330,6 +1363,10 @@ pub struct EditOptions {
     /// (`<w:ins>`/`<w:del>`), even on paragraphs that had no prior revisions.
     #[cfg_attr(feature = "serde", serde(default))]
     pub track_all_changes: bool,
+    /// When `true`, edits ignore the document's `<w:documentProtection>` and the output has it
+    /// removed. Independent of `strip_signatures`: a signed document is still refused without it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub force_unprotect: bool,
 }
 
 impl Default for EditOptions {
@@ -1339,6 +1376,7 @@ impl Default for EditOptions {
             timestamp_utc: None,
             strip_signatures: false,
             track_all_changes: false,
+            force_unprotect: false,
         }
     }
 }
@@ -1381,6 +1419,11 @@ pub enum DocxError {
     },
     InvalidImage(String),
     InvalidEdit(String),
+    /// The document's enforced `<w:documentProtection>` does not allow the requested change.
+    ProtectedDocument {
+        kind: ProtectionKind,
+        detail: String,
+    },
     Xml {
         part: String,
         message: String,
@@ -1416,6 +1459,19 @@ impl fmt::Display for DocxError {
             }
             Self::InvalidImage(msg) => write!(f, "invalid image: {msg}"),
             Self::InvalidEdit(msg) => write!(f, "invalid edit: {msg}"),
+            Self::ProtectedDocument { kind, detail } => {
+                let restriction = match kind {
+                    ProtectionKind::None => "formatting restricted",
+                    ProtectionKind::ReadOnly => "read-only",
+                    ProtectionKind::Comments => "comments only",
+                    ProtectionKind::TrackedChanges => "tracked changes only",
+                    ProtectionKind::Forms => "form fields only",
+                };
+                write!(
+                    f,
+                    "document is protected ({restriction}): {detail}; nothing written. To edit anyway, remove the protection explicitly with --force-unprotect (force_unprotect: true)"
+                )
+            }
             Self::Xml { part, message } => write!(f, "{part}: {message}"),
         }
     }

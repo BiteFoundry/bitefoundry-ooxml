@@ -159,6 +159,7 @@ fn opts() -> EditOptions {
         timestamp_utc: Some("2026-12-06T00:00:00Z".to_string()),
         strip_signatures: false,
         track_all_changes: false,
+        force_unprotect: false,
     }
 }
 

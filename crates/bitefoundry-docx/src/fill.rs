@@ -3,7 +3,7 @@
 //! part is copied as is.
 
 use crate::reader::{attr, decode_ref, next, xml_reader, Mark, Ns, Tracker};
-use crate::types::{DocxError, FillChange, FillOutcome};
+use crate::types::{DocxError, EditOptions, FillChange, FillOutcome};
 use crate::DocxDocument;
 use bitefoundry_opc::{xml_escape_text, PackagePatch};
 use quick_xml::events::{BytesStart, Event};
@@ -18,8 +18,9 @@ type Vars = BTreeMap<String, String>;
 pub(crate) fn fill_bytes(
     doc: &DocxDocument,
     vars: &Vars,
+    opts: &EditOptions,
 ) -> Result<(Vec<u8>, FillOutcome), DocxError> {
-    let (patch, outcome) = build_patch(doc, vars)?;
+    let (patch, outcome) = build_patch(doc, vars, opts)?;
     Ok((doc.package.save_patched_to_bytes(&patch)?, outcome))
 }
 
@@ -27,6 +28,7 @@ pub(crate) fn fill_save(
     doc: &DocxDocument,
     dst: &Path,
     vars: &Vars,
+    opts: &EditOptions,
 ) -> Result<FillOutcome, DocxError> {
     if doc
         .source_path
@@ -35,7 +37,7 @@ pub(crate) fn fill_save(
     {
         return Err(DocxError::SameSourceAndOutput(dst.to_path_buf()));
     }
-    let (patch, outcome) = build_patch(doc, vars)?;
+    let (patch, outcome) = build_patch(doc, vars, opts)?;
     doc.package.save_patched(dst, &patch)?;
     Ok(outcome)
 }
@@ -99,7 +101,12 @@ fn validate(vars: &Vars) -> Result<(), DocxError> {
     Ok(())
 }
 
-fn build_patch(doc: &DocxDocument, vars: &Vars) -> Result<(PackagePatch, FillOutcome), DocxError> {
+fn build_patch(
+    doc: &DocxDocument,
+    vars: &Vars,
+    opts: &EditOptions,
+) -> Result<(PackagePatch, FillOutcome), DocxError> {
+    crate::protection::check_rewrite_allowed(doc.protection(), opts, "fill")?;
     validate(vars)?;
     let part = doc.main_part.as_str();
     let xml = doc.package.read_part_xml_utf8(part)?;
@@ -168,6 +175,10 @@ fn build_patch(doc: &DocxDocument, vars: &Vars) -> Result<(PackagePatch, FillOut
         }
         patch.replace(part, bytes);
     }
+    if opts.strip_signatures && doc.outline.digitally_signed {
+        patch.strip_signatures();
+    }
+    crate::protection::strip_if_forced(doc, opts, &mut patch)?;
     let used = |key: &str| {
         replacements
             .iter()
