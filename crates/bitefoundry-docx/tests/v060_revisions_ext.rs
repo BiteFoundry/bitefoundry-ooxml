@@ -276,24 +276,34 @@ fn the_reader_ignores_properties_recorded_in_a_paragraph_property_change() {
 }
 
 #[test]
-fn unsupported_revisions_are_counted_and_left_intact() {
-    let table = format!(
-        r#"<w:tbl><w:tblPr><w:tblPrChange w:id="1" {BY}><w:tblPr/></w:tblPrChange></w:tblPr><w:tr><w:trPr><w:ins w:id="2" {BY}/></w:trPr><w:tc>{}</w:tc></w:tr></w:tbl>"#,
-        p(&r("R"))
+fn structural_revisions_resolve_and_unsupported_ones_are_counted() {
+    let table = |tblpr: &str, trpr: &str, tcpr: &str| {
+        format!(
+            "<w:tbl><w:tblPr>{tblpr}</w:tblPr><w:tr><w:trPr>{trpr}</w:trPr><w:tc><w:tcPr>{tcpr}</w:tcPr>{}</w:tc></w:tr></w:tbl>",
+            p(&r("R"))
+        )
+    };
+    // a tracked cell insertion is not resolved
+    let cell = format!(r#"<w:cellIns w:id="5" {BY}/>"#);
+    let tracked = table(
+        &format!(r#"<w:tblPrChange w:id="1" {BY}><w:tblPr/></w:tblPrChange>"#),
+        &format!(r#"<w:del w:id="2" {BY}/>"#),
+        &cell,
     );
-    let section = format!(
-        r#"<w:pPr><w:sectPr><w:sectPrChange w:id="3" {BY}><w:sectPr/></w:sectPrChange></w:sectPr></w:pPr>"#
-    );
+    let section = |inner: &str| format!("<w:pPr><w:sectPr>{inner}</w:sectPr></w:pPr>");
+    let changed = section(&format!(
+        r#"<w:sectPrChange w:id="3" {BY}><w:sectPr/></w:sectPrChange>"#
+    ));
     let ins = format!(r#"<w:ins w:id="4" {BY}>{}</w:ins>"#, r("O"));
-    let inner = format!("{table}{}", p(&format!("{section}{ins}")));
+    let inner = format!("{tracked}{}", p(&format!("{changed}{ins}")));
 
-    let (xml, _, outcome) = apply(&inner, &[DocEdit::AcceptAllRevisions]);
-    assert_eq!(
-        xml,
-        format!("{table}{}", p(&format!("{section}{}", r("O"))))
-    );
-    assert_eq!(outcome.skipped_revisions, 3);
-    let (xml, _, outcome) = apply(&inner, &[DocEdit::RejectAllRevisions]);
-    assert_eq!(xml, format!("{table}{}", p(&section)));
-    assert_eq!(outcome.skipped_revisions, 3);
+    // the accepted deleted row was the only one: its table goes with it, cell revision included
+    let (xml, doc, outcome) = apply(&inner, &[DocEdit::AcceptAllRevisions]);
+    assert_eq!(xml, p(&format!("{}{}", section(""), r("O"))));
+    assert!(doc.revisions().is_empty());
+    assert_eq!(outcome.skipped_revisions, 0);
+    let (xml, doc, outcome) = apply(&inner, &[DocEdit::RejectAllRevisions]);
+    assert_eq!(xml, format!("{}{}", table("", "", &cell), p(&section(""))));
+    assert!(doc.revisions().is_empty());
+    assert_eq!(outcome.skipped_revisions, 1);
 }

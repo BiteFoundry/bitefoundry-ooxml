@@ -420,6 +420,12 @@ impl Tracker {
         }
     }
 
+    /// Path of the innermost open container, table, row or cell when it was opened at `depth`.
+    fn path_at(&self, depth: usize) -> Option<&str> {
+        let top = self.frames.last().filter(|f| f.depth == depth);
+        top.map(|f| f.path.as_str())
+    }
+
     /// Whether the innermost open table, row or cell is a `kind` opened at `depth`.
     fn top_is(&self, kind: &str, depth: usize) -> bool {
         self.frames
@@ -1137,6 +1143,7 @@ fn parse_root(
                     continue;
                 }
                 walk.table_start(ns, local, e);
+                walk.structural_revision(ns, local, e);
                 walk.para_start(ns, local, e);
                 walk.names.push(if ns == Ns::W {
                     local.to_string()
@@ -1390,6 +1397,33 @@ impl BodyWalk {
         }
     }
 
+    /// Records a tracked row, or a table, row, cell or section property change, at the path of the
+    /// element that owns it.
+    fn structural_revision(&mut self, ns: Ns, local: &str, e: &BytesStart) {
+        let (n, depth) = (self.names.len(), self.tracker.depth);
+        let up = |k: usize| n.checked_sub(k).map_or("", |i| self.names[i].as_str());
+        let kind = match (up(2), up(1), local) {
+            _ if ns != Ns::W => return,
+            ("tr", "trPr", "ins") => RevisionKind::TableRowInsert,
+            ("tr", "trPr", "del") => RevisionKind::TableRowDelete,
+            ("tbl", "tblPr", "tblPrChange") => RevisionKind::TablePropsChange,
+            ("tr", "trPr", "trPrChange") => RevisionKind::TableRowPropsChange,
+            ("tc", "tcPr", "tcPrChange") => RevisionKind::TableCellPropsChange,
+            ("body" | "pPr", "sectPr", "sectPrChange") => RevisionKind::SectionPropsChange,
+            _ => return,
+        };
+        let para = self
+            .para
+            .as_ref()
+            .filter(|_| (up(2), up(3)) == ("pPr", "p"));
+        let owner = depth.checked_sub(2).and_then(|d| self.tracker.path_at(d));
+        let Some(path) = para.map(|p| p.data.path.as_str()).or(owner) else {
+            return;
+        };
+        let item = Wrap::new(e, depth, false).item(kind, path, "");
+        self.revisions.push(item);
+    }
+
     /// Counts a `<w:drawing>` of the open paragraph and records it when it shows a picture.
     fn drawing(&mut self, drawing: Drawing) {
         let Some(p) = self.para.as_mut() else { return };
@@ -1529,7 +1563,11 @@ impl BodyWalk {
             {
                 p.run.apply(local, e)
             }
-            "rPrChange" if (parent, grand) == ("rPr", "r") => {
+            // of a run, or of the paragraph mark
+            "rPrChange"
+                if (parent, grand) == ("rPr", "r")
+                    || (parent, grand, up(3)) == ("rPr", "pPr", "p") =>
+            {
                 p.data.has_revisions = true;
                 self.revisions.push(Wrap::new(e, depth, false).item(
                     RevisionKind::RunPropsChange,

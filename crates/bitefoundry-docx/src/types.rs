@@ -944,6 +944,18 @@ pub enum RevisionKind {
     RunPropsChange,
     /// `<w:pPrChange>` paragraph formatting change.
     ParagraphPropsChange,
+    /// `<w:trPr><w:ins/></w:trPr>` tracked inserted table row.
+    TableRowInsert,
+    /// `<w:trPr><w:del/></w:trPr>` tracked deleted table row.
+    TableRowDelete,
+    /// `<w:tblPrChange>` table property change.
+    TablePropsChange,
+    /// `<w:trPrChange>` table row property change.
+    TableRowPropsChange,
+    /// `<w:tcPrChange>` table cell property change.
+    TableCellPropsChange,
+    /// `<w:sectPrChange>` section property change.
+    SectionPropsChange,
 }
 
 /// One tracked change found in `<w:body>`.

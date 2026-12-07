@@ -17,6 +17,7 @@ pub mod reader;
 pub mod revisions;
 pub mod table_ops;
 pub mod table_styles;
+mod template;
 pub mod types;
 
 #[cfg(feature = "tui")]
@@ -212,6 +213,29 @@ impl DocxDocument {
         opts: &EditOptions,
     ) -> Result<EditOutcome, DocxError> {
         edit::apply_edits_save(self, dst.as_ref(), edits, opts)
+    }
+
+    /// Instantiates this template (`.dotx` / `.dotm`) as a new document, returning its bytes:
+    /// `keep_macros` gives a macro-enabled `.docm`, otherwise a `.docx` with the VBA project and
+    /// the parts it owns removed. Document protection is carried over unless
+    /// `opts.force_unprotect`; a signed template is refused unless `opts.strip_signatures`.
+    pub fn instantiate_template_bytes(
+        &self,
+        keep_macros: bool,
+        opts: &EditOptions,
+    ) -> Result<Vec<u8>, DocxError> {
+        template::instantiate_bytes(self, keep_macros, opts)
+    }
+
+    /// [`Self::instantiate_template_bytes`] written to `dst`, which must not exist yet (an
+    /// existing file is never overwritten). A `.docm` destination keeps macros; any other
+    /// extension strips them.
+    pub fn instantiate_template_save(
+        &self,
+        dst: impl AsRef<Path>,
+        opts: &EditOptions,
+    ) -> Result<(), DocxError> {
+        template::instantiate_save(self, dst.as_ref(), opts)
     }
 
     /// Renders `target` (`/body`, `/body/p[N]`, `/body/tbl[T]`, ...) as compact agent-friendly

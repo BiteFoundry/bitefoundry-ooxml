@@ -9,17 +9,53 @@
 //! move ranges of one `w:name` resolve together, and the range markers go with them. A rejected
 //! `<w:rPrChange>` / `<w:pPrChange>` puts the properties it recorded back.
 //!
-//! `<w:ins>` / `<w:del>` directly in a run's `<w:rPr>`, in `<w:numPr>` or in `<w:trPr>` (tracked
-//! rows) are left as they are and counted with the other unsupported revisions.
+//! Structural revisions go last, on the element that owns them: `<w:ins>` / `<w:del>` in a
+//! `<w:trPr>` keep or remove the whole row (and the table with its last row), and a rejected table,
+//! row, cell, section or paragraph-mark property change puts the recorded properties back.
+//!
+//! `<w:ins>` / `<w:del>` directly in a run's `<w:rPr>` or in `<w:numPr>`, cell revisions
+//! (`<w:cellIns>`, `<w:cellDel>`, `<w:cellMerge>`) and `<w:numberingChange>` are left as they are
+//! and counted as unsupported.
 
 use crate::edit::{splice, Batch};
-use crate::reader::{attr, is_opaque, next, xml_reader, Ns};
+use crate::reader::{attr, is_opaque, next, xml_err, xml_reader, Ns};
 use crate::types::DocxError;
 use quick_xml::events::Event;
+use std::cmp::Reverse;
 use std::ops::Range;
 
 /// A byte span and what replaces it.
 type Edit = (Range<usize>, String);
+
+/// A property change resolved on the container that owns it: its name, the container it is in and
+/// records, the children of the container it does not record, and whether those go first.
+type Rule = (&'static str, &'static str, &'static [&'static str], bool);
+
+const RULES: [Rule; 7] = [
+    ("tblPrChange", "tblPr", &[], false),
+    ("tblGridChange", "tblGrid", &[], false),
+    ("tblPrExChange", "tblPrEx", &[], false),
+    ("trPrChange", "trPr", &["ins", "del"], false),
+    (
+        "tcPrChange",
+        "tcPr",
+        &["cellIns", "cellDel", "cellMerge"],
+        false,
+    ),
+    (
+        "sectPrChange",
+        "sectPr",
+        &["headerReference", "footerReference"],
+        true,
+    ),
+    // of a paragraph mark
+    (
+        "rPrChange",
+        "rPr",
+        &["ins", "del", "moveFrom", "moveTo"],
+        true,
+    ),
+];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -30,6 +66,10 @@ enum Kind {
     RunProps,
     /// `<w:pPrChange>`
     ParaProps,
+    /// `<w:ins>` / `<w:del>` in the `<w:trPr>` of a row of `tables[i]`
+    Row(usize),
+    /// the property change of `RULES[i]`
+    Props(usize),
     Other,
 }
 
@@ -43,7 +83,7 @@ struct Rev {
     open: Range<usize>,
     /// the end tag; empty right after `open` for `<w:ins/>`
     close: Range<usize>,
-    /// the `<w:rPr>` / `<w:pPr>` a property change is in
+    /// the properties element a property change is in; the `<w:tr>` of a tracked row
     host: Range<usize>,
 }
 
@@ -82,6 +122,9 @@ enum Open {
     Para(usize),
     Ppr(usize),
     Sect(usize),
+    Table(usize),
+    /// a row of `tables[i]`
+    Row(usize),
 }
 
 struct Frame<'a> {
@@ -89,8 +132,8 @@ struct Frame<'a> {
     name: &'a str,
     open: Open,
     start: usize,
-    /// the property change among the children
-    change: Option<usize>,
+    /// the revisions this element is the host of
+    hosted: Vec<usize>,
     /// the last child paragraph, while no other block followed it
     last_p: Option<usize>,
 }
@@ -99,12 +142,19 @@ struct Frame<'a> {
 struct Scan {
     revs: Vec<Rev>,
     paras: Vec<Para>,
+    /// span and row count of each `<w:tbl>`
+    tables: Vec<(Range<usize>, usize)>,
     ranges: Vec<MoveRange>,
     /// local-name spans of `delText` / `delInstrText` tags, the name they get when restored and
     /// the innermost `<w:del>` / `<w:moveFrom>` around them
     renames: Vec<(Range<usize>, &'static str, Option<usize>)>,
     /// revision elements this module does not resolve
     skipped: usize,
+}
+
+/// Revision elements that are counted and left as they are.
+fn unsupported(name: &str) -> bool {
+    name.ends_with("Change") || matches!(name, "cellIns" | "cellDel" | "cellMerge")
 }
 
 fn restored(name: &str) -> &'static str {
@@ -148,6 +198,28 @@ fn children<'a>(xml: &'a str, part: &str) -> Result<Vec<(&'a str, Range<usize>)>
 fn recorded<'a>(change: &'a str, tag: &str, part: &str) -> Result<&'a str, DocxError> {
     let old = children(change, part)?.into_iter().find(|c| c.0 == tag);
     Ok(old.map_or("", |c| &change[c.1]))
+}
+
+/// The container `host` with the properties `change` recorded in place of its own. What the
+/// change does not record (row and paragraph-mark revisions, header and footer references) stays.
+fn restore(
+    host: &str,
+    change: &str,
+    (_, tag, keep, first): Rule,
+    part: &str,
+) -> Result<String, DocxError> {
+    let (kids, old) = (children(host, part)?, recorded(change, tag, part)?);
+    let own = kids.iter().filter(|c| keep.contains(&c.0));
+    let own: String = own.map(|c| &host[c.1.clone()]).collect();
+    let back = children(old, part)?;
+    let back = back.iter().filter(|c| !keep.contains(&c.0));
+    let back: String = back.map(|c| &old[c.1.clone()]).collect();
+    let (head, tail) = (
+        &host[..kids[0].1.start],
+        &host[kids[kids.len() - 1].1.end..],
+    );
+    let (a, b) = if first { (own, back) } else { (back, own) };
+    Ok(format!("{head}{a}{b}{tail}"))
 }
 
 fn scan(xml: &str, part: &str) -> Result<Scan, DocxError> {
@@ -203,10 +275,25 @@ fn scan(xml: &str, part: &str) -> Result<Scan, DocxError> {
                         s.paras[i].sect = Some(span.clone());
                         open = Open::Sect(i);
                     }
+                    ("tbl", _) => {
+                        open = Open::Table(s.tables.len());
+                        s.tables.push((span.clone(), 0));
+                    }
+                    ("tr", _) => {
+                        let table = frames.iter().rev().find_map(|f| match f.open {
+                            Open::Table(t) => Some(t),
+                            _ => None,
+                        });
+                        if let Some(t) = table {
+                            s.tables[t].1 += 1;
+                            open = Open::Row(t);
+                        }
+                    }
                     ("ins" | "del" | "moveFrom" | "moveTo", _) => {
                         let grand = above(2).map_or(Open::Plain, |f| f.open);
                         rev = Some(match (up(1), grand) {
                             ("rPr", Open::Ppr(i)) => Kind::Mark(i),
+                            ("trPr", Open::Row(t)) if !name.starts_with("move") => Kind::Row(t),
                             ("rPr" | "numPr" | "trPr", _) => Kind::Other,
                             _ => Kind::Run,
                         });
@@ -239,18 +326,25 @@ fn scan(xml: &str, part: &str) -> Result<Scan, DocxError> {
                             m.end = Some(span.clone());
                         }
                     }
-                    (
-                        "rPrChange" | "pPrChange" | "tblPrChange" | "trPrChange" | "tcPrChange"
-                        | "sectPrChange",
-                        _,
-                    ) => s.skipped += 1,
-                    _ => {}
+                    _ => {
+                        let mark = name != "rPrChange" || up(2) == "pPr";
+                        let rule = |r: &Rule| r.0 == name && r.1 == up(1) && mark;
+                        match RULES.iter().position(rule) {
+                            Some(i) => rev = Some(Kind::Props(i)),
+                            None => s.skipped += usize::from(unsupported(name)),
+                        }
+                    }
                 }
                 if let Some(kind) = rev {
                     s.skipped += usize::from(kind == Kind::Other);
                     open = Open::Rev(s.revs.len());
-                    if let (Kind::RunProps | Kind::ParaProps, Some(f)) = (kind, frames.last_mut()) {
-                        f.change = Some(s.revs.len());
+                    let host = match kind {
+                        Kind::RunProps | Kind::ParaProps | Kind::Props(_) => 1,
+                        Kind::Row(_) => 2,
+                        _ => usize::MAX,
+                    };
+                    if let Some(at) = frames.len().checked_sub(host) {
+                        frames[at].hosted.push(s.revs.len());
                     }
                     s.revs.push(Rev {
                         id: attr(e, "id").unwrap_or_default(),
@@ -263,14 +357,15 @@ fn scan(xml: &str, part: &str) -> Result<Scan, DocxError> {
                     });
                 }
                 if !empty {
-                    if opaque.is_none() && hide {
+                    // what a property change recorded is history, not a revision of its own
+                    if opaque.is_none() && (hide || name.ends_with("Change")) {
                         opaque = Some(frames.len());
                     }
                     frames.push(Frame {
                         name,
                         open,
                         start: span.start,
-                        change: None,
+                        hosted: Vec::new(),
                         last_p: None,
                     });
                 }
@@ -278,10 +373,12 @@ fn scan(xml: &str, part: &str) -> Result<Scan, DocxError> {
             Event::End(e) => {
                 let Some(frame) = frames.pop() else { continue };
                 opaque.take_if(|depth| *depth == frames.len());
-                if let Some(k) = frame.change {
+                for k in frame.hosted {
                     s.revs[k].host = frame.start..span.end;
                 }
                 match frame.open {
+                    Open::Table(t) => s.tables[t].0.end = span.end,
+                    Open::Row(_) => {}
                     Open::Rev(k) => s.revs[k].close = span,
                     Open::Para(i) => s.paras[i].close = span,
                     Open::Sect(i) => {
@@ -358,7 +455,7 @@ impl Scan {
             let innermost = picked
                 .get(n + 1)
                 .is_none_or(|inner| self.revs[*inner].open.start >= r.close.end);
-            if matches!(r.kind, Kind::Mark(_)) {
+            if matches!(r.kind, Kind::Mark(_) | Kind::Row(_) | Kind::Props(_)) {
                 continue;
             }
             if !innermost {
@@ -455,6 +552,43 @@ impl Scan {
             };
             edits.push((a.close.start..to, format!("{between}{close}")));
         }
+        if count > 0 {
+            return Ok((edits, count));
+        }
+        // structural revisions: whole rows, then what is left of the property changes
+        let (mut found, mut rows) = (Vec::<Edit>::new(), vec![0; self.tables.len()]);
+        for r in picked.iter().map(|k| &self.revs[*k]) {
+            match r.kind {
+                // an accepted deletion and a rejected insertion remove the row
+                Kind::Row(t) if accept == r.del => {
+                    if !found.iter().any(|f| f.0 == r.host) {
+                        rows[t] += 1;
+                        found.push((r.host.clone(), String::new()));
+                    }
+                }
+                Kind::Row(_) => found.push((r.full(), String::new())),
+                Kind::Props(_) if accept => found.push((r.full(), String::new())),
+                Kind::Props(i) => {
+                    let (host, change) = (&xml[r.host.clone()], &xml[r.full()]);
+                    found.push((r.host.clone(), restore(host, change, RULES[i], part)?));
+                }
+                _ => {}
+            }
+        }
+        // a table goes with its last row
+        let emptied = self.tables.iter().zip(&rows);
+        let emptied = emptied.filter(|(t, n)| **n > 0 && t.1 == **n);
+        let emptied: Vec<Edit> = emptied.map(|(t, _)| (t.0.clone(), String::new())).collect();
+        found.extend(emptied);
+        // what lies inside an earlier splice waits for the next pass, or is gone with it
+        found.sort_by_key(|f| (f.0.start, Reverse(f.0.end)));
+        let mut done = 0;
+        for f in found {
+            if f.0.start >= done {
+                (done, count) = (f.0.end, count + 1);
+                edits.push(f);
+            }
+        }
         Ok((edits, count))
     }
 }
@@ -485,9 +619,22 @@ fn one(xml: &str, part: &str, accept: bool, id: &str) -> Result<String, DocxErro
     }
 }
 
-/// `xml` with every insertion, deletion, move and run or paragraph property change accepted, and
-/// the number of unsupported revisions (table and section property changes, tracked rows) left
-/// in it.
+/// The part `xml` with every supported revision accepted or rejected, how many were resolved and
+/// how many unsupported ones are left in it. A leading byte order mark is kept.
+#[allow(dead_code)] // for `sanitize`: headers, footers, footnotes and endnotes
+pub(crate) fn resolve_xml_part(
+    xml: &[u8],
+    part: &str,
+    accept: bool,
+) -> Result<(Vec<u8>, usize, usize), DocxError> {
+    let (body, bom) = bitefoundry_opc::strip_utf8_bom(xml);
+    let text = std::str::from_utf8(body).map_err(|e| xml_err(part, e))?;
+    let (out, resolved, skipped) = resolve(text, part, accept, None)?;
+    Ok(([&xml[..bom], out.as_bytes()].concat(), resolved, skipped))
+}
+
+/// `xml` with every supported revision accepted, and the number of unsupported revisions left in
+/// it.
 pub(crate) fn accept_all_in_xml(xml: &str, part: &str) -> Result<(String, usize), DocxError> {
     let (out, _, skipped) = resolve(xml, part, true, None)?;
     Ok((out, skipped))
@@ -525,4 +672,38 @@ pub(crate) fn apply_reject_all_revisions(
     let (out, _, skipped) = resolve(xml, batch.part, false, None)?;
     batch.outcome.skipped_revisions += skipped;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_xml_part;
+
+    #[test]
+    fn a_header_part_resolves_with_its_byte_order_mark() {
+        let ns = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        let part = |row: &str, text: &str| {
+            format!(
+                "\u{feff}<w:hdr {ns}><w:tbl><w:tblPr/>{row}</w:tbl><w:p>{text}</w:p><w:p><w:pPr><w:numPr><w:ins w:id=\"3\"/></w:numPr></w:pPr></w:p></w:hdr>"
+            )
+        };
+        let row = |trpr: &str| format!("<w:tr>{trpr}<w:tc><w:p/></w:tc></w:tr>");
+        let source = part(
+            &format!(
+                "{}{}",
+                row(""),
+                row(r#"<w:trPr><w:del w:id="1"/></w:trPr>"#)
+            ),
+            r#"<w:ins w:id="2"><w:r><w:t>갑</w:t></w:r></w:ins>"#,
+        );
+        let run = "<w:r><w:t>갑</w:t></w:r>";
+
+        let (out, resolved, skipped) = resolve_xml_part(source.as_bytes(), "h.xml", true).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), part(&row(""), run));
+        assert_eq!((resolved, skipped), (2, 1));
+        let (out, resolved, skipped) = resolve_xml_part(source.as_bytes(), "h.xml", false).unwrap();
+        let kept = format!("{}{}", row(""), row("<w:trPr></w:trPr>"));
+        assert_eq!(String::from_utf8(out).unwrap(), part(&kept, ""));
+        assert_eq!((resolved, skipped), (2, 1));
+        assert!(resolve_xml_part(b"\xff", "h.xml", true).is_err());
+    }
 }
