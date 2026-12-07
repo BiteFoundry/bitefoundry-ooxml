@@ -3,9 +3,9 @@
 
 use crate::types::{
     BodyBlock, BorderSpec, CellBorders, CellVAlign, DocOutline, DocStats, DocTarget, DocxError,
-    GetContent, HeadingItem, InlineSegment, ParagraphAlign, ParagraphData, ParagraphIndent,
-    ParagraphSpacing, RevisionItem, RevisionKind, TableCellData, TableData, TableRowData, VMerge,
-    VertAlign,
+    GetContent, HeadingItem, InlineSegment, NoteKind, PageFieldKind, ParagraphAlign, ParagraphData,
+    ParagraphIndent, ParagraphSpacing, RevisionItem, RevisionKind, SectionSetup, TableCellData,
+    TableData, TableRowData, VMerge, VertAlign,
 };
 use crate::DocxDocument;
 use bitefoundry_opc::{parse_relationships, rels_path_for, resolve_rel_target, OpcPackage};
@@ -50,6 +50,14 @@ pub(crate) fn load_document(
     let mut blocks = body.stack.pop().map(|b| b.1).unwrap_or_default();
     let num_table = crate::numbering::parse_numbering(&package, &main_part)?;
     crate::numbering::compute_list_markers(&mut blocks, &num_table, &body.raw_num_prs);
+    crate::table_styles::resolve_table_styles(&package, &main_part, &main_xml, &mut blocks)?;
+    let mut sections = crate::page_setup::parse_sections(&main_xml, &main_part)?;
+    if sections.is_empty() {
+        sections.push(SectionSetup::default());
+    }
+    let even_and_odd_headers = crate::page_setup::parse_even_and_odd_headers(&package, &main_part)?;
+    crate::headers_footers::load_headers_footers(&package, &main_part, &styles, &mut sections)?;
+    let notes = crate::notes::load_notes(&package, &main_part, &styles, &mut blocks)?;
     let (mut headings, mut paragraph_count) = (Vec::new(), 0);
     visit(&blocks, &mut |p| {
         paragraph_count += 1;
@@ -84,6 +92,9 @@ pub(crate) fn load_document(
         blocks,
         revisions: body.revisions,
         comments,
+        sections,
+        even_and_odd_headers,
+        notes,
     })
 }
 
@@ -201,7 +212,7 @@ pub(crate) fn related_part(
 }
 
 /// Relationship id to part for every internal relationship of `source`.
-fn internal_targets(
+pub(crate) fn internal_targets(
     package: &OpcPackage,
     source: &str,
 ) -> Result<HashMap<String, String>, DocxError> {
@@ -315,13 +326,21 @@ pub(crate) enum Mark {
     CellEnd,
 }
 
-/// Follows `body -> p | tbl -> tr -> tc -> p | tbl`, counting only direct same-kind children, so
-/// paragraphs nested in text boxes, `mc:AlternateContent`, drawings or block wrappers never count.
-#[derive(Default)]
+/// Follows `root_container -> p | tbl -> tr -> tc -> p | tbl`, counting only direct same-kind
+/// children, so paragraphs nested in text boxes, `mc:AlternateContent`, drawings or block wrappers
+/// never count.
 pub(crate) struct Tracker {
     pub(crate) depth: usize,
     frames: Vec<Frame>,
     para: Option<usize>,
+    root_container: &'static str,
+    root_prefix: &'static str,
+}
+
+impl Default for Tracker {
+    fn default() -> Self {
+        Self::for_root("body", "/body")
+    }
 }
 
 struct Frame {
@@ -332,6 +351,16 @@ struct Frame {
 }
 
 impl Tracker {
+    pub(crate) fn for_root(root_container: &'static str, root_prefix: &'static str) -> Self {
+        Self {
+            depth: 0,
+            frames: Vec::new(),
+            para: None,
+            root_container,
+            root_prefix,
+        }
+    }
+
     /// Call for every start (and empty) element.
     pub(crate) fn open(&mut self, ns: Ns, local: &str) -> Mark {
         self.depth += 1;
@@ -340,8 +369,8 @@ impl Tracker {
             return Mark::None;
         }
         let Some(top) = self.frames.last_mut() else {
-            if local == "body" {
-                self.push("body", depth, "/body".into());
+            if local == self.root_container {
+                self.push("body", depth, self.root_prefix.into());
             }
             return Mark::None;
         };
@@ -795,6 +824,13 @@ impl Wrap {
     }
 }
 
+#[derive(Default)]
+struct ComplexField {
+    instr: String,
+    in_result: bool,
+    page_field: Option<PageFieldKind>,
+}
+
 struct Para {
     data: ParagraphData,
     outline: Option<u8>,
@@ -814,6 +850,12 @@ struct Para {
     buf: Option<(usize, bool, String)>,
     /// `<w:drawing>` elements seen so far
     drawings: usize,
+    /// depth of an active `<w:fldSimple>` that was recognized as a dynamic page field
+    simple_page_field_depth: Option<usize>,
+    /// open complex fields (`<w:fldChar begin>`..`separate`..`end`)
+    fields: Vec<ComplexField>,
+    /// depth of an active `<w:instrText>`
+    in_instr_text: Option<usize>,
 }
 
 impl Para {
@@ -845,15 +887,26 @@ impl Para {
             wraps: Vec::new(),
             buf: None,
             drawings: 0,
+            simple_page_field_depth: None,
+            fields: Vec::new(),
+            in_instr_text: None,
         }
     }
 
     fn deleted(&self) -> bool {
-        self.wraps.last().is_some_and(|w| w.deleted)
+        self.wraps.iter().any(|w| w.deleted)
+    }
+
+    fn suppress_field_result(&self) -> bool {
+        self.simple_page_field_depth.is_some()
+            || self
+                .fields
+                .iter()
+                .any(|f| f.in_result && f.page_field.is_some())
     }
 
     fn inline(&mut self, segment: InlineSegment, ch: char) {
-        if !self.deleted() {
+        if !self.deleted() && !self.suppress_field_result() {
             self.data.text.push(ch);
             self.data.segments.push(segment);
         }
@@ -863,6 +916,9 @@ impl Para {
         let Some((_, del_text, text)) = self.buf.take().filter(|b| !b.2.is_empty()) else {
             return;
         };
+        if self.suppress_field_result() {
+            return;
+        }
         let deleted = del_text || self.deleted();
         let segment = match self.wraps.last() {
             Some(w) => {
@@ -978,6 +1034,36 @@ struct BodyWalk {
     ref_anchor: HashMap<String, String>,
 }
 
+/// Parses block-level content (`<w:p>`, `<w:tbl>`) from a header (`"hdr"`), footer (`"ftr"`),
+/// footnote (`"footnote"`), or endnote (`"endnote"`) XML part/fragment, resolving hyperlinks and
+/// images against `part`'s own `.rels`.
+pub(crate) fn parse_story_blocks(
+    package: &OpcPackage,
+    part: &str,
+    xml: &str,
+    styles: &Styles,
+    root_local: &'static str,
+) -> Result<Vec<BodyBlock>, DocxError> {
+    let prefix: &'static str = match root_local {
+        "hdr" => "/hdr",
+        "ftr" => "/ftr",
+        "footnote" => "/footnote",
+        "endnote" => "/endnote",
+        _ => "/body",
+    };
+    let mut walk = parse_root(
+        part,
+        xml,
+        styles,
+        internal_targets(package, part)?,
+        external_targets(package, part)?,
+        root_local,
+        root_local,
+        prefix,
+    )?;
+    Ok(walk.stack.pop().map(|b| b.1).unwrap_or_default())
+}
+
 fn parse_body(
     part: &str,
     xml: &str,
@@ -985,9 +1071,33 @@ fn parse_body(
     rels: HashMap<String, String>,
     external_rels: HashMap<String, String>,
 ) -> Result<BodyWalk, DocxError> {
+    parse_root(
+        part,
+        xml,
+        styles,
+        rels,
+        external_rels,
+        "document",
+        "body",
+        "/body",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_root(
+    part: &str,
+    xml: &str,
+    styles: &Styles,
+    rels: HashMap<String, String>,
+    external_rels: HashMap<String, String>,
+    xml_root: &'static str,
+    container: &'static str,
+    prefix: &'static str,
+) -> Result<BodyWalk, DocxError> {
     let mut reader = xml_reader(xml);
     let mut walk = BodyWalk {
-        stack: vec![("/body".into(), Vec::new())],
+        tracker: Tracker::for_root(container, prefix),
+        stack: vec![(prefix.into(), Vec::new())],
         rels,
         external_rels,
         ..BodyWalk::default()
@@ -999,10 +1109,10 @@ fn parse_body(
             Event::Start(e) | Event::Empty(e) => {
                 let local = e.local_name();
                 let local = local.as_ref();
-                if !std::mem::replace(&mut root, true) && (ns, local) != (Ns::W, "document") {
+                if !std::mem::replace(&mut root, true) && (ns, local) != (Ns::W, xml_root) {
                     return Err(xml_err(
                         part,
-                        "root element is not a WordprocessingML <w:document>",
+                        format!("root element is not a WordprocessingML <w:{xml_root}>"),
                     ));
                 }
                 let mark = walk.tracker.open(ns, local);
@@ -1141,6 +1251,7 @@ impl BodyWalk {
                     t.rows.push(TableRowData {
                         cells: Vec::new(),
                         grid_before: 0,
+                        tbl_header: false,
                     });
                 }
             }
@@ -1166,6 +1277,7 @@ impl BodyWalk {
                         shading: meta.shading,
                         v_align: meta.v_align,
                         borders: meta.borders,
+                        resolved_style: None,
                     });
                 }
             }
@@ -1226,6 +1338,13 @@ impl BodyWalk {
                     .unwrap_or(0);
                 if let Some(row) = self.tables.last_mut().and_then(|t| t.rows.last_mut()) {
                     row.grid_before = n;
+                }
+            }
+            (_, "tr", "trPr", "tblHeader") if owned_by("tr") => {
+                let on =
+                    attr(e, "val").is_none_or(|v| !matches!(v.as_str(), "0" | "false" | "off"));
+                if let Some(row) = self.tables.last_mut().and_then(|t| t.rows.last_mut()) {
+                    row.tbl_header = on;
                 }
             }
             (_, "tc", "tcPr", "gridSpan") if owned_by("tc") => {
@@ -1321,11 +1440,19 @@ impl BodyWalk {
                 p.data.page_break_before =
                     attr(e, "val").is_none_or(|v| !matches!(v.as_str(), "0" | "false" | "off"));
             }
-            "numId" if (parent, grand) == ("numPr", "pPr") => {
+            "numId" if (parent, grand) == ("numPr", "pPr") && up(3) == "p" => {
                 p.direct_num_id = attr(e, "val").and_then(|v| v.parse().ok());
             }
-            "ilvl" if (parent, grand) == ("numPr", "pPr") => {
+            "ilvl" if (parent, grand) == ("numPr", "pPr") && up(3) == "p" => {
                 p.direct_ilvl = attr(e, "val").and_then(|v| v.parse().ok());
+            }
+            "pPrChange" if (parent, grand) == ("pPr", "p") => {
+                p.data.has_revisions = true;
+                self.revisions.push(Wrap::new(e, depth, false).item(
+                    RevisionKind::ParagraphPropsChange,
+                    &p.data.path,
+                    "",
+                ));
             }
             "del" if (parent, grand) == ("rPr", "pPr") => {
                 let kind = RevisionKind::ParagraphMarkDelete;
@@ -1350,6 +1477,50 @@ impl BodyWalk {
                     p.hyperlink = Some((depth, url));
                 }
             }
+            "fldSimple" => {
+                if let Some(field) = attr(e, "instr")
+                    .as_deref()
+                    .and_then(crate::headers_footers::parse_page_field_instr)
+                {
+                    if !p.deleted() {
+                        p.data.segments.push(InlineSegment::PageField { field });
+                    }
+                    p.simple_page_field_depth = Some(depth);
+                }
+            }
+            "fldChar" if parent == "r" => match attr(e, "fldCharType").as_deref() {
+                Some("begin") => p.fields.push(ComplexField::default()),
+                Some("separate") => {
+                    if let Some(f) = p.fields.last_mut() {
+                        f.in_result = true;
+                        f.page_field = crate::headers_footers::parse_page_field_instr(&f.instr);
+                        if let Some(field) = f.page_field {
+                            if !p.deleted() {
+                                p.data.segments.push(InlineSegment::PageField { field });
+                            }
+                        }
+                    }
+                }
+                Some("end") => {
+                    if let Some(f) = p.fields.pop() {
+                        if !f.in_result {
+                            if let Some(field) =
+                                crate::headers_footers::parse_page_field_instr(&f.instr)
+                            {
+                                if !p.deleted() {
+                                    p.data.segments.push(InlineSegment::PageField { field });
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            "instrText" if parent == "r" => {
+                if p.fields.last().is_some_and(|f| !f.in_result) {
+                    p.in_instr_text = Some(depth);
+                }
+            }
             "r" => p.run = RunProps::default(),
             "rFonts" | "sz" | "color" | "b" | "i" | "u" | "strike" | "dstrike" | "highlight"
             | "vertAlign"
@@ -1357,17 +1528,24 @@ impl BodyWalk {
             {
                 p.run.apply(local, e)
             }
+            "rPrChange" if (parent, grand) == ("rPr", "r") => {
+                p.data.has_revisions = true;
+                self.revisions.push(Wrap::new(e, depth, false).item(
+                    RevisionKind::RunPropsChange,
+                    &p.data.path,
+                    "",
+                ));
+            }
             "ins" | "del" | "moveFrom" | "moveTo" if !matches!(parent, "rPr" | "numPr") => {
                 let mut wrap = Wrap::new(e, depth, matches!(local, "del" | "moveFrom"));
-                if matches!(local, "ins" | "del") {
-                    let kind = if local == "ins" {
-                        RevisionKind::Insert
-                    } else {
-                        RevisionKind::Delete
-                    };
-                    self.revisions.push(wrap.item(kind, &p.data.path, ""));
-                    wrap.rev = Some(self.revisions.len() - 1);
-                }
+                let kind = match local {
+                    "ins" => RevisionKind::Insert,
+                    "del" => RevisionKind::Delete,
+                    "moveFrom" => RevisionKind::MoveFrom,
+                    _ => RevisionKind::MoveTo,
+                };
+                self.revisions.push(wrap.item(kind, &p.data.path, ""));
+                wrap.rev = Some(self.revisions.len() - 1);
                 p.wraps.push(wrap);
             }
             "t" | "delText" if parent == "r" => {
@@ -1375,11 +1553,27 @@ impl BodyWalk {
             }
             "tab" if parent == "r" => p.inline(InlineSegment::Tab, '\t'),
             "br" if parent == "r" && attr(e, "type").as_deref() == Some("page") => {
-                if !p.deleted() {
+                if !p.deleted() && !p.suppress_field_result() {
                     p.data.segments.push(InlineSegment::PageBreak);
                 }
             }
             "br" | "cr" if parent == "r" => p.inline(InlineSegment::LineBreak, '\n'),
+            "footnoteReference" | "endnoteReference" if parent == "r" => {
+                if !p.deleted() {
+                    if let Some(id) = attr(e, "id").and_then(|v| v.parse::<i32>().ok()) {
+                        let note_kind = if local == "footnoteReference" {
+                            NoteKind::Footnote
+                        } else {
+                            NoteKind::Endnote
+                        };
+                        p.data.segments.push(InlineSegment::NoteRef {
+                            note_kind,
+                            id,
+                            display_mark: id.to_string(),
+                        });
+                    }
+                }
+            }
             "bookmarkStart" => p.data.bookmark_names.extend(attr(e, "name")),
             "commentRangeStart" | "commentReference" => {
                 let Some(id) = attr(e, "id") else { return };
@@ -1405,6 +1599,8 @@ impl BodyWalk {
             if p.buf.as_ref().is_some_and(|b| b.0 == depth) {
                 p.flush(&mut self.revisions, styles);
             }
+            p.in_instr_text.take_if(|d| *d == depth);
+            p.simple_page_field_depth.take_if(|d| *d == depth);
             p.wraps.pop_if(|w| w.depth == depth);
             p.hyperlink.take_if(|(d, _)| *d == depth);
         }
@@ -1413,8 +1609,16 @@ impl BodyWalk {
     }
 
     fn text(&mut self, s: &str) {
-        if let Some((_, _, buf)) = self.para.as_mut().and_then(|p| p.buf.as_mut()) {
-            buf.push_str(s);
+        if let Some(p) = self.para.as_mut() {
+            if p.in_instr_text.is_some() {
+                if let Some(f) = p.fields.last_mut().filter(|f| !f.in_result) {
+                    f.instr.push_str(s);
+                }
+                return;
+            }
+            if let Some((_, _, buf)) = p.buf.as_mut() {
+                buf.push_str(s);
+            }
         }
     }
 }

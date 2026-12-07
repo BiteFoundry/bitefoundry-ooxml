@@ -221,23 +221,22 @@ fn nested_revisions_resolve_completely() {
 
 #[test]
 fn unsupported_revisions_are_counted_and_left_intact() {
-    let moved = format!(r#"<w:moveFrom w:id="1" {BY}>{}</w:moveFrom>"#, r("M"));
-    let styled = format!(
-        r#"<w:r><w:rPr><w:b/><w:rPrChange w:id="2" {BY}><w:rPr/></w:rPrChange></w:rPr><w:t>N</w:t></w:r>"#
-    );
     let row = format!(
-        r#"<w:tbl><w:tr><w:trPr><w:ins w:id="4" {BY}/></w:trPr><w:tc>{}</w:tc></w:tr></w:tbl>"#,
+        r#"<w:tbl><w:tblPr><w:tblPrChange w:id="1" {BY}><w:tblPr/></w:tblPrChange></w:tblPr><w:tr><w:trPr><w:ins w:id="4" {BY}/></w:trPr><w:tc>{}</w:tc></w:tr></w:tbl>"#,
         p(&r("R"))
     );
+    let sect = format!(
+        r#"<w:p><w:pPr><w:sectPr><w:sectPrChange w:id="2" {BY}><w:sectPr/></w:sectPrChange></w:sectPr></w:pPr></w:p>"#
+    );
     let ins = format!(r#"<w:ins w:id="3" {BY}>{}</w:ins>"#, r("O"));
-    let inner = format!("{}{row}", p(&format!("{moved}{styled}{ins}")));
-    let kept = format!("{}{row}", p(&format!("{moved}{styled}{}", r("O"))));
+    let inner = format!("{}{row}{sect}", p(&ins));
+    let kept = format!("{}{row}{sect}", p(&r("O")));
 
     let (xml, _, outcome) = apply(&synth(&inner), &[DocEdit::AcceptAllRevisions]);
     assert_eq!(xml, kept);
     assert_eq!(outcome.skipped_revisions, 3);
     let (xml, _, outcome) = apply(&synth(&inner), &[DocEdit::RejectAllRevisions]);
-    assert_eq!(xml, format!("{}{row}", p(&format!("{moved}{styled}"))));
+    assert_eq!(xml, format!("{}{row}{sect}", p("")));
     assert_eq!(outcome.skipped_revisions, 3);
 }
 

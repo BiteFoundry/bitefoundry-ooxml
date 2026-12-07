@@ -1,6 +1,8 @@
 //! Reusable scrollable Ratatui 0.30 document viewer widget (`feature = "tui"`).
 
-use crate::types::{BodyBlock, CommentItem, InlineSegment, ParagraphData, TableData};
+use crate::types::{
+    BodyBlock, CommentItem, InlineSegment, NoteKind, PageFieldKind, ParagraphData, TableData,
+};
 use bitefoundry_theme::ThemeTokens;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -317,6 +319,30 @@ impl DocViewer<'_> {
                 InlineSegment::LineBreak => push(&mut cells, "\n", base, None),
                 InlineSegment::PageBreak => {
                     push(&mut cells, "\n─── Page Break ───\n", t.muted_style(), None)
+                }
+                InlineSegment::PageField { field } => {
+                    let label = match field {
+                        PageFieldKind::Page => "{PAGE}",
+                        PageFieldKind::NumPages => "{NUMPAGES}",
+                        PageFieldKind::SectionPages => "{SECTIONPAGES}",
+                    };
+                    push(&mut cells, label, t.muted_style(), None);
+                }
+                InlineSegment::NoteRef {
+                    note_kind,
+                    display_mark,
+                    ..
+                } => {
+                    let prefix = match note_kind {
+                        NoteKind::Footnote => "fn",
+                        NoteKind::Endnote => "en",
+                    };
+                    push(
+                        &mut cells,
+                        &format!("[{prefix}{display_mark}]"),
+                        t.tag_style(),
+                        None,
+                    );
                 }
             }
         }

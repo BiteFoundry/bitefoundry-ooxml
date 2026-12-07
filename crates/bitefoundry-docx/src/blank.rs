@@ -32,7 +32,7 @@ pub(crate) fn create_blank() -> Result<DocxDocument, DocxError> {
     }
     styles.push_str("</w:styles>");
     let document = format!(
-        r#"{HEAD}<w:document {W} {R}><w:body><w:p/><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>"#
+        r#"{HEAD}<w:document {W} {R}><w:body><w:p/><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>"#
     );
     let package = OpcPackage::create(&[
         ("[Content_Types].xml", content_types.as_bytes()),

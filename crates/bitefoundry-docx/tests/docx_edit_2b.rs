@@ -760,7 +760,7 @@ fn every_supported_image_format_is_measured_from_its_header() {
             shown.0, shown.1
         )));
         assert!(xml.contains(&format!(r#"<a:ext cx="{}" cy="{}"/>"#, shown.0, shown.1)));
-        assert!(xml.ends_with("</w:drawing></w:r></w:p><w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\"/></w:sectPr></w:body></w:document>"));
+        assert!(xml.ends_with("</w:drawing></w:r></w:p><w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/></w:sectPr></w:body></w:document>"));
         assert!(part(&package, TYPES).contains(&format!(
             r#"<Default Extension="{ext}" ContentType="{mime}"/>"#
         )));
@@ -1212,4 +1212,41 @@ fn table_and_image_edits_leave_every_other_entry_byte_identical() {
         out.outline().paragraph_count,
         golden.outline().paragraph_count + 2
     );
+}
+
+#[test]
+fn resize_image_updates_only_wp_extent_and_pic_ext_and_rejects_zero() {
+    let blank = DocxDocument::create_blank().unwrap();
+    let (_, _, with_img, _) = apply(&blank, &[image(None, &png(100, 50), "png")]);
+    // Insert a large positive EMU (> 20M — no arbitrary cap!) and verify both extents update.
+    let big_w = 25_000_000u64;
+    let big_h = 12_500_000u64;
+    let (_, xml, resized, _) = apply(
+        &with_img,
+        &[DocEdit::ResizeImage {
+            path: "/body/p[1]".into(),
+            drawing_index: 0,
+            width_emu: big_w,
+            height_emu: big_h,
+        }],
+    );
+    assert!(xml.contains(&format!(r#"<wp:extent cx="{big_w}" cy="{big_h}"/>"#)));
+    assert!(xml.contains(&format!(r#"<a:ext cx="{big_w}" cy="{big_h}"/>"#)));
+    let pics = pictures(&para(&resized, "/body/p[1]"));
+    assert_eq!(pics[0].4, big_w);
+    assert_eq!(pics[0].5, big_h);
+
+    // Zero EMU is refused.
+    let err = with_img
+        .apply_edits_bytes(
+            &[DocEdit::ResizeImage {
+                path: "/body/p[1]".into(),
+                drawing_index: 0,
+                width_emu: 0,
+                height_emu: 9525,
+            }],
+            &EditOptions::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, DocxError::InvalidEdit(_)));
 }

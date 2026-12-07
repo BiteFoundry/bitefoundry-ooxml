@@ -495,6 +495,273 @@ pub enum InlineSegment {
     LineBreak,
     /// Inline hard page break (`<w:br w:type="page"/>`).
     PageBreak,
+    /// Dynamic Word page field (`PAGE`, `NUMPAGES`, `SECTIONPAGES`).
+    PageField {
+        field: PageFieldKind,
+    },
+    /// Footnote or endnote reference marker in body text.
+    NoteRef {
+        note_kind: NoteKind,
+        id: i32,
+        /// 1-based reference-order display label (e.g. `"1"`, `"i"`).
+        display_mark: String,
+    },
+}
+
+/// Section break kind (`<w:sectPr><w:type w:val="..."/>`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum SectionBreakType {
+    #[default]
+    NextPage,
+    Continuous,
+    OddPage,
+    EvenPage,
+    NextColumn,
+}
+
+/// Seven-attribute OOXML page margins (`<w:pgMar>`), in twips (`1 pt = 20 twips`, `1 in = 1440 twips`).
+///
+/// `top_twips` and `bottom_twips` are signed per ECMA-376 (`ST_SignedTwipsMeasure`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PageMargins {
+    pub top_twips: i32,
+    pub bottom_twips: i32,
+    pub left_twips: u32,
+    pub right_twips: u32,
+    pub header_twips: u32,
+    pub footer_twips: u32,
+    pub gutter_twips: u32,
+}
+
+impl Default for PageMargins {
+    fn default() -> Self {
+        Self {
+            top_twips: 1440,
+            bottom_twips: 1440,
+            left_twips: 1440,
+            right_twips: 1440,
+            header_twips: 720,
+            footer_twips: 720,
+            gutter_twips: 0,
+        }
+    }
+}
+
+/// Header vs footer story kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum HeaderFooterKind {
+    Header,
+    Footer,
+}
+
+/// Header/footer page slot (`w:type` on `<w:headerReference>` / `<w:footerReference>`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum HeaderFooterSlot {
+    #[default]
+    Default,
+    First,
+    Even,
+}
+
+/// Dynamic page-numbering field kind (`PAGE`, `NUMPAGES`, `SECTIONPAGES`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum PageFieldKind {
+    Page,
+    NumPages,
+    SectionPages,
+}
+
+/// Authoring preset for inserting page numbers into a header or footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum PageNumberStyle {
+    /// Centered `PAGE` field.
+    PlainCenter,
+    /// `Page <PAGE> of <NUMPAGES>`.
+    PageOfTotal,
+}
+
+/// Resolved header or footer part attached to one section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct HeaderFooterRef {
+    pub kind: HeaderFooterKind,
+    pub slot: HeaderFooterSlot,
+    pub rel_id: String,
+    pub part_path: String,
+    pub blocks: Vec<BodyBlock>,
+}
+
+/// Mutation to apply to a section's header or footer slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(tag = "mode", rename_all = "snake_case"))]
+pub enum HeaderFooterAction {
+    Set {
+        #[cfg_attr(feature = "serde", serde(default))]
+        text_runs: Vec<StyledRunInput>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        align: Option<ParagraphAlign>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        page_numbers: Option<PageNumberStyle>,
+    },
+    /// Clears the slot (writing an explicitly blank part in inheriting sections so prior sections
+    /// do not leak through).
+    Clear,
+    /// Removes the section's reference so it inherits from the previous section.
+    Inherit,
+}
+
+/// Parsed `<w:sectPr>` page geometry, numbering, and header/footer references for one section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SectionSetup {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub break_type: SectionBreakType,
+    pub width_twips: u32,
+    pub height_twips: u32,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub landscape: bool,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub paper_code: Option<i32>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub margins: PageMargins,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub different_first_page: bool,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub page_num_start: Option<u32>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub page_num_fmt: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub header_refs: Vec<HeaderFooterRef>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub footer_refs: Vec<HeaderFooterRef>,
+    /// Paragraph path that carries this `<w:sectPr>` for non-final sections (`None` for the final
+    /// direct `<w:body><w:sectPr>`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub end_para_path: Option<String>,
+}
+
+impl Default for SectionSetup {
+    fn default() -> Self {
+        Self {
+            break_type: SectionBreakType::NextPage,
+            width_twips: 11906,
+            height_twips: 16838,
+            landscape: false,
+            paper_code: None,
+            margins: PageMargins::default(),
+            different_first_page: false,
+            page_num_start: None,
+            page_num_fmt: None,
+            header_refs: Vec::new(),
+            footer_refs: Vec::new(),
+            end_para_path: None,
+        }
+    }
+}
+
+/// Footnote vs endnote kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum NoteKind {
+    Footnote,
+    Endnote,
+}
+
+/// One user footnote or endnote parsed from `word/footnotes.xml` / `word/endnotes.xml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct NoteItem {
+    pub kind: NoteKind,
+    pub id: i32,
+    /// 1-based reference-order display label (e.g. `"1"`, `"2"`).
+    pub display_mark: String,
+    pub text: String,
+    pub blocks: Vec<BodyBlock>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub anchor_path: Option<String>,
+}
+
+/// Rendering-only resolved table cell style derived from `word/styles.xml` (`tblStylePr` +
+/// `tblLook` + `cnfStyle`) merged with direct cell formatting.
+///
+/// Never copied into editable `StyledRunInput` or emitted as diff edits.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TableCellResolvedStyle {
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub shading: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub borders: Option<CellBorders>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub v_align: Option<CellVAlign>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub bold: Option<bool>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub italic: Option<bool>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub color: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub font: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub font_size_half_pt: Option<u16>,
 }
 
 /// Parsed paragraph with current visible text and inline attribution segments.
@@ -560,6 +827,12 @@ pub struct TableCellData {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub borders: Option<CellBorders>,
+    /// Rendering-only style resolved from table style (`tblLook`/`cnfStyle`) + direct cell props.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub resolved_style: Option<Box<TableCellResolvedStyle>>,
 }
 
 #[cfg(feature = "serde")]
@@ -575,6 +848,9 @@ pub struct TableRowData {
     /// Leading skipped grid columns (`<w:trPr><w:gridBefore w:val="..."/>`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub grid_before: u16,
+    /// Repeating table header row (`<w:trPr><w:tblHeader/>`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub tbl_header: bool,
 }
 
 /// One `<w:tbl>` table.
@@ -628,6 +904,14 @@ pub enum RevisionKind {
     ParagraphMarkDelete,
     /// `<w:pPr><w:rPr><w:ins/></w:rPr></w:pPr>` paragraph-mark insertion.
     ParagraphMarkInsert,
+    /// `<w:moveFrom>` moved-out source span.
+    MoveFrom,
+    /// `<w:moveTo>` moved-in destination span.
+    MoveTo,
+    /// `<w:rPrChange>` run formatting change.
+    RunPropsChange,
+    /// `<w:pPrChange>` paragraph formatting change.
+    ParagraphPropsChange,
 }
 
 /// One tracked change found in `<w:body>`.
@@ -918,6 +1202,118 @@ pub enum DocEdit {
     },
     DeleteComment {
         id: String,
+    },
+    /// Resizes `<wp:extent>` and `<pic:spPr><a:xfrm><a:ext>` of an existing inline drawing.
+    ResizeImage {
+        path: String,
+        /// 0-based `<w:drawing>` occurrence index inside `path`.
+        drawing_index: usize,
+        width_emu: u64,
+        height_emu: u64,
+    },
+    /// Surgically patches page size, margins, title-page, or page numbering on a section.
+    SetPageSetup {
+        /// 0-based section index; `None` targets the final direct `<w:body><w:sectPr>`.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        section_index: Option<usize>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        width_twips: Option<u32>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        height_twips: Option<u32>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        landscape: Option<bool>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        margin_top_twips: Option<i32>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        margin_bottom_twips: Option<i32>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        margin_left_twips: Option<u32>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        margin_right_twips: Option<u32>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        margin_header_twips: Option<u32>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        margin_footer_twips: Option<u32>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        margin_gutter_twips: Option<u32>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        different_first_page: Option<bool>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        page_num_start: PropChange<u32>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        page_num_fmt: PropChange<String>,
+    },
+    /// Sets, clears, or inherits a section's header or footer slot.
+    SetHeaderFooter {
+        /// 0-based section index; `None` targets the final direct `<w:body><w:sectPr>`.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        section_index: Option<usize>,
+        kind: HeaderFooterKind,
+        #[cfg_attr(feature = "serde", serde(default))]
+        slot: HeaderFooterSlot,
+        action: HeaderFooterAction,
+    },
+    /// Inserts a footnote or endnote reference in `path` and adds its note body.
+    AddNote {
+        kind: NoteKind,
+        path: String,
+        /// 0-based Unicode scalar offset inside `path` (`None` appends at paragraph end).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        at_char: Option<usize>,
+        text: String,
+    },
+    /// Replaces the text body of an existing footnote or endnote.
+    EditNote {
+        kind: NoteKind,
+        id: i32,
+        text: String,
+    },
+    /// Deletes an existing footnote or endnote and its body reference(s).
+    DeleteNote {
+        kind: NoteKind,
+        id: i32,
     },
 }
 
