@@ -145,6 +145,12 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
             }
             return Ok(());
         }
+        DocEdit::SetParagraphStyle { style_id, .. } => {
+            if style_id.trim().is_empty() {
+                return invalid("paragraph style id is empty".into());
+            }
+            return check_chars(style_id);
+        }
         DocEdit::SetParagraphList { list, .. } => {
             if let Some(spec) = list {
                 if spec.level > 8 {
@@ -922,6 +928,26 @@ pub(crate) fn splice_props_container(
     splice(raw, edits)
 }
 
+/// `xml` with the `<w:pPr>` of `para`, whose whole span is `span`, rebuilt with `sets`; nothing
+/// else of the paragraph changes.
+pub(crate) fn splice_ppr(
+    xml: &str,
+    para: &Para,
+    span: Range<usize>,
+    sets: &[(&str, String)],
+) -> String {
+    let ppr = para.ppr_xml(xml, sets);
+    if para.empty {
+        let open = &xml[para.open.start..para.open.end - 2];
+        return splice(xml, vec![(span, format!("{open}>{ppr}</w:p>"))]);
+    }
+    let edit_span = match &para.ppr {
+        Some(r) => r.clone(),
+        None => para.open.end..para.open.end,
+    };
+    splice(xml, vec![(edit_span, ppr)])
+}
+
 fn build_ppr_sets(
     align: Option<&ParagraphAlign>,
     spacing: Option<&ParagraphSpacing>,
@@ -1539,17 +1565,10 @@ impl Batch<'_> {
                 if sets.is_empty() {
                     return Ok(xml.to_string());
                 }
-                let ppr = para.ppr_xml(xml, &sets);
-                if para.empty {
-                    let open = &xml[para.open.start..para.open.end - 2];
-                    let rebuilt = format!("{open}>{ppr}</w:p>");
-                    return Ok(splice(xml, vec![(span, rebuilt)]));
-                }
-                let edit_span = match &para.ppr {
-                    Some(r) => r.clone(),
-                    None => para.open.end..para.open.end,
-                };
-                Ok(splice(xml, vec![(edit_span, ppr)]))
+                Ok(splice_ppr(xml, &para, span, &sets))
+            }
+            DocEdit::SetParagraphStyle { path, style_id } => {
+                crate::styles_edit::set_paragraph_style(self, xml, path, style_id)
             }
             DocEdit::SetParagraphList { path, list } => {
                 crate::numbering::apply_set_list(self, xml, path, list.as_ref())
@@ -2102,6 +2121,9 @@ impl Batch<'_> {
         head.push_str(&p.ppr_xml(xml, ppr));
 
         let tracked = p.revised || self.track_all;
+        // how each run looks now: direct formatting, its character style, then the paragraph
+        let look = |u: &Unit| Some(self.styles.run_props(&u.run.as_ref()?.props, &base));
+        let looks: Vec<Option<RunProps>> = p.units.iter().map(look).collect();
         let mut emit = Emit {
             batch: self,
             xml,
@@ -2145,11 +2167,11 @@ impl Batch<'_> {
             }
             Ok(())
         };
-        for unit in &p.units {
+        for (unit, now) in p.units.iter().zip(looks) {
             let orig_link = unit.link.map(LinkOut::Orig);
             let orig_url = unit.link.and_then(|k| p.links[k].1.as_deref());
             let (first, last) = (unit.chars.start, unit.chars.end.wrapping_sub(1));
-            let Some(run) = &unit.run else {
+            let (Some(run), Some(now)) = (&unit.run, now) else {
                 if !unit.chars.is_empty() {
                     insert(&mut emit, &before[first], None)?;
                 }
@@ -2159,7 +2181,7 @@ impl Batch<'_> {
                 }
                 continue;
             };
-            let (raw_rpr, now) = (&xml[run.rpr.clone()], run.props.clone().or(&base));
+            let raw_rpr = &xml[run.rpr.clone()];
             // Text inside an existing `<w:ins>` is read without its formatting, so with
             // `preserve` its look is never taken to have changed (unless its hyperlink target changed).
             let same_link =

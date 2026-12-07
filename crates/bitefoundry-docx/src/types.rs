@@ -154,6 +154,36 @@ pub struct HeadingItem {
     pub text: String,
 }
 
+/// One paragraph style of the styles part, with what a paragraph of that style looks like once
+/// its `basedOn` chain, the document defaults and the theme are applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct StyleSummary {
+    /// `w:styleId`, the value a paragraph's `<w:pStyle>` refers to.
+    pub id: String,
+    /// `<w:name>` (the id when the style has none); localized documents keep English names
+    /// such as `heading 1` under ids such as `1`.
+    pub name: String,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub heading_level: Option<u8>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub font: Option<String>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub font_size_half_pt: Option<u16>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub color: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub bold: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub italic: bool,
+    /// `None` when neither the style, its `basedOn` chain nor the document defaults set one.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub align: Option<ParagraphAlign>,
+    /// The style paragraphs without a `<w:pStyle>` use.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub is_default: bool,
+}
+
 /// Top-level document outline & summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1117,6 +1147,16 @@ pub enum DocEdit {
         page_break_before: Option<bool>,
     },
     /// Assigns, updates, or clears list membership (`<w:numPr>` + `word/numbering.xml`).
+    /// Gives a body or table-cell paragraph the paragraph style `style_id` and nothing else: its
+    /// runs stay byte for byte. `style_id` is a `w:styleId` of the document, or the name of one
+    /// of its styles (`Heading 1`), or a built-in (`Normal`, `Heading1`..`Heading6`, `Title`,
+    /// `Subtitle`, `Quote`) that is added to the styles part when the document lacks it. A
+    /// direct `<w:outlineLvl>` left on the paragraph is removed, so the style alone decides
+    /// whether it is a heading.
+    SetParagraphStyle {
+        path: String,
+        style_id: String,
+    },
     SetParagraphList {
         path: String,
         #[cfg_attr(

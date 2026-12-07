@@ -16,9 +16,11 @@ pub mod protection;
 pub mod reader;
 pub mod revisions;
 mod sanitize;
+mod styles_edit;
 pub mod table_ops;
 pub mod table_styles;
 mod template;
+mod theme;
 pub mod types;
 
 #[cfg(feature = "tui")]
@@ -34,8 +36,9 @@ pub use types::{
     HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot, HeadingItem, InlineSegment, ListKind,
     ListMarker, ListSpec, NoteItem, NoteKind, PageFieldKind, PageMargins, PageNumberStyle,
     ParagraphAlign, ParagraphData, ParagraphIndent, ParagraphSpacing, PropChange, ProtectionKind,
-    RevisionItem, RevisionKind, SectionBreakType, SectionSetup, StyledRunInput, TableCellData,
-    TableCellResolvedStyle, TableCellStep, TableData, TableRowData, VMerge, VertAlign,
+    RevisionItem, RevisionKind, SectionBreakType, SectionSetup, StyleSummary, StyledRunInput,
+    TableCellData, TableCellResolvedStyle, TableCellStep, TableData, TableRowData, VMerge,
+    VertAlign,
 };
 
 use bitefoundry_opc::OpcPackage;
@@ -54,6 +57,7 @@ pub struct DocxDocument {
     pub(crate) sections: Vec<SectionSetup>,
     pub(crate) even_and_odd_headers: bool,
     pub(crate) notes: Vec<NoteItem>,
+    pub(crate) styles: Vec<StyleSummary>,
 }
 
 impl DocxDocument {
@@ -153,6 +157,12 @@ impl DocxDocument {
     /// All user footnotes and endnotes with reference-order display labels.
     pub fn notes(&self) -> &[NoteItem] {
         &self.notes
+    }
+
+    /// Every paragraph style of the styles part, in the order it defines them (custom and
+    /// localized styles included), each with its resolved look.
+    pub fn styles(&self) -> &[StyleSummary] {
+        &self.styles
     }
 
     /// Replaces `{{key}}` placeholders across plain split `<w:r>` runs inside body and table-cell

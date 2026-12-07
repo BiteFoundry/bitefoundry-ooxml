@@ -1,11 +1,12 @@
 //! WordprocessingML reader: resolves the main part through `_rels/.rels`, then reads styles, the
 //! `<w:body>` tree (paragraphs, tables, revisions, bookmarks, comment anchors) and comments.
 
+use crate::theme::Theme;
 use crate::types::{
     BodyBlock, BorderSpec, CellBorders, CellVAlign, DocOutline, DocStats, DocTarget, DocxError,
     GetContent, HeadingItem, InlineSegment, NoteKind, PageFieldKind, ParagraphAlign, ParagraphData,
-    ParagraphIndent, ParagraphSpacing, RevisionItem, RevisionKind, SectionSetup, TableCellData,
-    TableData, TableRowData, VMerge, VertAlign,
+    ParagraphIndent, ParagraphSpacing, RevisionItem, RevisionKind, SectionSetup, StyleSummary,
+    TableCellData, TableData, TableRowData, VMerge, VertAlign,
 };
 use crate::DocxDocument;
 use bitefoundry_opc::{parse_relationships, rels_path_for, resolve_rel_target, OpcPackage};
@@ -50,7 +51,13 @@ pub(crate) fn load_document(
     let mut blocks = body.stack.pop().map(|b| b.1).unwrap_or_default();
     let num_table = crate::numbering::parse_numbering(&package, &main_part)?;
     crate::numbering::compute_list_markers(&mut blocks, &num_table, &body.raw_num_prs);
-    crate::table_styles::resolve_table_styles(&package, &main_part, &main_xml, &mut blocks)?;
+    crate::table_styles::resolve_table_styles(
+        &package,
+        &main_part,
+        &main_xml,
+        &mut blocks,
+        &styles.theme,
+    )?;
     let mut sections = crate::page_setup::parse_sections(&main_xml, &main_part)?;
     if sections.is_empty() {
         sections.push(SectionSetup::default());
@@ -96,14 +103,20 @@ pub(crate) fn load_document(
         sections,
         even_and_odd_headers,
         notes,
+        styles: styles.summaries(),
     })
 }
 
-/// The styles part related to `main_part` (empty when there is none).
+/// The styles part related to `main_part` (no styles when there is none), read against the
+/// document's theme.
 pub(crate) fn load_styles(package: &OpcPackage, main_part: &str) -> Result<Styles, DocxError> {
+    let theme = crate::theme::load(package, main_part)?;
     match related_part(package, main_part, "/styles")? {
-        Some(part) => parse_styles(&part, &package.read_part_xml_utf8(&part)?),
-        None => Ok(Styles::default()),
+        Some(part) => parse_styles(&part, &package.read_part_xml_utf8(&part)?, theme),
+        None => Ok(Styles {
+            theme,
+            ..Styles::default()
+        }),
     }
 }
 
@@ -459,7 +472,16 @@ pub(crate) struct RunProps {
     /// an `ST_HighlightColor` name; `""` is an explicit `none`
     highlight: Option<String>,
     pub(crate) vert_align: Option<VertAlign>,
+    /// `<w:rStyle>`: the character style of a run
+    char_style: Option<String>,
+    /// `w:asciiTheme` / `w:hAnsiTheme`, then `w:eastAsiaTheme`, until [`RunProps::themed`]
+    theme_fonts: [Option<String>; 2],
+    /// `w:themeColor` with its `w:themeTint` and `w:themeShade`, until [`RunProps::themed`]
+    theme_color: Option<(String, Option<u8>, Option<u8>)>,
 }
+
+/// Bold, italic and strike in `RunProps::flags`: the toggle properties (underline is not one).
+const TOGGLES: [usize; 3] = [0, 1, 3];
 
 /// The `ST_HighlightColor` values other than `none`.
 pub(crate) const HIGHLIGHTS: [&str; 16] = [
@@ -503,9 +525,20 @@ impl RunProps {
                 for (slot, font) in self.fonts.iter_mut().zip([latin, attr(e, "eastAsia")]) {
                     *slot = font.or(slot.take());
                 }
+                let latin = attr(e, "asciiTheme").or_else(|| attr(e, "hAnsiTheme"));
+                let themed = [latin, attr(e, "eastAsiaTheme")];
+                for (slot, font) in self.theme_fonts.iter_mut().zip(themed) {
+                    *slot = font.or(slot.take());
+                }
             }
+            "rStyle" => self.char_style = attr(e, "val"),
             "sz" => self.size = attr(e, "val").and_then(|v| v.parse().ok()).or(self.size),
-            "color" => self.color = attr(e, "val").map(|v| hex_color(&v).unwrap_or_default()),
+            "color" => {
+                self.color = attr(e, "val").map(|v| hex_color(&v).unwrap_or_default());
+                let byte = |a: &str| attr(e, a).and_then(|v| u8::from_str_radix(&v, 16).ok());
+                let themed = attr(e, "themeColor");
+                self.theme_color = themed.map(|c| (c, byte("themeTint"), byte("themeShade")));
+            }
             "b" | "i" | "u" | "strike" | "dstrike" => {
                 let off = |v: String| matches!(v.as_str(), "0" | "false" | "off" | "none");
                 let slot = ["b", "i", "u"].iter().position(|n| *n == local);
@@ -524,6 +557,19 @@ impl RunProps {
             },
             _ => {}
         }
+    }
+
+    /// `self` with its theme fonts and theme colour looked up in `theme`. A theme font wins over
+    /// the plain one written next to it; a theme colour that cannot be resolved leaves the
+    /// cached hex value in place.
+    fn themed(mut self, theme: &Theme) -> RunProps {
+        for (slot, name) in self.fonts.iter_mut().zip(&mut self.theme_fonts) {
+            *slot = name.take().and_then(|n| theme.font(&n)).or(slot.take());
+        }
+        if let Some((name, tint, shade)) = self.theme_color.take() {
+            self.color = theme.color(&name, tint, shade).or(self.color);
+        }
+        self
     }
 
     /// `self` with everything it leaves unset taken from `base`.
@@ -571,6 +617,8 @@ impl RunProps {
 struct ParaFmt {
     spacing: ParagraphSpacing,
     indent: ParagraphIndent,
+    align: Option<ParagraphAlign>,
+    page_break: Option<bool>,
 }
 
 impl ParaFmt {
@@ -596,6 +644,18 @@ impl ParaFmt {
                     hanging_twips: num(e, "hanging"),
                 }
             }
+            "jc" => {
+                self.align = Some(match attr(e, "val").as_deref() {
+                    Some("center") => ParagraphAlign::Center,
+                    Some("right" | "end") => ParagraphAlign::Right,
+                    Some("both" | "distribute") => ParagraphAlign::Justify,
+                    _ => ParagraphAlign::Left,
+                })
+            }
+            "pageBreakBefore" => {
+                let off = |v: String| matches!(v.as_str(), "0" | "false" | "off");
+                self.page_break = Some(attr(e, "val").is_none_or(|v| !off(v)));
+            }
             _ => {}
         }
     }
@@ -614,6 +674,8 @@ impl ParaFmt {
         if i.first_line_twips.is_none() && i.hanging_twips.is_none() {
             (i.first_line_twips, i.hanging_twips) = (b.first_line_twips, b.hanging_twips);
         }
+        self.align = self.align.or(base.align);
+        self.page_break = self.page_break.or(base.page_break);
         self
     }
 }
@@ -629,29 +691,114 @@ struct StyleDef {
     ppr: ParaFmt,
 }
 
-/// Paragraph styles by id, the `<w:docDefaults>` run formatting and the default paragraph style.
+/// Paragraph and character styles by id, the `<w:docDefaults>` formatting, the default paragraph
+/// style and the document's theme.
 #[derive(Default)]
 pub(crate) struct Styles {
     map: HashMap<String, StyleDef>,
+    /// character styles by id
+    chars: HashMap<String, StyleDef>,
+    /// paragraph style ids in the order the styles part defines them
+    order: Vec<String>,
     defaults: RunProps,
     para_defaults: ParaFmt,
     default_para: Option<String>,
+    pub(crate) theme: Theme,
 }
 
 impl Styles {
-    /// Run formatting a paragraph of style `id` starts from: its `basedOn` chain, then
-    /// `<w:docDefaults>`.
-    pub(crate) fn para_props(&self, id: Option<&str>) -> RunProps {
-        let (mut seen, mut props) = (HashSet::new(), RunProps::default());
-        let mut cur = id.or(self.default_para.as_deref());
-        while let Some(def) = cur
-            .filter(|s| seen.insert(*s))
-            .and_then(|s| self.map.get(s))
-        {
+    /// What the `basedOn` chain starting at `id` in `map` sets, the nearest style winning.
+    fn chain_props(map: &HashMap<String, StyleDef>, id: Option<&str>) -> RunProps {
+        let (mut seen, mut props, mut cur) = (HashSet::new(), RunProps::default(), id);
+        while let Some(def) = cur.filter(|s| seen.insert(*s)).and_then(|s| map.get(s)) {
             props = props.or(&def.rpr);
             cur = def.based_on.as_deref();
         }
-        props.or(&self.defaults)
+        props
+    }
+
+    /// Run formatting a paragraph of style `id` starts from: its `basedOn` chain, then
+    /// `<w:docDefaults>`. A toggle property the document defaults turn on stays on.
+    pub(crate) fn para_props(&self, id: Option<&str>) -> RunProps {
+        let chain = Self::chain_props(&self.map, id.or(self.default_para.as_deref()));
+        let mut props = chain.or(&self.defaults);
+        for i in TOGGLES {
+            if self.defaults.flag(i) {
+                props.flags[i] = Some(true);
+            }
+        }
+        props
+    }
+
+    /// The look of a run with direct formatting `direct` in a paragraph that starts from `base`
+    /// ([`Self::para_props`]): direct formatting, then the run's character style chain, then
+    /// `base`. Bold, italic and strike are toggle properties (ISO/IEC 29500-1 §17.7.3): a
+    /// character style that sets one flips what the paragraph style gives, while direct
+    /// formatting sets it outright.
+    pub(crate) fn run_props(&self, direct: &RunProps, base: &RunProps) -> RunProps {
+        let direct = direct.clone().themed(&self.theme);
+        if direct.char_style.is_none() {
+            return direct.or(base);
+        }
+        let chain = Self::chain_props(&self.chars, direct.char_style.as_deref());
+        let mut props = direct.clone().or(&chain).or(base);
+        for i in TOGGLES {
+            if let (None, Some(set)) = (direct.flags[i], chain.flags[i]) {
+                props.flags[i] = Some(self.defaults.flag(i) || base.flag(i) != set);
+            }
+        }
+        props
+    }
+
+    /// Whether any style, of whatever type, has this id.
+    pub(crate) fn has_id(&self, id: &str) -> bool {
+        self.map.contains_key(id) || self.chars.contains_key(id)
+    }
+
+    /// The default paragraph style, when the styles part marks one.
+    pub(crate) fn default_para(&self) -> Option<&str> {
+        self.default_para.as_deref()
+    }
+
+    /// The id of the paragraph style called `wanted`: an exact `w:styleId`, else a style whose
+    /// id or name is `wanted` apart from case and spaces (`Heading 1` finds a localized style
+    /// named `heading 1`).
+    pub(crate) fn para_style_id(&self, wanted: &str) -> Option<&str> {
+        let fold = |s: &str| s.to_lowercase().replace(' ', "");
+        let named = |id: &&String| {
+            let name = self.map.get(*id).and_then(|d| d.name.as_deref());
+            fold(id) == fold(wanted) || name.is_some_and(|n| fold(n) == fold(wanted))
+        };
+        let exact = self.order.iter().find(|id| *id == wanted);
+        exact
+            .or_else(|| self.order.iter().find(named))
+            .map(String::as_str)
+    }
+
+    /// Every paragraph style in the order the styles part defines them, with what a paragraph
+    /// of that style looks like.
+    pub(crate) fn summaries(&self) -> Vec<StyleSummary> {
+        let summary = |id: &String| {
+            let props = self.para_props(Some(id));
+            let [latin, east] = &props.fonts;
+            StyleSummary {
+                id: id.clone(),
+                name: self
+                    .map
+                    .get(id)
+                    .and_then(|d| d.name.clone())
+                    .unwrap_or_else(|| id.clone()),
+                heading_level: style_level(self, id),
+                font: latin.clone().or_else(|| east.clone()),
+                font_size_half_pt: props.size,
+                color: props.color().map(str::to_string),
+                bold: props.flag(0),
+                italic: props.flag(1),
+                align: self.para_fmt(ParaFmt::default(), Some(id)).align,
+                is_default: self.default_para.as_deref() == Some(id),
+            }
+        };
+        self.order.iter().map(summary).collect()
     }
 
     /// Spacing and indentation of a paragraph with direct formatting `fmt` and style `id`.
@@ -690,10 +837,16 @@ impl Styles {
     }
 }
 
-fn parse_styles(part: &str, xml: &str) -> Result<Styles, DocxError> {
-    let (mut reader, mut styles) = (xml_reader(xml), Styles::default());
+pub(crate) fn parse_styles(part: &str, xml: &str, theme: Theme) -> Result<Styles, DocxError> {
+    let mut reader = xml_reader(xml);
+    let mut styles = Styles {
+        theme,
+        ..Styles::default()
+    };
     let mut current: Option<(String, StyleDef)> = None;
     let (mut in_defaults, mut in_rpr, mut in_ppr, mut in_num_pr) = (false, false, false, false);
+    // the open style is a character style
+    let mut in_char = false;
     loop {
         let (ns, event) = next(&mut reader, part)?;
         let start = matches!(event, Event::Start(_));
@@ -706,12 +859,19 @@ fn parse_styles(part: &str, xml: &str) -> Result<Styles, DocxError> {
                     "rPr" => in_rpr = start,
                     "pPr" => in_ppr = start,
                     "numPr" if in_ppr => in_num_pr = start,
-                    "style" if attr(&e, "type").as_deref() == Some("paragraph") => {
+                    "style" => {
+                        let kind = attr(&e, "type");
+                        let character = kind.as_deref() == Some("character");
                         let id = attr(&e, "styleId").unwrap_or_default();
-                        if attr(&e, "default").is_some_and(|v| v == "1" || v == "true") {
-                            styles.default_para = Some(id.clone());
+                        in_char = character;
+                        if character {
+                            current = Some((id, StyleDef::default()));
+                        } else if kind.as_deref() == Some("paragraph") {
+                            if attr(&e, "default").is_some_and(|v| v == "1" || v == "true") {
+                                styles.default_para = Some(id.clone());
+                            }
+                            current = Some((id, StyleDef::default()));
                         }
-                        current = Some((id, StyleDef::default()));
                     }
                     _ => {}
                 }
@@ -743,7 +903,19 @@ fn parse_styles(part: &str, xml: &str) -> Result<Styles, DocxError> {
                 }
             }
             (Ns::W, Event::End(e)) => match e.local_name().as_ref() {
-                "style" => styles.map.extend(current.take()),
+                "style" => {
+                    if let Some((id, mut def)) = current.take() {
+                        def.rpr = def.rpr.themed(&styles.theme);
+                        if in_char {
+                            styles.chars.insert(id, def);
+                        } else {
+                            if !styles.map.contains_key(&id) {
+                                styles.order.push(id.clone());
+                            }
+                            styles.map.insert(id, def);
+                        }
+                    }
+                }
                 "docDefaults" => in_defaults = false,
                 "rPr" => in_rpr = false,
                 "pPr" => {
@@ -753,7 +925,10 @@ fn parse_styles(part: &str, xml: &str) -> Result<Styles, DocxError> {
                 "numPr" => in_num_pr = false,
                 _ => {}
             },
-            (_, Event::Eof) => return Ok(styles),
+            (_, Event::Eof) => {
+                styles.defaults = std::mem::take(&mut styles.defaults).themed(&styles.theme);
+                return Ok(styles);
+            }
             _ => {}
         }
     }
@@ -954,7 +1129,7 @@ impl Para {
             None => {
                 let style = self.data.style.as_deref();
                 let base = self.base.get_or_insert_with(|| styles.para_props(style));
-                let run = self.run.clone().or(base);
+                let run = styles.run_props(&self.run, base);
                 InlineSegment::Text {
                     text: text.clone(),
                     bold: run.flag(0),
@@ -1233,6 +1408,8 @@ impl BodyWalk {
                         None => p.data.style.as_deref().and_then(|s| style_level(styles, s)),
                     };
                     let fmt = styles.para_fmt(p.fmt, p.data.style.as_deref());
+                    p.data.align = fmt.align.unwrap_or_default();
+                    p.data.page_break_before = fmt.page_break.unwrap_or(false);
                     p.data.spacing =
                         Some(fmt.spacing).filter(|s| *s != ParagraphSpacing::default());
                     p.data.indent = Some(fmt.indent).filter(|i| *i != ParagraphIndent::default());
@@ -1459,21 +1636,11 @@ impl BodyWalk {
         }
         match local {
             "pStyle" if (parent, grand) == ("pPr", "p") => p.data.style = attr(e, "val"),
-            "jc" if (parent, grand) == ("pPr", "p") => {
-                p.data.align = match attr(e, "val").as_deref() {
-                    Some("center") => ParagraphAlign::Center,
-                    Some("right" | "end") => ParagraphAlign::Right,
-                    Some("both" | "distribute") => ParagraphAlign::Justify,
-                    _ => ParagraphAlign::Left,
-                };
-            }
             "outlineLvl" if (parent, grand) == ("pPr", "p") => {
                 p.outline = attr(e, "val").and_then(|v| v.parse().ok());
             }
-            "spacing" | "ind" if (parent, grand) == ("pPr", "p") => p.fmt.apply(local, e),
-            "pageBreakBefore" if (parent, grand) == ("pPr", "p") => {
-                p.data.page_break_before =
-                    attr(e, "val").is_none_or(|v| !matches!(v.as_str(), "0" | "false" | "off"));
+            "spacing" | "ind" | "jc" | "pageBreakBefore" if (parent, grand) == ("pPr", "p") => {
+                p.fmt.apply(local, e)
             }
             "numId" if (parent, grand) == ("numPr", "pPr") && up(3) == "p" => {
                 p.direct_num_id = attr(e, "val").and_then(|v| v.parse().ok());
@@ -1557,8 +1724,8 @@ impl BodyWalk {
                 }
             }
             "r" => p.run = RunProps::default(),
-            "rFonts" | "sz" | "color" | "b" | "i" | "u" | "strike" | "dstrike" | "highlight"
-            | "vertAlign"
+            "rStyle" | "rFonts" | "sz" | "color" | "b" | "i" | "u" | "strike" | "dstrike"
+            | "highlight" | "vertAlign"
                 if (parent, grand) == ("rPr", "r") =>
             {
                 p.run.apply(local, e)
