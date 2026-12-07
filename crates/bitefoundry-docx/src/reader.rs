@@ -72,6 +72,9 @@ pub(crate) fn load_document(
     let body_xml = &main_xml[bitefoundry_opc::strip_utf8_bom(main_xml.as_bytes()).1..];
     let sdts = crate::sdt::controls(body_xml, &main_part)?;
     let watermark = crate::watermark::read(&package, &sections)?;
+    let no_column_balance = crate::page_setup::parse_no_column_balance(&package, &main_part)?;
+    let (floating_anchors, textboxes) =
+        crate::floating::parse_floating_and_textboxes(&package, &main_part, &main_xml)?;
     let (mut headings, mut paragraph_count) = (Vec::new(), 0);
     visit(&blocks, &mut |p| {
         paragraph_count += 1;
@@ -115,6 +118,10 @@ pub(crate) fn load_document(
         fields,
         sdts,
         watermark,
+        no_column_balance,
+        column_breaks: body.column_breaks,
+        floating_anchors,
+        textboxes,
     })
 }
 
@@ -1260,6 +1267,8 @@ struct BodyWalk {
     revisions: Vec<RevisionItem>,
     range_anchor: HashMap<String, String>,
     ref_anchor: HashMap<String, String>,
+    /// each `<w:br w:type="column"/>`: paragraph path and the character offset of its line feed
+    column_breaks: Vec<(String, usize)>,
 }
 
 /// Parses block-level content (`<w:p>`, `<w:tbl>`) from a header (`"hdr"`), footer (`"ftr"`),
@@ -1816,7 +1825,14 @@ impl BodyWalk {
                     p.data.segments.push(InlineSegment::PageBreak);
                 }
             }
-            "br" | "cr" if parent == "r" => p.inline(InlineSegment::LineBreak, '\n'),
+            "br" | "cr" if parent == "r" => {
+                let column = local == "br" && attr(e, "type").as_deref() == Some("column");
+                if column && !p.deleted() && !p.suppress_field_result() {
+                    let at = p.data.text.chars().count();
+                    self.column_breaks.push((p.data.path.clone(), at));
+                }
+                p.inline(InlineSegment::LineBreak, '\n')
+            }
             "footnoteReference" | "endnoteReference" if parent == "r" => {
                 if !p.deleted() {
                     if let Some(id) = attr(e, "id").and_then(|v| v.parse::<i32>().ok()) {

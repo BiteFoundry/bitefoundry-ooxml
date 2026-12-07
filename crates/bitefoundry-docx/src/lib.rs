@@ -9,6 +9,7 @@ pub mod edit;
 pub mod export_rtf;
 pub mod fields;
 pub mod fill;
+pub mod floating;
 pub mod headers_footers;
 pub mod markdown;
 pub mod markdown_io;
@@ -45,16 +46,17 @@ pub use sanitize::{SanitizeOptions, SanitizeOutcome};
 pub use table_ops::{resolve_table_footprints, CellFootprint};
 pub use toc::{TocEntryInput, TocInfo};
 pub use types::{
-    BodyBlock, BorderSpec, CellBorders, CellVAlign, CommentItem, CompareOutcome, DiffEntry,
-    DiffKind, DocDiff, DocEdit, DocOutline, DocStats, DocTarget, DocumentProtection, DocxError,
-    EditOptions, EditOutcome, FillChange, FillOutcome, GetContent, HeaderFooterAction,
-    HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot, HeadingItem, InlineSegment, ListKind,
-    ListMarker, ListSpec, NoteItem, NoteKind, PageFieldKind, PageMargins, PageNumberStyle,
-    ParagraphAlign, ParagraphBorders, ParagraphData, ParagraphIndent, ParagraphSpacing, PropChange,
-    ProtectionKind, RevisionItem, RevisionKind, SdtControl, SdtKind, SdtLock, SdtOption, SdtValue,
-    SectionBreakType, SectionSetup, StyleSummary, StyledRunInput, TabAlign, TabLeader, TabStop,
-    TableCellData, TableCellResolvedStyle, TableCellStep, TableData, TableRowData, VMerge,
-    VertAlign, WatermarkAction, WatermarkSpec,
+    BodyBlock, BorderSpec, CellBorders, CellVAlign, ColumnSpec, CommentItem, CompareOutcome,
+    DiffEntry, DiffKind, DocDiff, DocEdit, DocOutline, DocStats, DocTarget, DocumentProtection,
+    DocxError, EditOptions, EditOutcome, FillChange, FillOutcome, FloatingAnchor, FloatingWrap,
+    GetContent, HeaderFooterAction, HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot,
+    HeadingItem, InlineSegment, ListKind, ListMarker, ListSpec, NoteItem, NoteKind, PageFieldKind,
+    PageMargins, PageNumberStyle, ParagraphAlign, ParagraphBorders, ParagraphData, ParagraphIndent,
+    ParagraphSpacing, PropChange, ProtectionKind, RevisionItem, RevisionKind, SdtControl, SdtKind,
+    SdtLock, SdtOption, SdtValue, SectionBreakType, SectionColumns, SectionSetup, StyleSummary,
+    StyledRunInput, TabAlign, TabLeader, TabStop, TableCellData, TableCellResolvedStyle,
+    TableCellStep, TableData, TableRowData, TextboxBranch, TextboxItem, VMerge, VertAlign,
+    WatermarkAction, WatermarkSpec, WrapSide,
 };
 
 use bitefoundry_opc::OpcPackage;
@@ -78,6 +80,10 @@ pub struct DocxDocument {
     pub(crate) fields: Vec<FieldItem>,
     pub(crate) sdts: Vec<SdtControl>,
     pub(crate) watermark: Option<WatermarkSpec>,
+    pub(crate) no_column_balance: bool,
+    pub(crate) column_breaks: Vec<(String, usize)>,
+    pub(crate) floating_anchors: Vec<FloatingAnchor>,
+    pub(crate) textboxes: Vec<TextboxItem>,
 }
 
 impl DocxDocument {
@@ -207,6 +213,44 @@ impl DocxDocument {
     /// The text watermark of the first header that has one; `None` when no header does.
     pub fn watermark(&self) -> Option<&WatermarkSpec> {
         self.watermark.as_ref()
+    }
+
+    /// Whether `<w:compat><w:noColumnBalance/>` is on in `word/settings.xml`: the columns of a
+    /// continuous section are then filled one after the other instead of being evened out.
+    pub fn no_column_balance(&self) -> bool {
+        self.no_column_balance
+    }
+
+    /// Every column break (`<w:br w:type="column"/>`) of the body and its tables, in document
+    /// order: the path of its paragraph and the character offset, in that paragraph's `text`,
+    /// of the line feed the break reads as.
+    pub fn column_breaks(&self) -> &[(String, usize)] {
+        &self.column_breaks
+    }
+
+    /// The offsets [`Self::column_breaks`] has for the paragraph at `path`.
+    pub fn paragraph_column_breaks(&self, path: &str) -> Vec<usize> {
+        let of_path = self.column_breaks.iter().filter(|b| b.0 == path);
+        of_path.map(|b| b.1).collect()
+    }
+
+    /// [`Self::paragraph_column_breaks`] under its other name.
+    pub fn column_break_offsets(&self, path: &str) -> Vec<usize> {
+        self.paragraph_column_breaks(path)
+    }
+
+    /// Every floating drawing (`<wp:anchor>`) of the main part, in document order, under a path
+    /// of its own (`/body/p[2]/anchor[1]`); of a drawing written twice in
+    /// `<mc:AlternateContent>` only the choice counts.
+    pub fn floating_anchors(&self) -> &[FloatingAnchor] {
+        &self.floating_anchors
+    }
+
+    /// Every text box of the main part, in document order, under a path of its own
+    /// (`/body/p[2]/txbx[1]`). One written as DrawingML and again as its VML fallback is one
+    /// item. [`DocEdit::SetTextboxText`] replaces the text of one.
+    pub fn textboxes(&self) -> &[TextboxItem] {
+        &self.textboxes
     }
 
     /// Formats a timestamp with a Word date picture; see [`fields::evaluate_date`].

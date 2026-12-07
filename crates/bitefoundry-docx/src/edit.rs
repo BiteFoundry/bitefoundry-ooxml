@@ -215,6 +215,22 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
             }
             return Ok(());
         }
+        DocEdit::SetSectionColumns { columns, .. } => {
+            if !(1..=12).contains(&columns.num) {
+                return invalid(format!("{} columns is not 1..=12", columns.num));
+            }
+            let listed = columns.cols.len() == usize::from(columns.num);
+            if !columns.equal_width && !(listed && columns.cols.iter().all(|c| c.width_twips > 0)) {
+                return invalid(format!(
+                    "columns of unequal width need {} cols, each wider than 0 twips",
+                    columns.num
+                ));
+            }
+            return Ok(());
+        }
+        DocEdit::SetTextboxText { paragraphs, .. } => {
+            return paragraphs.iter().try_for_each(|p| check_chars(p));
+        }
         DocEdit::SetHeaderFooter { action, .. } => match action {
             HeaderFooterAction::Set { text_runs, .. } => (text_runs, None),
             HeaderFooterAction::Clear | HeaderFooterAction::Inherit => return Ok(()),
@@ -2037,6 +2053,13 @@ impl Batch<'_> {
                 section_index,
                 action,
             } => crate::watermark::apply_set_watermark(self, xml, *section_index, action),
+            DocEdit::SetSectionColumns {
+                section_index,
+                columns,
+            } => crate::page_setup::apply_set_section_columns(self, xml, *section_index, columns),
+            DocEdit::SetTextboxText { target, paragraphs } => {
+                crate::floating::apply_set_textbox_text(self, xml, target, paragraphs)
+            }
         }
     }
 

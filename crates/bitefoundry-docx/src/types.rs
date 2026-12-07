@@ -807,6 +807,12 @@ pub struct SectionSetup {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub end_para_path: Option<String>,
+    /// Text columns (`<w:cols>`); a single column when the section has none.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "SectionColumns::is_default")
+    )]
+    pub columns: SectionColumns,
 }
 
 impl Default for SectionSetup {
@@ -824,8 +830,215 @@ impl Default for SectionSetup {
             header_refs: Vec::new(),
             footer_refs: Vec::new(),
             end_para_path: None,
+            columns: SectionColumns::default(),
         }
     }
+}
+
+/// One column of a section with columns of unequal width (<w:col>).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct ColumnSpec {
+    pub width_twips: u32,
+    /// Gap between this column and the next one.
+    pub space_twips: u32,
+}
+
+/// Text columns of a section (<w:cols>).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct SectionColumns {
+    pub num: u16,
+    /// Whether the columns share the width evenly; cols gives each width when they do not.
+    pub equal_width: bool,
+    /// Gap between columns of equal width.
+    pub space_twips: u32,
+    /// Whether a vertical line is drawn between columns.
+    pub sep: bool,
+    /// The <w:col> children, in order; they only take effect when equal_width is off.
+    pub cols: Vec<ColumnSpec>,
+}
+
+impl Default for SectionColumns {
+    fn default() -> Self {
+        Self {
+            num: 1,
+            equal_width: true,
+            space_twips: 720,
+            sep: false,
+            cols: Vec::new(),
+        }
+    }
+}
+
+impl SectionColumns {
+    /// Whether this is the single column a section without <w:cols> has.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// (width, gap after it) of every column across content_width_twips, the page width less
+    /// its left and right margins. The last column has no gap, and widths never add up to more
+    /// than the content width.
+    pub fn effective_column_widths_twips(&self, content_width_twips: u32) -> Vec<(u32, u32)> {
+        if self.equal_width || self.cols.is_empty() {
+            let n = u32::from(self.num.max(1));
+            let gaps = self
+                .space_twips
+                .saturating_mul(n - 1)
+                .min(content_width_twips);
+            let gap = gaps.checked_div(n - 1).unwrap_or(0);
+            let width = (content_width_twips - gaps) / n;
+            return (0..n)
+                .map(|i| (width, if i + 1 < n { gap } else { 0 }))
+                .collect();
+        }
+        let count = match usize::from(self.num) {
+            0 => self.cols.len(),
+            n => n.min(self.cols.len()),
+        };
+        let mut left = content_width_twips;
+        let mut out = Vec::with_capacity(count);
+        for (i, col) in self.cols[..count].iter().enumerate() {
+            let width = col.width_twips.min(left);
+            left -= width;
+            let gap = match i + 1 < count {
+                true => col.space_twips.min(left),
+                false => 0,
+            };
+            left -= gap;
+            out.push((width, gap));
+        }
+        out
+    }
+}
+
+/// Which side of a floating drawing text flows past (<wp:wrapSquare wrapText>).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum WrapSide {
+    #[default]
+    BothSides,
+    Left,
+    Right,
+    Largest,
+}
+
+/// How text flows around a floating drawing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum FloatingWrap {
+    /// <wp:wrapNone>: the drawing lies over or behind the text.
+    None,
+    /// <wp:wrapTopAndBottom>: no text beside the drawing.
+    TopAndBottom,
+    /// <wp:wrapSquare>: text flows around the bounding box.
+    Square { side: WrapSide },
+    /// Another wrap element by its local name (wrapTight, wrapThrough), kept as written.
+    Other(String),
+}
+
+/// A floating drawing (<w:drawing><wp:anchor>) of the main part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FloatingAnchor {
+    /// Path of the anchor, e.g. /body/p[2]/anchor[1].
+    pub target: String,
+    /// Path of the paragraph that holds it.
+    pub anchor_path: String,
+    /// 0-based <w:drawing> index in that paragraph as [InlineSegment::Image] and
+    /// [DocEdit::ResizeImage] count it; drawings inside <mc:AlternateContent> are not counted.
+    pub drawing_index: usize,
+    /// Whether the drawing lies behind the text.
+    pub behind_doc: bool,
+    /// What the horizontal position is relative to: column, margin, page, character, ...
+    pub relative_h: String,
+    pub pos_h_emu: i64,
+    /// left, center, right, inside or outside, when the position is an alignment.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub align_h: Option<String>,
+    /// What the vertical position is relative to: paragraph, margin, page, line, ...
+    pub relative_v: String,
+    pub pos_v_emu: i64,
+    /// top, center, bottom, inside or outside, when the position is an alignment.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub align_v: Option<String>,
+    pub width_emu: u64,
+    pub height_emu: u64,
+    /// Distance kept between the drawing and the text around it.
+    pub dist_t_emu: u64,
+    pub dist_b_emu: u64,
+    pub dist_l_emu: u64,
+    pub dist_r_emu: u64,
+    pub wrap: FloatingWrap,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub image_rel_id: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub image_part_path: Option<String>,
+    /// [TextboxItem::target] of the text box this anchor holds.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub textbox_target: Option<String>,
+}
+
+/// The markup a text box is read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum TextboxBranch {
+    /// DrawingML (<wps:txbx>), in <mc:Choice> or on its own.
+    Choice,
+    /// VML (<v:textbox>), in <mc:Fallback> or in a <w:pict> of its own.
+    Fallback,
+}
+
+/// A text box of the main part. One that is written twice, in <mc:Choice> and in
+/// <mc:Fallback>, is one item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TextboxItem {
+    /// Path of the text box, e.g. /body/p[2]/txbx[1].
+    pub target: String,
+    /// Path of the paragraph that holds it.
+    pub anchor_path: String,
+    /// Whether it is written as DrawingML.
+    pub has_choice: bool,
+    /// Whether it is written as VML.
+    pub has_fallback: bool,
+    /// The branch paragraphs is read from: the choice when there is one.
+    pub active_branch: TextboxBranch,
+    /// Visible text of each paragraph.
+    pub paragraphs: Vec<String>,
+    /// Fill color as 6-hex RGB.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub fill_color: Option<String>,
+    /// Outline color as 6-hex RGB.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub border_color: Option<String>,
 }
 
 /// Footnote vs endnote kind.
@@ -1540,6 +1753,23 @@ pub enum DocEdit {
         )]
         section_index: Option<usize>,
         action: WatermarkAction,
+    },
+    /// Sets the text columns of a section (`None`: the final one). `num` is 1 to 12; with
+    /// `equal_width` off, `cols` gives the width of each of the `num` columns.
+    SetSectionColumns {
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        section_index: Option<usize>,
+        columns: SectionColumns,
+    },
+    /// Replaces the text of the text box at `target` (`/body/p[2]/txbx[1]`) with `paragraphs`,
+    /// in its DrawingML and its VML copy alike. The new paragraphs take the paragraph and run
+    /// formatting of the first one there was; the shape around the text stays as written.
+    SetTextboxText {
+        target: String,
+        paragraphs: Vec<String>,
     },
 }
 
