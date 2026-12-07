@@ -7,11 +7,15 @@ pub mod comments;
 pub mod compare;
 pub mod edit;
 pub mod fill;
+pub mod headers_footers;
 pub mod markdown;
+pub mod notes;
 pub mod numbering;
+pub mod page_setup;
 pub mod reader;
 pub mod revisions;
 pub mod table_ops;
+pub mod table_styles;
 pub mod types;
 
 #[cfg(feature = "tui")]
@@ -22,10 +26,12 @@ pub use table_ops::{resolve_table_footprints, CellFootprint};
 pub use types::{
     BodyBlock, BorderSpec, CellBorders, CellVAlign, CommentItem, CompareOutcome, DiffEntry,
     DiffKind, DocDiff, DocEdit, DocOutline, DocStats, DocTarget, DocxError, EditOptions,
-    EditOutcome, FillChange, FillOutcome, GetContent, HeadingItem, InlineSegment, ListKind,
-    ListMarker, ListSpec, ParagraphAlign, ParagraphData, ParagraphIndent, ParagraphSpacing,
-    PropChange, RevisionItem, RevisionKind, StyledRunInput, TableCellData, TableCellStep,
-    TableData, TableRowData, VMerge, VertAlign,
+    EditOutcome, FillChange, FillOutcome, GetContent, HeaderFooterAction, HeaderFooterKind,
+    HeaderFooterRef, HeaderFooterSlot, HeadingItem, InlineSegment, ListKind, ListMarker, ListSpec,
+    NoteItem, NoteKind, PageFieldKind, PageMargins, PageNumberStyle, ParagraphAlign, ParagraphData,
+    ParagraphIndent, ParagraphSpacing, PropChange, RevisionItem, RevisionKind, SectionBreakType,
+    SectionSetup, StyledRunInput, TableCellData, TableCellResolvedStyle, TableCellStep, TableData,
+    TableRowData, VMerge, VertAlign,
 };
 
 use bitefoundry_opc::OpcPackage;
@@ -41,6 +47,9 @@ pub struct DocxDocument {
     pub(crate) blocks: Vec<BodyBlock>,
     pub(crate) revisions: Vec<RevisionItem>,
     pub(crate) comments: Vec<CommentItem>,
+    pub(crate) sections: Vec<SectionSetup>,
+    pub(crate) even_and_odd_headers: bool,
+    pub(crate) notes: Vec<NoteItem>,
 }
 
 impl DocxDocument {
@@ -113,6 +122,28 @@ impl DocxDocument {
     /// All comments discovered in the document's comments part, with body anchors resolved.
     pub fn comments(&self) -> &[CommentItem] {
         &self.comments
+    }
+
+    /// Document sections in document order (always at least one section).
+    pub fn sections(&self) -> &[SectionSetup] {
+        &self.sections
+    }
+
+    /// Effective page setup of the final document section.
+    pub fn page_setup(&self) -> &SectionSetup {
+        self.sections
+            .last()
+            .expect("DocxDocument always contains at least one section")
+    }
+
+    /// Whether `<w:evenAndOddHeaders/>` is enabled in `word/settings.xml`.
+    pub fn even_and_odd_headers(&self) -> bool {
+        self.even_and_odd_headers
+    }
+
+    /// All user footnotes and endnotes with reference-order display labels.
+    pub fn notes(&self) -> &[NoteItem] {
+        &self.notes
     }
 
     /// Replaces `{{key}}` placeholders across plain split `<w:r>` runs inside body and table-cell

@@ -13,14 +13,14 @@ use crate::reader::{
     RunProps, Styles, Tracker, HIGHLIGHTS,
 };
 use crate::types::{
-    DocEdit, DocTarget, DocxError, EditOptions, EditOutcome, ParagraphAlign, ParagraphIndent,
-    ParagraphSpacing, StyledRunInput, VertAlign,
+    DocEdit, DocTarget, DocxError, EditOptions, EditOutcome, HeaderFooterAction, ParagraphAlign,
+    ParagraphIndent, ParagraphSpacing, PropChange, StyledRunInput, VertAlign,
 };
 use crate::DocxDocument;
 use bitefoundry_opc::{
     add_external_relationship, add_relationship, ensure_content_type_default,
-    ensure_content_type_override, parse_relationships, rels_path_for, strip_utf8_bom,
-    xml_escape_text, ContentTypeUpdate, OpcPackage, PackagePatch,
+    ensure_content_type_override, parse_relationships, rels_path_for, resolve_rel_target,
+    strip_utf8_bom, xml_escape_text, ContentTypeUpdate, OpcPackage, PackagePatch,
 };
 use quick_xml::escape::escape;
 use quick_xml::events::{BytesStart, Event};
@@ -148,9 +148,46 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
         DocEdit::InsertImage { alt_name, .. } => {
             return check_chars(alt_name.as_deref().unwrap_or(""));
         }
-        DocEdit::AddComment { text, .. } | DocEdit::ReplyComment { text, .. } => {
+        DocEdit::AddComment { text, .. }
+        | DocEdit::ReplyComment { text, .. }
+        | DocEdit::AddNote { text, .. }
+        | DocEdit::EditNote { text, .. } => {
             return check_chars(text);
         }
+        DocEdit::ResizeImage {
+            width_emu,
+            height_emu,
+            ..
+        } => {
+            if *width_emu == 0
+                || *height_emu == 0
+                || *width_emu > i64::MAX as u64
+                || *height_emu > i64::MAX as u64
+            {
+                return invalid(format!(
+                    "image dimensions ({width_emu} x {height_emu} EMU) must be positive and representable"
+                ));
+            }
+            return Ok(());
+        }
+        DocEdit::SetPageSetup {
+            width_twips,
+            height_twips,
+            page_num_fmt,
+            ..
+        } => {
+            if *width_twips == Some(0) || *height_twips == Some(0) {
+                return invalid("page width and height must be > 0 twips".into());
+            }
+            if let PropChange::Set(fmt) = page_num_fmt {
+                check_chars(fmt)?;
+            }
+            return Ok(());
+        }
+        DocEdit::SetHeaderFooter { action, .. } => match action {
+            HeaderFooterAction::Set { text_runs, .. } => (text_runs, None),
+            HeaderFooterAction::Clear | HeaderFooterAction::Inherit => return Ok(()),
+        },
         _ => return Ok(()),
     };
     if let Some(n) = level.filter(|n| !(1..=9).contains(n)) {
@@ -909,7 +946,7 @@ fn build_ppr_sets(
     sets
 }
 
-fn jc(align: ParagraphAlign) -> String {
+pub(crate) fn jc(align: ParagraphAlign) -> String {
     let val = match align {
         ParagraphAlign::Left => "left",
         ParagraphAlign::Center => "center",
@@ -932,7 +969,7 @@ fn ppr_child<const N: usize>(name: &str, attrs: [(&str, Option<String>); N]) -> 
 
 /// `<w:r>` holding `text` in `<w:t>` / `<w:delText>` pieces, with `\n` as `<w:br/>` and `\t` as
 /// `<w:tab/>`.
-fn run_xml(rpr: &str, text: &str, tag: &str) -> String {
+pub(crate) fn run_xml(rpr: &str, text: &str, tag: &str) -> String {
     let mut out = format!("<w:r>{rpr}");
     for piece in text.split_inclusive(['\n', '\t']) {
         let plain = piece.trim_end_matches(['\n', '\t']);
@@ -953,7 +990,7 @@ fn run_xml(rpr: &str, text: &str, tag: &str) -> String {
 
 /// The `<w:rPr>` that makes a run look like `run` in a paragraph whose style gives `base`: only
 /// what differs from `base` is written, in schema order.
-fn gen_rpr(run: &StyledRunInput, base: &RunProps) -> String {
+pub(crate) fn gen_rpr(run: &StyledRunInput, base: &RunProps) -> String {
     let mut out = String::new();
     let toggle = |out: &mut String, i: usize, on: bool, name: &str, yes: &str, no: &str| {
         if on != base.flag(i) {
@@ -1237,6 +1274,48 @@ impl Batch<'_> {
         } else {
             self.patch.added.insert(part, bytes);
         }
+    }
+
+    /// Loads (or creates and wires up) the document's `word/settings.xml` part through the batch's
+    /// single staging authority, preserving any existing UTF-8 BOM.
+    pub(crate) fn ensure_settings_part(&mut self) -> Result<StagedXml, DocxError> {
+        const SETTINGS_REL: &str =
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings";
+        const SETTINGS_CT: &str =
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml";
+        const EMPTY_SETTINGS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"></w:settings>"#;
+
+        let rels_part = rels_path_for(self.part);
+        let rels = match self.read_part_pending(&rels_part)? {
+            Some(bytes) => parse_relationships(&rels_part, &bytes)?,
+            None => Vec::new(),
+        };
+        let existing_rel = rels.iter().find(|r| {
+            let external = r
+                .target_mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("External"));
+            !external && r.rel_type.ends_with("/settings")
+        });
+        let (part, target) = match existing_rel {
+            Some(r) => (resolve_rel_target(self.part, &r.target)?, r.target.clone()),
+            None => (
+                format!("{}settings.xml", self.part_dir()),
+                "settings.xml".to_string(),
+            ),
+        };
+        let (bom, xml) = match self.read_part_pending(&part)? {
+            Some(raw) => {
+                let (body, bom_len) = strip_utf8_bom(&raw);
+                let xml = String::from_utf8(body.to_vec()).map_err(|e| xml_err(&part, e))?;
+                (raw[..bom_len].to_vec(), xml)
+            }
+            None => (Vec::new(), EMPTY_SETTINGS.to_string()),
+        };
+        self.ensure_rel(SETTINGS_REL, &target, false)?;
+        let part_name = format!("/{}", part.trim_start_matches('/'));
+        self.ensure_override(&part_name, SETTINGS_CT)?;
+        Ok(StagedXml { part, bom, xml })
     }
 
     /// Allocates a fresh `rIdN` on the main part's `.rels` for `(rel_type, target, external)`.
@@ -1802,6 +1881,86 @@ impl Batch<'_> {
                 crate::comments::apply_resolve_comment(self, xml, id, *resolved)
             }
             DocEdit::DeleteComment { id } => crate::comments::apply_delete_comment(self, xml, id),
+            DocEdit::ResizeImage {
+                path,
+                drawing_index,
+                width_emu,
+                height_emu,
+            } => {
+                let path = canonical(path)?;
+                let found = scan(xml, self.part, Some(&path))?;
+                found.index(&path)?;
+                let para = found.para.ok_or(DocxError::TargetNotFound(path.clone()))?;
+                let Some(drawing) = para.drawings.get(*drawing_index) else {
+                    return invalid(format!(
+                        "{path}: drawing {drawing_index} of {} does not exist",
+                        para.drawings.len()
+                    ));
+                };
+                let patched =
+                    resize_drawing_xml(&xml[drawing.clone()], self.part, *width_emu, *height_emu)?;
+                Ok(splice(xml, vec![(drawing.clone(), patched)]))
+            }
+            DocEdit::SetPageSetup {
+                section_index,
+                width_twips,
+                height_twips,
+                landscape,
+                margin_top_twips,
+                margin_bottom_twips,
+                margin_left_twips,
+                margin_right_twips,
+                margin_header_twips,
+                margin_footer_twips,
+                margin_gutter_twips,
+                different_first_page,
+                page_num_start,
+                page_num_fmt,
+            } => crate::page_setup::apply_set_page_setup(
+                self,
+                xml,
+                crate::page_setup::SetPageSetupArgs {
+                    section_index: *section_index,
+                    width_twips: *width_twips,
+                    height_twips: *height_twips,
+                    landscape: *landscape,
+                    margin_top_twips: *margin_top_twips,
+                    margin_bottom_twips: *margin_bottom_twips,
+                    margin_left_twips: *margin_left_twips,
+                    margin_right_twips: *margin_right_twips,
+                    margin_header_twips: *margin_header_twips,
+                    margin_footer_twips: *margin_footer_twips,
+                    margin_gutter_twips: *margin_gutter_twips,
+                    different_first_page: *different_first_page,
+                    page_num_start,
+                    page_num_fmt,
+                },
+            ),
+            DocEdit::SetHeaderFooter {
+                section_index,
+                kind,
+                slot,
+                action,
+            } => crate::headers_footers::apply_set_header_footer(
+                self,
+                xml,
+                *section_index,
+                *kind,
+                *slot,
+                action,
+            ),
+            DocEdit::AddNote {
+                kind,
+                path,
+                at_char,
+                text,
+            } => crate::notes::apply_add_note(self, xml, *kind, path, *at_char, text),
+            DocEdit::EditNote { kind, id, text } => {
+                crate::notes::apply_edit_note(self, xml, *kind, *id, text)
+            }
+            DocEdit::DeleteNote { kind, id } => {
+                crate::notes::apply_delete_note(self, xml, *kind, *id)
+            }
         }
     }
 
@@ -2346,11 +2505,132 @@ fn cell_xml(tcpr: &str, text: &str) -> String {
 
 // ---- images ----
 
-const CONTENT_TYPES: &str = "[Content_Types].xml";
+pub(crate) const CONTENT_TYPES: &str = "[Content_Types].xml";
 const RELS_TYPE: &str = "application/vnd.openxmlformats-package.relationships+xml";
 const EMPTY_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#;
-const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+pub(crate) const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const DML: &str = "http://schemas.openxmlformats.org/drawingml/2006";
+
+/// A BOM-preserving staged XML part (e.g. `word/settings.xml`) edited through [`Batch`].
+pub(crate) struct StagedXml {
+    pub(crate) part: String,
+    pub(crate) bom: Vec<u8>,
+    pub(crate) xml: String,
+}
+
+impl StagedXml {
+    pub(crate) fn save(self, batch: &mut Batch<'_>) {
+        let mut bytes = self.bom;
+        bytes.extend_from_slice(self.xml.as_bytes());
+        batch.stage_part(self.part, bytes);
+    }
+}
+
+/// Surgically updates `<wp:extent>` (under `inline`/`anchor`) and `<pic:spPr><a:xfrm><a:ext>`
+/// inside a single `<w:drawing>` slice without touching unrelated `<a:ext>` elements.
+fn resize_drawing_xml(raw: &str, part: &str, cx: u64, cy: u64) -> Result<String, DocxError> {
+    let mut reader = xml_reader(raw);
+    let mut stack: Vec<String> = Vec::new();
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    loop {
+        let start = reader.buffer_position() as usize;
+        let (_, event) = next(&mut reader, part)?;
+        let end = reader.buffer_position() as usize;
+        match &event {
+            Event::Start(e) | Event::Empty(e) => {
+                let empty = matches!(event, Event::Empty(_));
+                let local = e.local_name().as_ref().to_string();
+                let parent = stack.last().map(String::as_str);
+                let grand = stack.len().checked_sub(2).map(|i| stack[i].as_str());
+                let is_wp_extent = local == "extent" && matches!(parent, Some("inline" | "anchor"));
+                let is_pic_ext = local == "ext" && parent == Some("xfrm") && grand == Some("spPr");
+                if is_wp_extent || is_pic_ext {
+                    edits.push((start..end, patch_cx_cy(&raw[start..end], cx, cy)));
+                }
+                if !empty {
+                    stack.push(local);
+                }
+            }
+            Event::End(_) => {
+                stack.pop();
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if edits.is_empty() {
+        return invalid("drawing contains no resizable extent element".into());
+    }
+    Ok(splice(raw, edits))
+}
+
+/// Replaces `cx` and `cy` attribute values on an XML start/empty tag while preserving its prefix
+/// and any other attributes.
+fn patch_cx_cy(tag: &str, cx: u64, cy: u64) -> String {
+    let mut out = replace_xml_attr(tag, "cx", &cx.to_string());
+    out = replace_xml_attr(&out, "cy", &cy.to_string());
+    out
+}
+
+fn replace_xml_attr(tag: &str, name: &str, val: &str) -> String {
+    let bytes = tag.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Advance to whitespace preceding an attribute name
+        if bytes[i].is_ascii_whitespace() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let name_start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'='
+                && bytes[i] != b'>'
+                && bytes[i] != b'/'
+            {
+                i += 1;
+            }
+            let attr_name = &tag[name_start..i];
+            let local = attr_name.rsplit_once(':').map_or(attr_name, |(_, l)| l);
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let quote = bytes[j];
+                    let val_start = j + 1;
+                    let mut val_end = val_start;
+                    while val_end < bytes.len() && bytes[val_end] != quote {
+                        val_end += 1;
+                    }
+                    if val_end < bytes.len() {
+                        if local == name {
+                            let mut patched = String::with_capacity(tag.len() + val.len());
+                            patched.push_str(&tag[..val_start]);
+                            patched.push_str(val);
+                            patched.push_str(&tag[val_end..]);
+                            return patched;
+                        }
+                        i = val_end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    let close = if tag.ends_with("/>") {
+        tag.len() - 2
+    } else {
+        tag.len().saturating_sub(1)
+    };
+    format!(r#"{} {name}="{val}"{}"#, &tag[..close], &tag[close..])
+}
 const EMU_PER_PX: u64 = 9525;
 /// Widest picture placed at its natural size (6.25 in).
 const MAX_NATURAL_EMU: u64 = 5_715_000;

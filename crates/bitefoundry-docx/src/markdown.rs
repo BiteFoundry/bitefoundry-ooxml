@@ -1,8 +1,8 @@
 //! Compact, agent-friendly annotated Markdown rendering for any [`DocTarget`].
 
 use crate::types::{
-    BodyBlock, CommentItem, DocTarget, DocxError, GetContent, InlineSegment, ParagraphData,
-    TableData, VertAlign,
+    BodyBlock, CommentItem, DocTarget, DocxError, GetContent, InlineSegment, NoteKind,
+    PageFieldKind, ParagraphData, TableData, VertAlign,
 };
 use crate::DocxDocument;
 
@@ -13,17 +13,39 @@ use crate::DocxDocument;
 /// (split on `<br>`) of the table anchored `<!-- T -->` is `T/tr[R]/tc[C]/p[P]`.
 pub fn to_annotated_markdown(doc: &DocxDocument, target: &DocTarget) -> Result<String, DocxError> {
     let mut ids = Vec::new();
+    let mut note_refs = Vec::new();
     let mut out = match doc.get(target)? {
-        GetContent::Body { blocks } => render_blocks(&blocks, &mut ids),
-        GetContent::Paragraph(p) => paragraph(&p, false, &mut ids),
-        GetContent::Table(t) => table(&t, &mut ids),
+        GetContent::Body { blocks } => render_blocks(&blocks, &mut ids, &mut note_refs),
+        GetContent::Paragraph(p) => paragraph(&p, false, &mut ids, &mut note_refs),
+        GetContent::Table(t) => table(&t, &mut ids, &mut note_refs),
         GetContent::Cell(c) => {
-            let body = render_blocks(&c.blocks, &mut ids);
+            let body = render_blocks(&c.blocks, &mut ids, &mut note_refs);
             format!("<!-- {} -->\n\n{body}", c.path)
                 .trim_end()
                 .to_string()
         }
     };
+    let mut footnotes_out = String::new();
+    let mut endnotes_out = String::new();
+    for note in doc.notes() {
+        if note_refs.contains(&(note.kind, note.id)) {
+            let label = note_label(note.kind, &note.display_mark);
+            let body = note.text.replace('\n', " ");
+            let dst = match note.kind {
+                NoteKind::Footnote => &mut footnotes_out,
+                NoteKind::Endnote => &mut endnotes_out,
+            };
+            dst.push_str(&format!("\n[^{label}]: {body}"));
+        }
+    }
+    if !footnotes_out.is_empty() {
+        out.push_str("\n\n## Footnotes");
+        out.push_str(&footnotes_out);
+    }
+    if !endnotes_out.is_empty() {
+        out.push_str("\n\n## Endnotes");
+        out.push_str(&endnotes_out);
+    }
     let comments = doc.comments();
     let cited = |id: &String| ids.contains(id);
     let mut notes = String::new();
@@ -37,6 +59,14 @@ pub fn to_annotated_markdown(doc: &DocxDocument, target: &DocTarget) -> Result<S
         out.push_str(&notes);
     }
     Ok(out)
+}
+
+fn note_label(kind: NoteKind, display_mark: &str) -> String {
+    let prefix = match kind {
+        NoteKind::Footnote => "fn",
+        NoteKind::Endnote => "en",
+    };
+    format!("{prefix}{display_mark}")
 }
 
 /// One `[^c{id}]: {author}: {text}` line, then its replies indented beneath it.
@@ -56,24 +86,28 @@ fn footnote(all: &[CommentItem], c: &CommentItem, depth: usize, out: &mut String
     }
 }
 
-fn render_blocks(blocks: &[BodyBlock], ids: &mut Vec<String>) -> String {
+fn render_blocks(
+    blocks: &[BodyBlock],
+    ids: &mut Vec<String>,
+    note_refs: &mut Vec<(NoteKind, i32)>,
+) -> String {
     let mut out = Vec::new();
     for block in blocks {
         out.push(match block {
-            BodyBlock::Paragraph(p) => paragraph(p, false, ids),
-            BodyBlock::Table(t) => table(t, ids),
+            BodyBlock::Paragraph(p) => paragraph(p, false, ids, note_refs),
+            BodyBlock::Table(t) => table(t, ids, note_refs),
         });
     }
     out.join("\n\n")
 }
 
-fn table(t: &TableData, ids: &mut Vec<String>) -> String {
+fn table(t: &TableData, ids: &mut Vec<String>, note_refs: &mut Vec<(NoteKind, i32)>) -> String {
     let mut out = format!("<!-- {} -->", t.path);
     for (i, row) in t.rows.iter().enumerate() {
         out.push_str("\n|");
         for cell in &row.cells {
             let mut parts = Vec::new();
-            cell_parts(&cell.blocks, ids, &mut parts);
+            cell_parts(&cell.blocks, ids, note_refs, &mut parts);
             out.push_str(&format!(" {} |", parts.join("<br>")));
         }
         if i == 0 {
@@ -86,21 +120,31 @@ fn table(t: &TableData, ids: &mut Vec<String>) -> String {
 
 /// A pipe-table cell's content, one entry per paragraph; a nested table is flattened to its
 /// anchor followed by its cells' paragraphs.
-fn cell_parts(blocks: &[BodyBlock], ids: &mut Vec<String>, parts: &mut Vec<String>) {
+fn cell_parts(
+    blocks: &[BodyBlock],
+    ids: &mut Vec<String>,
+    note_refs: &mut Vec<(NoteKind, i32)>,
+    parts: &mut Vec<String>,
+) {
     for block in blocks {
         match block {
-            BodyBlock::Paragraph(p) => parts.push(paragraph(p, true, ids)),
+            BodyBlock::Paragraph(p) => parts.push(paragraph(p, true, ids, note_refs)),
             BodyBlock::Table(t) => {
                 parts.push(format!("<!-- {} -->", t.path));
                 for cell in t.rows.iter().flat_map(|r| &r.cells) {
-                    cell_parts(&cell.blocks, ids, parts);
+                    cell_parts(&cell.blocks, ids, note_refs, parts);
                 }
             }
         }
     }
 }
 
-fn paragraph(p: &ParagraphData, in_table: bool, ids: &mut Vec<String>) -> String {
+fn paragraph(
+    p: &ParagraphData,
+    in_table: bool,
+    ids: &mut Vec<String>,
+    note_refs: &mut Vec<(NoteKind, i32)>,
+) -> String {
     let mut prefix = String::new();
     if !in_table && p.page_break_before {
         prefix.push_str("---\n");
@@ -118,7 +162,7 @@ fn paragraph(p: &ParagraphData, in_table: bool, ids: &mut Vec<String>) -> String
         Some(_) => prefix.push_str("- "),
         None => {}
     }
-    let mut body = inline(&p.segments, in_table);
+    let mut body = inline(&p.segments, in_table, note_refs);
     for id in &p.comment_ids {
         body.push_str(&format!(" [^c{id}]"));
         ids.push(id.clone());
@@ -152,7 +196,11 @@ fn style(seg: &InlineSegment) -> Option<Style<'_>> {
     }
 }
 
-fn inline(segments: &[InlineSegment], in_table: bool) -> String {
+fn inline(
+    segments: &[InlineSegment],
+    in_table: bool,
+    note_refs: &mut Vec<(NoteKind, i32)>,
+) -> String {
     let esc = |text: &str| escape(text, in_table);
     let change = |sign: char, author: &Option<String>, text: &str| match author {
         Some(a) => format!("[{sign}{}: {}]", esc(a), esc(text)),
@@ -208,6 +256,24 @@ fn inline(segments: &[InlineSegment], in_table: bool) -> String {
             InlineSegment::Tab => out.push_str(if in_table { " " } else { "    " }),
             InlineSegment::LineBreak => out.push_str(if in_table { "<br>" } else { "  \n" }),
             InlineSegment::PageBreak => out.push_str(if in_table { "<br>" } else { "\n---\n" }),
+            InlineSegment::PageField { field } => {
+                let tag = match field {
+                    PageFieldKind::Page => "{PAGE}",
+                    PageFieldKind::NumPages => "{NUMPAGES}",
+                    PageFieldKind::SectionPages => "{SECTIONPAGES}",
+                };
+                out.push_str(tag);
+            }
+            InlineSegment::NoteRef {
+                note_kind,
+                id,
+                display_mark,
+            } => {
+                if !note_refs.contains(&(*note_kind, *id)) {
+                    note_refs.push((*note_kind, *id));
+                }
+                out.push_str(&format!("[^{}]", note_label(*note_kind, display_mark)));
+            }
             InlineSegment::Text { .. } => {}
         }
     }

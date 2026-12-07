@@ -633,6 +633,26 @@ fn place(
     Ok(edits)
 }
 
+/// Splices `markers` right before Unicode scalar offset `at` (`None` = paragraph end) inside the
+/// paragraph at `span`, cutting an enclosing `<w:r>` / `<w:t>` cleanly when `at` falls inside it.
+pub(crate) fn splice_at_char(
+    xml: &str,
+    part: &str,
+    span: &Range<usize>,
+    at: Option<usize>,
+    markers: &str,
+) -> Result<Vec<(Range<usize>, String)>, DocxError> {
+    let para = para_chars(xml, part, span)?;
+    let idx = at.unwrap_or(para.0.len());
+    if idx > para.0.len() {
+        return invalid(format!(
+            "character offset {idx} is outside paragraph text (len {})",
+            para.0.len()
+        ));
+    }
+    place(xml, span, &para, idx, markers)
+}
+
 pub(crate) fn apply_add_comment(
     batch: &mut Batch<'_>,
     xml: &str,

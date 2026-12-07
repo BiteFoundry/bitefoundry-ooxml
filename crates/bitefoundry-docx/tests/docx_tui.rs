@@ -84,9 +84,11 @@ fn table(path: &str, rows: Vec<Vec<Vec<BodyBlock>>>) -> BodyBlock {
                         shading: None,
                         v_align: None,
                         borders: None,
+                        resolved_style: None,
                     })
                     .collect(),
                 grid_before: 0,
+                tbl_header: false,
             })
             .collect(),
         grid_cols_dxa: Vec::new(),
