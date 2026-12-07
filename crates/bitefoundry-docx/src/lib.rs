@@ -15,6 +15,7 @@ pub mod page_setup;
 pub mod protection;
 pub mod reader;
 pub mod revisions;
+mod sanitize;
 pub mod table_ops;
 pub mod table_styles;
 mod template;
@@ -24,6 +25,7 @@ pub mod types;
 pub mod tui;
 
 pub use bitefoundry_opc::OpcConfig;
+pub use sanitize::{SanitizeOptions, SanitizeOutcome};
 pub use table_ops::{resolve_table_footprints, CellFootprint};
 pub use types::{
     BodyBlock, BorderSpec, CellBorders, CellVAlign, CommentItem, CompareOutcome, DiffEntry,
@@ -236,6 +238,27 @@ impl DocxDocument {
         opts: &EditOptions,
     ) -> Result<(), DocxError> {
         template::instantiate_save(self, dst.as_ref(), opts)
+    }
+
+    /// A sanitized copy as bytes: document properties, comments, hidden text and revision save
+    /// ids removed and every tracked change accepted, as `opts` asks. Refuses a signed document
+    /// unless `opts.strip_signatures`, a protected one unless `opts.force_unprotect` or the
+    /// protection allows everything asked for, and a document with a revision it cannot accept.
+    pub fn sanitize_bytes(
+        &self,
+        opts: &SanitizeOptions,
+    ) -> Result<(Vec<u8>, SanitizeOutcome), DocxError> {
+        sanitize::sanitize_bytes(self, opts)
+    }
+
+    /// [`Self::sanitize_bytes`] written atomically to `dst`, which must not be the file this
+    /// document was opened from. On any failure `dst` is left untouched.
+    pub fn sanitize_save(
+        &self,
+        dst: impl AsRef<Path>,
+        opts: &SanitizeOptions,
+    ) -> Result<SanitizeOutcome, DocxError> {
+        sanitize::sanitize_save(self, dst.as_ref(), opts)
     }
 
     /// Renders `target` (`/body`, `/body/p[N]`, `/body/tbl[T]`, ...) as compact agent-friendly
