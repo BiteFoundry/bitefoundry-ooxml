@@ -68,6 +68,10 @@ pub(crate) fn load_document(
     let fields = crate::fields::parse_document_fields(&package, &main_part, &main_xml, &sections)?;
     let notes = crate::notes::load_notes(&package, &main_part, &styles, &mut blocks)?;
     let default_tab_stop = crate::para_box::default_tab_stop(&package, &main_part)?;
+    // quick-xml drops a leading BOM silently; controls are read from the text after it
+    let body_xml = &main_xml[bitefoundry_opc::strip_utf8_bom(main_xml.as_bytes()).1..];
+    let sdts = crate::sdt::controls(body_xml, &main_part)?;
+    let watermark = crate::watermark::read(&package, &sections)?;
     let (mut headings, mut paragraph_count) = (Vec::new(), 0);
     visit(&blocks, &mut |p| {
         paragraph_count += 1;
@@ -109,6 +113,8 @@ pub(crate) fn load_document(
         notes,
         styles: styles.summaries(),
         fields,
+        sdts,
+        watermark,
     })
 }
 

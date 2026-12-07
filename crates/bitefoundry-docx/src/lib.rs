@@ -21,6 +21,7 @@ pub mod protection;
 pub mod reader;
 pub mod revisions;
 mod sanitize;
+pub mod sdt;
 mod styles_edit;
 pub mod table_ops;
 pub mod table_styles;
@@ -28,6 +29,7 @@ mod template;
 mod theme;
 pub mod toc;
 pub mod types;
+pub mod watermark;
 
 #[cfg(feature = "tui")]
 pub mod tui;
@@ -49,9 +51,10 @@ pub use types::{
     HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot, HeadingItem, InlineSegment, ListKind,
     ListMarker, ListSpec, NoteItem, NoteKind, PageFieldKind, PageMargins, PageNumberStyle,
     ParagraphAlign, ParagraphBorders, ParagraphData, ParagraphIndent, ParagraphSpacing, PropChange,
-    ProtectionKind, RevisionItem, RevisionKind, SectionBreakType, SectionSetup, StyleSummary,
-    StyledRunInput, TabAlign, TabLeader, TabStop, TableCellData, TableCellResolvedStyle,
-    TableCellStep, TableData, TableRowData, VMerge, VertAlign,
+    ProtectionKind, RevisionItem, RevisionKind, SdtControl, SdtKind, SdtLock, SdtOption, SdtValue,
+    SectionBreakType, SectionSetup, StyleSummary, StyledRunInput, TabAlign, TabLeader, TabStop,
+    TableCellData, TableCellResolvedStyle, TableCellStep, TableData, TableRowData, VMerge,
+    VertAlign, WatermarkAction, WatermarkSpec,
 };
 
 use bitefoundry_opc::OpcPackage;
@@ -73,6 +76,8 @@ pub struct DocxDocument {
     pub(crate) notes: Vec<NoteItem>,
     pub(crate) styles: Vec<StyleSummary>,
     pub(crate) fields: Vec<FieldItem>,
+    pub(crate) sdts: Vec<SdtControl>,
+    pub(crate) watermark: Option<WatermarkSpec>,
 }
 
 impl DocxDocument {
@@ -190,6 +195,18 @@ impl DocxDocument {
     /// refer to: simple and complex, nested and spanning paragraphs, in document order.
     pub fn fields(&self) -> &[FieldItem] {
         &self.fields
+    }
+
+    /// Every content control (`<w:sdt>`) of the main part, in document order, each under a path
+    /// of its own (`/body/sdt[1]`, `/body/p[2]/sdt[1]`); paragraph and table paths do not count
+    /// them. [`DocEdit::SetSdtValue`] sets the value of one.
+    pub fn sdts(&self) -> &[SdtControl] {
+        &self.sdts
+    }
+
+    /// The text watermark of the first header that has one; `None` when no header does.
+    pub fn watermark(&self) -> Option<&WatermarkSpec> {
+        self.watermark.as_ref()
     }
 
     /// Formats a timestamp with a Word date picture; see [`fields::evaluate_date`].

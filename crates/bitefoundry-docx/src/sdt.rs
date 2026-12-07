@@ -1,0 +1,709 @@
+//! Content controls (`<w:sdt>`) of the main part: reading them and setting their value.
+//!
+//! A control never takes part in paragraph or table addressing. `/body/p[N]` and `/body/tbl[T]`
+//! count direct children only, exactly as before, and each control gets a path of its own under
+//! the nearest addressable ancestor: `/body/sdt[1]` (block level), `/body/p[2]/sdt[1]` (inside a
+//! paragraph), `/body/tbl[1]/tr[1]/tc[1]/sdt[1]` (inside a cell), `/body/tbl[1]/sdt[1]` (around
+//! rows), `/body/tbl[1]/tr[1]/sdt[1]` (around cells) and `/body/sdt[1]/sdt[1]` (nested).
+//!
+//! Setting a value rewrites the control's state in `<w:sdtPr>` and the text of its first text
+//! run; the run's `<w:rPr>`, the paragraph and everything outside the control stay as written.
+
+use crate::edit::{check_chars, invalid, replace_xml_attr, splice, Batch};
+use crate::fields::{esc_attr, evaluate_date, run_xml};
+use crate::page_setup::{children, on, Kid};
+use crate::reader::{decode_ref, is_opaque, next, xml_err, xml_reader, Mark, Ns, Tracker};
+use crate::types::{DocxError, SdtControl, SdtKind, SdtLock, SdtOption, SdtValue};
+use quick_xml::events::Event;
+use std::ops::Range;
+
+/// What a control's `<w:sdtContent>` may hold, from where the control stands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Level {
+    /// among paragraphs and tables
+    Block,
+    /// among the runs of a paragraph
+    Inline,
+    /// around table rows or cells
+    Other,
+}
+
+/// A run inside a control's content.
+#[derive(Clone)]
+struct Run {
+    range: Range<usize>,
+    /// end of the run's start tag
+    open_end: usize,
+    rpr: Option<Range<usize>>,
+    has_text: bool,
+}
+
+/// One `<w:sdt>` with the source ranges an edit needs.
+pub(crate) struct RawSdt {
+    pub(crate) control: SdtControl,
+    range: Range<usize>,
+    pr: Option<Range<usize>>,
+    content: Option<Range<usize>>,
+    runs: Vec<Run>,
+    level: Level,
+    /// a `<w:comboBox>`, which also takes text that is not on its list
+    combo: bool,
+}
+
+/// An addressable ancestor: the body, a paragraph, table, row, cell or control.
+struct Frame {
+    path: String,
+    depth: usize,
+    sdts: usize,
+    rows: usize,
+}
+
+struct Open {
+    raw: RawSdt,
+    depth: usize,
+    /// how many opaque containers were open around the control
+    opaque: usize,
+    in_content: bool,
+    seen_para: bool,
+}
+
+impl Open {
+    /// Whether content at opaque level opaque is this control's own visible content.
+    fn takes(&self, opaque: usize) -> bool {
+        self.in_content && self.opaque == opaque
+    }
+}
+
+/// The element whose end tag finishes something.
+#[derive(Clone, Copy)]
+enum What {
+    Sdt,
+    Pr,
+    Content,
+    Run,
+    Rpr,
+    Text,
+    Opaque,
+}
+
+#[derive(Default)]
+struct Walk {
+    tracker: Tracker,
+    names: Vec<String>,
+    frames: Vec<Frame>,
+    open: Vec<Open>,
+    done: Vec<RawSdt>,
+    marks: Vec<(usize, What)>,
+    /// the open run of a control: its depth and opaque level
+    run: Option<(usize, usize, Run)>,
+    opaque: usize,
+    section: usize,
+    section_break: bool,
+}
+
+impl Walk {
+    fn frame(&mut self, path: String) {
+        let depth = self.tracker.depth;
+        self.frames.push(Frame {
+            path,
+            depth,
+            sdts: 0,
+            rows: 0,
+        });
+    }
+
+    fn push_str(&mut self, text: &str) {
+        let opaque = self.opaque;
+        for o in self.open.iter_mut().filter(|o| o.takes(opaque)) {
+            o.raw.control.text.push_str(text);
+        }
+    }
+
+    fn start(&mut self, ns: Ns, name: &str, span: Range<usize>, empty: bool) {
+        let local = if ns == Ns::W { name } else { "" };
+        match self.tracker.open(ns, local) {
+            Mark::Para(path) | Mark::Table(path) | Mark::Cell(path) => self.frame(path),
+            Mark::Row => {
+                let path = self.frames.last_mut().map_or(String::new(), |t| {
+                    t.rows += 1;
+                    format!("{}/tr[{}]", t.path, t.rows)
+                });
+                self.frame(path);
+            }
+            _ if local == "body" && self.frames.is_empty() => self.frame("/body".to_string()),
+            _ => {}
+        }
+        let depth = self.tracker.depth;
+        let in_sdt = self.open.last().is_some_and(|o| o.depth + 1 == depth);
+        let in_run = self.run.as_ref().is_some_and(|r| r.0 + 1 == depth);
+        let what = match local {
+            _ if is_opaque(ns, name) => {
+                self.opaque += 1;
+                Some(What::Opaque)
+            }
+            "sdt" if !self.frames.is_empty() => {
+                self.open_sdt(span.clone());
+                Some(What::Sdt)
+            }
+            "sdtPr" if in_sdt => {
+                if let Some(o) = self.open.last_mut() {
+                    o.raw.pr = Some(span.clone());
+                }
+                Some(What::Pr)
+            }
+            "sdtContent" if in_sdt => {
+                if let Some(o) = self.open.last_mut() {
+                    o.raw.content = Some(span.clone());
+                    o.in_content = true;
+                }
+                Some(What::Content)
+            }
+            "r" if self.run.is_none() && !self.open.is_empty() => {
+                let run = Run {
+                    range: span.clone(),
+                    open_end: span.end,
+                    rpr: None,
+                    has_text: false,
+                };
+                self.run = Some((depth, self.opaque, run));
+                Some(What::Run)
+            }
+            "rPr" if in_run => {
+                if let Some((_, _, run)) = self.run.as_mut() {
+                    run.rpr = Some(span.clone());
+                }
+                Some(What::Rpr)
+            }
+            "t" if in_run => {
+                if let Some((_, _, run)) = self.run.as_mut() {
+                    run.has_text = true;
+                }
+                Some(What::Text)
+            }
+            "tab" if in_run => {
+                self.push_str("\t");
+                None
+            }
+            "br" | "cr" if in_run => {
+                self.push_str("\n");
+                None
+            }
+            "p" => {
+                let opaque = self.opaque;
+                for o in self.open.iter_mut().filter(|o| o.takes(opaque)) {
+                    if std::mem::replace(&mut o.seen_para, true) {
+                        o.raw.control.text.push('\n');
+                    }
+                }
+                None
+            }
+            "sectPr" if self.names.len() == 4 && self.names[1..] == ["body", "p", "pPr"] => {
+                self.section_break = true;
+                None
+            }
+            _ => None,
+        };
+        self.marks.extend(what.map(|w| (depth, w)));
+        self.names.push(local.to_string());
+        if empty {
+            self.end(span.end);
+        }
+    }
+
+    fn open_sdt(&mut self, span: Range<usize>) {
+        let Some(parent) = self.frames.last_mut() else {
+            return;
+        };
+        parent.sdts += 1;
+        let target = format!("{}/sdt[{}]", parent.path, parent.sdts);
+        let holders = ["p", "body", "tc", "tr", "tbl", "txbxContent"];
+        let holder = self.names.iter().rev().map(String::as_str);
+        let level = match holder.clone().find(|n| holders.contains(n)) {
+            Some("p") => Level::Inline,
+            Some("tr" | "tbl") => Level::Other,
+            _ => Level::Block,
+        };
+        self.frame(target.clone());
+        self.open.push(Open {
+            raw: RawSdt {
+                control: SdtControl {
+                    target,
+                    id: None,
+                    tag: None,
+                    alias: None,
+                    kind: SdtKind::RichText,
+                    text: String::new(),
+                    lock: SdtLock::Unlocked,
+                    showing_placeholder: false,
+                    data_bound: false,
+                    section_index: self.section,
+                },
+                range: span,
+                pr: None,
+                content: None,
+                runs: Vec::new(),
+                level,
+                combo: false,
+            },
+            depth: self.tracker.depth,
+            opaque: self.opaque,
+            in_content: false,
+            seen_para: false,
+        });
+    }
+
+    fn end(&mut self, end: usize) {
+        let depth = self.tracker.depth;
+        if let Some((_, what)) = self.marks.pop_if(|m| m.0 == depth) {
+            let top = self.open.last_mut();
+            match what {
+                What::Sdt => {
+                    if let Some(mut o) = self.open.pop() {
+                        o.raw.range.end = end;
+                        self.done.push(o.raw);
+                    }
+                }
+                What::Pr => {
+                    if let Some(r) = top.and_then(|o| o.raw.pr.as_mut()) {
+                        r.end = end;
+                    }
+                }
+                What::Content => {
+                    if let Some(o) = top {
+                        o.in_content = false;
+                        if let Some(r) = o.raw.content.as_mut() {
+                            r.end = end;
+                        }
+                    }
+                }
+                What::Run => {
+                    if let Some((_, opaque, mut run)) = self.run.take() {
+                        run.range.end = end;
+                        for o in self.open.iter_mut().filter(|o| o.takes(opaque)) {
+                            o.raw.runs.push(run.clone());
+                        }
+                    }
+                }
+                What::Rpr => {
+                    if let Some(r) = self.run.as_mut().and_then(|r| r.2.rpr.as_mut()) {
+                        r.end = end;
+                    }
+                }
+                What::Text => {}
+                What::Opaque => self.opaque -= 1,
+            }
+        }
+        self.frames.pop_if(|f| f.depth == depth);
+        // a section ends with the paragraph that carries its <w:sectPr>
+        if depth == 3 && std::mem::take(&mut self.section_break) {
+            self.section += 1;
+        }
+        self.names.pop();
+        self.tracker.close();
+    }
+}
+
+/// Every content control of the main part xml, in document order.
+pub(crate) fn scan(xml: &str, part: &str) -> Result<Vec<RawSdt>, DocxError> {
+    let mut reader = xml_reader(xml);
+    let mut walk = Walk::default();
+    loop {
+        let start = reader.buffer_position() as usize;
+        let (ns, event) = next(&mut reader, part)?;
+        let end = reader.buffer_position() as usize;
+        let in_text = matches!(walk.marks.last(), Some((_, What::Text)));
+        match &event {
+            Event::Start(e) | Event::Empty(e) => {
+                let empty = matches!(event, Event::Empty(_));
+                walk.start(ns, e.local_name().as_ref(), start..end, empty);
+            }
+            Event::End(_) => walk.end(end),
+            Event::Text(t) if in_text => walk.push_str(&t.xml10_content()),
+            Event::CData(t) if in_text => walk.push_str(&t.xml10_content()),
+            Event::GeneralRef(r) if in_text => {
+                walk.push_str(decode_ref(r, part)?.encode_utf8(&mut [0; 4]));
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    let mut found = walk.done;
+    found.sort_by_key(|s| s.range.start);
+    for raw in &mut found {
+        describe(xml, part, raw)?;
+    }
+    Ok(found)
+}
+
+/// The content controls of the main part, as [crate::DocxDocument::sdts] reports them.
+pub(crate) fn controls(xml: &str, part: &str) -> Result<Vec<SdtControl>, DocxError> {
+    Ok(scan(xml, part)?.into_iter().map(|s| s.control).collect())
+}
+
+fn unescaped(raw: &str) -> String {
+    match quick_xml::escape::unescape(raw) {
+        Ok(text) => text.into_owned(),
+        Err(_) => raw.to_string(),
+    }
+}
+
+/// The direct children of the element at range, with ranges in xml.
+fn kids_at(xml: &str, part: &str, range: Range<usize>) -> Result<Vec<Kid>, DocxError> {
+    let mut kids = children(&xml[range.clone()], part)?;
+    for kid in &mut kids {
+        kid.range = kid.range.start + range.start..kid.range.end + range.start;
+    }
+    Ok(kids)
+}
+
+/// The character a `<w14:checkedState w14:val>` hex code point stands for.
+fn state_char(kids: &[Kid], name: &str, default: char) -> String {
+    let code = kids.iter().find(|k| k.name == name);
+    let code = code.and_then(|k| u32::from_str_radix(k.attr("val")?, 16).ok());
+    code.and_then(char::from_u32).unwrap_or(default).to_string()
+}
+
+/// Fills in what `<w:sdtPr>` says about the control.
+fn describe(xml: &str, part: &str, raw: &mut RawSdt) -> Result<(), DocxError> {
+    let Some(pr) = raw.pr.clone() else {
+        return Ok(());
+    };
+    for k in kids_at(xml, part, pr)? {
+        let val = || k.attr("val").map(unescaped);
+        let c = &mut raw.control;
+        match k.name.as_str() {
+            "id" => c.id = val(),
+            "tag" => c.tag = val(),
+            "alias" => c.alias = val(),
+            "lock" => {
+                c.lock = match k.attr("val") {
+                    Some("sdtLocked") => SdtLock::SdtLocked,
+                    Some("contentLocked") => SdtLock::ContentLocked,
+                    Some("sdtContentLocked") => SdtLock::SdtContentLocked,
+                    _ => SdtLock::Unlocked,
+                }
+            }
+            "showingPlcHdr" => c.showing_placeholder = on(k.attr("val")),
+            "dataBinding" => c.data_bound = true,
+            "checkbox" => {
+                let inner = kids_at(xml, part, k.range.clone())?;
+                let checked = inner.iter().find(|i| i.name == "checked");
+                c.kind = SdtKind::Checkbox {
+                    checked: checked
+                        .is_some_and(|i| matches!(i.attr("val"), Some("1" | "true" | "on"))),
+                    checked_char: state_char(&inner, "checkedState", '\u{2611}'),
+                    unchecked_char: state_char(&inner, "uncheckedState", '\u{2610}'),
+                };
+            }
+            "dropDownList" | "comboBox" => {
+                raw.combo = k.name == "comboBox";
+                let items = kids_at(xml, part, k.range.clone())?;
+                let items = items.iter().filter(|i| i.name == "listItem");
+                let options: Vec<SdtOption> = items
+                    .map(|i| {
+                        let value = i.attr("value").map(unescaped).unwrap_or_default();
+                        SdtOption {
+                            display_text: i.attr("displayText").map_or(value.clone(), unescaped),
+                            value,
+                        }
+                    })
+                    .collect();
+                let last = k.attr("lastValue").map(unescaped);
+                let shown = options.iter().find(|o| o.display_text == c.text);
+                c.kind = SdtKind::Dropdown {
+                    selected_value: last
+                        .filter(|v| !v.is_empty())
+                        .or(shown.map(|o| o.value.clone())),
+                    options,
+                };
+            }
+            "date" => {
+                let inner = kids_at(xml, part, k.range.clone())?;
+                let format = inner.iter().find(|i| i.name == "dateFormat");
+                c.kind = SdtKind::Date {
+                    full_date: k.attr("fullDate").map(unescaped),
+                    format: format.and_then(|f| f.attr("val")).map(unescaped),
+                };
+            }
+            "text" => c.kind = SdtKind::PlainText,
+            "picture"
+            | "docPartObj"
+            | "docPartList"
+            | "group"
+            | "citation"
+            | "bibliography"
+            | "equation"
+            | "repeatingSection"
+            | "repeatingSectionItem" => {
+                c.kind = SdtKind::Other(k.name.clone());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The control selector names: a control path, id:`<w:id>` or tag:`<w:tag>`.
+fn find<'s>(sdts: &'s [RawSdt], selector: &str) -> Result<&'s RawSdt, DocxError> {
+    let sel = selector.trim();
+    let hit = |s: &&RawSdt| {
+        let c = &s.control;
+        match (sel.strip_prefix("id:"), sel.strip_prefix("tag:")) {
+            (Some(id), _) => c.id.as_deref() == Some(id),
+            (_, Some(tag)) => c.tag.as_deref() == Some(tag),
+            _ => c.target == sel,
+        }
+    };
+    let hits: Vec<&RawSdt> = sdts.iter().filter(hit).collect();
+    match hits.as_slice() {
+        [one] => Ok(one),
+        [] => Err(DocxError::TargetNotFound(format!("content control {sel}"))),
+        many => {
+            let paths: Vec<&str> = many.iter().map(|s| s.control.target.as_str()).collect();
+            invalid(format!(
+                "{sel} matches {} content controls ({}); address one by its path",
+                many.len(),
+                paths.join(", ")
+            ))
+        }
+    }
+}
+
+/// Length of the start tag that source begins with.
+fn tag_end(source: &str) -> usize {
+    let mut quote = None;
+    for (i, b) in source.bytes().enumerate() {
+        match (quote, b) {
+            (None, b'"' | b'\'') => quote = Some(b),
+            (Some(q), _) if q == b => quote = None,
+            (None, b'>') => return i + 1,
+            _ => {}
+        }
+    }
+    source.len()
+}
+
+/// Sets attribute w:{local} on the start tag of kid.
+fn attr_edit(xml: &str, kid: &Kid, local: &str, value: &str) -> (Range<usize>, String) {
+    let tag = kid.range.start..kid.range.start + tag_end(&xml[kid.range.clone()]);
+    let name = match kid.attr(local) {
+        Some(_) => local.to_string(),
+        None => format!("w:{local}"),
+    };
+    let patched = replace_xml_attr(&xml[tag.clone()], &name, &esc_attr(value));
+    (tag, patched)
+}
+
+/// Writes the checked state into the `<w14:checkbox>` element kid.
+fn checkbox_edit(
+    xml: &str,
+    part: &str,
+    kid: &Kid,
+    checked: bool,
+) -> Result<(Range<usize>, String), DocxError> {
+    let raw = &xml[kid.range.clone()];
+    let open = tag_end(raw);
+    // the new element takes the prefix the control's own markup uses for the Word 2010 namespace
+    let name_end = raw.find([' ', '>', '/']).unwrap_or(raw.len());
+    let prefix = raw[1..name_end].split_once(':').map_or("", |p| p.0);
+    let q = |name: &str| match prefix {
+        "" => name.to_string(),
+        p => format!("{p}:{name}"),
+    };
+    let state = format!(
+        r#"<{} {}="{}"/>"#,
+        q("checked"),
+        q("val"),
+        u8::from(checked)
+    );
+    if open == raw.len() && raw.ends_with("/>") {
+        let whole = format!("{}>{state}</{}>", &raw[..open - 2], q("checkbox"));
+        return Ok((kid.range.clone(), whole));
+    }
+    let inner = kids_at(xml, part, kid.range.clone())?;
+    Ok(match inner.iter().find(|i| i.name == "checked") {
+        Some(old) => (old.range.clone(), state),
+        None => {
+            let at = kid.range.start + open;
+            (at..at, state)
+        }
+    })
+}
+
+/// rpr without the placeholder character style Word puts on prompt text.
+fn drop_placeholder_style(rpr: &str, part: &str) -> Result<String, DocxError> {
+    let kids = children(rpr, part)?;
+    let prompt = |k: &Kid| k.name == "rStyle" && k.attr("val") == Some("PlaceholderText");
+    let cuts = kids.into_iter().filter(prompt);
+    Ok(splice(
+        rpr,
+        cuts.map(|k| (k.range, String::new())).collect(),
+    ))
+}
+
+/// Makes text the visible content of s: its first text run shows it with the `<w:rPr>` it
+/// has, the other text runs go, and every other element of the content stays.
+fn content_edits(
+    xml: &str,
+    part: &str,
+    s: &RawSdt,
+    text: &str,
+    real: bool,
+) -> Result<Vec<(Range<usize>, String)>, DocxError> {
+    let mut text_runs = s.runs.iter().filter(|r| r.has_text);
+    if let Some(first) = text_runs.next() {
+        let mut rpr = first.rpr.clone().map_or("", |r| &xml[r]).to_string();
+        if real && s.control.showing_placeholder {
+            rpr = drop_placeholder_style(&rpr, part)?;
+        }
+        let open = &xml[first.range.start..first.open_end];
+        let open = match open.strip_suffix("/>") {
+            Some(bare) => format!("{bare}>"),
+            None => open.to_string(),
+        };
+        let run = format!("{open}{}", &run_xml(&rpr, text)["<w:r>".len()..]);
+        let mut edits = vec![(first.range.clone(), run)];
+        edits.extend(text_runs.map(|r| (r.range.clone(), String::new())));
+        return Ok(edits);
+    }
+    let run = run_xml("", text);
+    let no_place = || {
+        invalid(format!(
+            "{}: the content control has no text run to put a value in",
+            s.control.target
+        ))
+    };
+    let fresh = match s.level {
+        Level::Inline => run.clone(),
+        Level::Block => format!("<w:p>{run}</w:p>"),
+        Level::Other => return no_place(),
+    };
+    let Some(content) = s.content.clone() else {
+        let at = s.range.start + xml[s.range.clone()].rfind("</").unwrap_or(0);
+        let whole = format!("<w:sdtContent>{fresh}</w:sdtContent>");
+        return Ok(vec![(at..at, whole)]);
+    };
+    let raw = &xml[content.clone()];
+    if tag_end(raw) == raw.len() {
+        let whole = format!("<w:sdtContent>{fresh}</w:sdtContent>");
+        return Ok(vec![(content, whole)]);
+    }
+    let kids = kids_at(xml, part, content.clone())?;
+    Ok(vec![match kids.first() {
+        None => {
+            let at = content.start + raw.rfind("</").unwrap_or(raw.len());
+            (at..at, fresh)
+        }
+        Some(p) if p.name == "p" => {
+            let para = &xml[p.range.clone()];
+            match para.rfind("</") {
+                Some(close) if !para.ends_with("/>") => {
+                    let at = p.range.start + close;
+                    (at..at, run)
+                }
+                _ => (p.range.clone(), format!("<w:p>{run}</w:p>")),
+            }
+        }
+        Some(_) => return no_place(),
+    }])
+}
+
+/// Sets the value of the control selector names, on the main part as xml has it.
+pub(crate) fn apply_set_sdt_value(
+    batch: &Batch<'_>,
+    xml: &str,
+    selector: &str,
+    value: &SdtValue,
+) -> Result<String, DocxError> {
+    let part = batch.part;
+    let sdts = scan(xml, part)?;
+    let s = find(&sdts, selector)?;
+    let c = &s.control;
+    if c.data_bound {
+        return Err(DocxError::Unsupported(
+            "custom XML data-bound content control cannot be edited without updating its customXml store"
+                .to_string(),
+        ));
+    }
+    if matches!(c.lock, SdtLock::ContentLocked | SdtLock::SdtContentLocked) {
+        return invalid(format!(
+            "{}: the content control is locked against content changes (w:lock)",
+            c.target
+        ));
+    }
+    let pr_kids = match s.pr.clone() {
+        Some(pr) => kids_at(xml, part, pr)?,
+        None => Vec::new(),
+    };
+    let kid = |names: &[&str]| {
+        let found = pr_kids.iter().find(|k| names.contains(&k.name.as_str()));
+        found.ok_or_else(|| xml_err(part, format!("{}: no <w:{}>", c.target, names[0])))
+    };
+    let mut edits = Vec::new();
+    let text = match (&c.kind, value) {
+        (
+            SdtKind::Checkbox {
+                checked_char,
+                unchecked_char,
+                ..
+            },
+            SdtValue::Checkbox(checked),
+        ) => {
+            edits.push(checkbox_edit(xml, part, kid(&["checkbox"])?, *checked)?);
+            match checked {
+                true => checked_char.clone(),
+                false => unchecked_char.clone(),
+            }
+        }
+        (SdtKind::Dropdown { options, .. }, SdtValue::Dropdown(wanted)) => {
+            let hit = options
+                .iter()
+                .find(|o| o.value == *wanted || o.display_text == *wanted);
+            let (shown, stored) = match hit {
+                Some(o) => (o.display_text.clone(), o.value.clone()),
+                None if s.combo => (wanted.clone(), wanted.clone()),
+                None => {
+                    let list: Vec<&str> = options.iter().map(|o| o.value.as_str()).collect();
+                    return invalid(format!(
+                        "{}: {wanted:?} is not an item of the drop-down list ({})",
+                        c.target,
+                        list.join(", ")
+                    ));
+                }
+            };
+            check_chars(&stored)?;
+            let list = kid(&["dropDownList", "comboBox"])?;
+            edits.push(attr_edit(xml, list, "lastValue", &stored));
+            shown
+        }
+        (
+            SdtKind::Date { format, .. },
+            SdtValue::Date {
+                full_date,
+                display_text,
+            },
+        ) => {
+            let full = match full_date.trim() {
+                day if day.len() == 10 => format!("{day}T00:00:00Z"),
+                stamp => stamp.to_string(),
+            };
+            let formatted = evaluate_date(format.as_deref(), &full)?;
+            edits.push(attr_edit(xml, kid(&["date"])?, "fullDate", &full));
+            display_text.clone().unwrap_or(formatted)
+        }
+        (SdtKind::PlainText | SdtKind::RichText, SdtValue::Text(text)) => text.clone(),
+        (kind, value) => {
+            return invalid(format!(
+                "{}: a {kind:?} content control cannot take {value:?}",
+                c.target
+            ));
+        }
+    };
+    check_chars(&text)?;
+    let real = !text.is_empty();
+    if let Some(prompt) = pr_kids.iter().find(|k| k.name == "showingPlcHdr" && real) {
+        edits.push((prompt.range.clone(), String::new()));
+    }
+    edits.extend(content_edits(xml, part, s, &text, real)?);
+    Ok(splice(xml, edits))
+}
