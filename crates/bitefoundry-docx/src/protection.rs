@@ -100,7 +100,8 @@ fn formats(edit: &DocEdit) -> bool {
         | DocEdit::SetParagraphStyle { .. }
         | DocEdit::SetParagraphList { .. }
         | DocEdit::TableStyleCell { .. }
-        | DocEdit::SetPageSetup { .. } => true,
+        | DocEdit::SetPageSetup { .. }
+        | DocEdit::SetSectionColumns { .. } => true,
         DocEdit::SetParagraph {
             runs,
             align,

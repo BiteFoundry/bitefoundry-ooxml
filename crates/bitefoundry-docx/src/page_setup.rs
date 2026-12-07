@@ -4,8 +4,8 @@
 use crate::edit::{invalid, splice_props_container, Batch};
 use crate::reader::{next, related_part, xml_err, xml_reader, Mark, Ns, Tracker};
 use crate::types::{
-    DocxError, HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot, PageMargins, PropChange,
-    SectionBreakType, SectionSetup,
+    ColumnSpec, DocxError, HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot, PageMargins,
+    PropChange, SectionBreakType, SectionColumns, SectionSetup,
 };
 use bitefoundry_opc::{strip_utf8_bom, OpcPackage};
 use quick_xml::escape::escape;
@@ -280,6 +280,24 @@ fn parse_sect_pr(
                 m.gutter_twips = num(&k, "gutter").unwrap_or(m.gutter_twips);
             }
             "titlePg" => s.different_first_page = on(k.attr("val")),
+            "cols" => {
+                let cols = children(&raw[k.range.clone()], part)?;
+                let cols = cols.iter().filter(|c| c.name == "col").map(|c| ColumnSpec {
+                    width_twips: num(c, "w").unwrap_or(0),
+                    space_twips: num(c, "space").unwrap_or(0),
+                });
+                let cols: Vec<ColumnSpec> = cols.collect();
+                // columns of equal width unless it says otherwise; w:num is then what counts
+                let equal_width = on(k.attr("equalWidth"));
+                let listed = u16::try_from(cols.len()).unwrap_or(u16::MAX).max(1);
+                s.columns = SectionColumns {
+                    num: num(&k, "num").unwrap_or(if equal_width { 1 } else { listed }),
+                    equal_width,
+                    space_twips: num(&k, "space").unwrap_or(720),
+                    sep: k.attr("sep").is_some_and(|v| on(Some(v))),
+                    cols,
+                };
+            }
             "pgNumType" => {
                 s.page_num_start = num(&k, "start");
                 s.page_num_fmt = k.attr("fmt").map(str::to_string);
@@ -321,6 +339,29 @@ pub(crate) fn parse_even_and_odd_headers(
     let kids = children(&package.read_part_xml_utf8(&part)?, &part)?;
     let even = kids.iter().find(|k| k.name == "evenAndOddHeaders");
     Ok(even.is_some_and(|k| on(k.attr("val"))))
+}
+
+/// Whether `<w:compat><w:noColumnBalance/>` of the settings part is on: the columns of a
+/// continuous section are then filled one after the other instead of being evened out.
+pub(crate) fn parse_no_column_balance(
+    package: &OpcPackage,
+    main_part: &str,
+) -> Result<bool, DocxError> {
+    let Some(part) = related_part(package, main_part, "/settings")? else {
+        return Ok(false);
+    };
+    if !package.has_part(&part) {
+        return Ok(false);
+    }
+    let xml = package.read_part_xml_utf8(&part)?;
+    let xml = &xml[strip_utf8_bom(xml.as_bytes()).1..];
+    let kids = children(xml, &part)?;
+    let Some(compat) = kids.iter().find(|k| k.name == "compat") else {
+        return Ok(false);
+    };
+    let flags = children(&xml[compat.range.clone()], &part)?;
+    let flag = flags.iter().find(|k| k.name == "noColumnBalance");
+    Ok(flag.is_some_and(|k| on(k.attr("val"))))
 }
 
 /// `<w:{name} .../>` carrying `old`'s attributes with `changes` applied (`None` removes one);
@@ -444,5 +485,42 @@ pub(crate) fn apply_set_page_setup(
         return Ok(xml.to_string());
     }
     let sect_pr = splice_props_container(raw, "w:sectPr", SECT_ORDER, &sets);
+    Ok(crate::edit::splice(xml, vec![(span.range(), sect_pr)]))
+}
+
+/// Writes columns as the <w:cols> of a section, in its place among the children of <w:sectPr>;
+/// attributes of an existing <w:cols> that columns does not cover stay.
+pub(crate) fn apply_set_section_columns(
+    batch: &Batch<'_>,
+    xml: &str,
+    section_index: Option<usize>,
+    columns: &SectionColumns,
+) -> Result<String, DocxError> {
+    let spans = find_section_spans(xml, batch.part)?;
+    let span = resolve_target_section(&spans, section_index)?;
+    let raw = span.raw(xml);
+    let kids = match raw {
+        Some(raw) => children(raw, batch.part)?,
+        None => Vec::new(),
+    };
+    let changes = vec![
+        ("num", Some(columns.num.to_string())),
+        ("space", Some(columns.space_twips.to_string())),
+        ("sep", columns.sep.then(|| "1".to_string())),
+        (
+            "equalWidth",
+            (!columns.equal_width).then(|| "0".to_string()),
+        ),
+    ];
+    let mut cols = with_attrs("cols", kids.iter().find(|k| k.name == "cols"), changes);
+    if !columns.equal_width {
+        let col = |c: &ColumnSpec| {
+            let (w, space) = (c.width_twips, c.space_twips);
+            format!(r#"<w:col w:w="{w}" w:space="{space}"/>"#)
+        };
+        let each: String = columns.cols.iter().map(col).collect();
+        cols = format!("{}>{each}</w:cols>", cols.trim_end_matches("/>"));
+    }
+    let sect_pr = splice_props_container(raw, "w:sectPr", SECT_ORDER, &[("cols", cols)]);
     Ok(crate::edit::splice(xml, vec![(span.range(), sect_pr)]))
 }
