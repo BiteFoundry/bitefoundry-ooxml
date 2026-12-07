@@ -1041,6 +1041,95 @@ pub struct TextboxItem {
     pub border_color: Option<String>,
 }
 
+/// One piece of an equation, as [`crate::math`] reads OMML and LaTeX.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum MathNode {
+    /// Text: variables, digits, operators and symbols as their Unicode characters.
+    Run(String),
+    /// A fraction (`<m:f>`).
+    Frac {
+        num: Vec<MathNode>,
+        den: Vec<MathNode>,
+    },
+    /// A superscript (`<m:sSup>`).
+    Sup {
+        base: Vec<MathNode>,
+        sup: Vec<MathNode>,
+    },
+    /// A subscript (`<m:sSub>`).
+    Sub {
+        base: Vec<MathNode>,
+        sub: Vec<MathNode>,
+    },
+    /// A subscript and a superscript on one base (`<m:sSubSup>`).
+    SubSup {
+        base: Vec<MathNode>,
+        sub: Vec<MathNode>,
+        sup: Vec<MathNode>,
+    },
+    /// A root (`<m:rad>`); `degree` is `None` for a square root.
+    Sqrt {
+        degree: Option<Vec<MathNode>>,
+        body: Vec<MathNode>,
+    },
+    /// An n-ary operator (`<m:nary>`) such as a sum or an integral: `op` is its character, `sub`
+    /// and `sup` its limits, `body` what it is applied to.
+    Nary {
+        op: String,
+        sub: Option<Vec<MathNode>>,
+        sup: Option<Vec<MathNode>>,
+        body: Vec<MathNode>,
+    },
+    /// Delimiters around `inner` (`<m:d>`); an empty string is a side with no delimiter.
+    Delim {
+        open: String,
+        close: String,
+        inner: Vec<MathNode>,
+    },
+    /// A matrix (`<m:m>`): rows of cells.
+    Matrix { rows: Vec<Vec<Vec<MathNode>>> },
+    /// The text of an OMML construct outside this set (an accent, a function, a limit).
+    Raw(String),
+}
+
+/// An equation (`<m:oMath>`) in a paragraph of the body or of a table cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MathEquation {
+    /// Path of the equation, e.g. `/body/p[2]/math[1]`; counted from 1 in its paragraph.
+    pub target: String,
+    /// Path of the paragraph that holds it.
+    pub para_path: String,
+    /// Its position among the equations of that paragraph, from 0.
+    pub index: usize,
+    /// Whether it is set on a line of its own (it sits in an `<m:oMathPara>`).
+    pub display: bool,
+    /// `nodes` as LaTeX.
+    pub latex: String,
+    pub nodes: Vec<MathNode>,
+}
+
+/// A symbol-font character (`<w:sym>`) in a paragraph of the body or of a table cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SymbolItem {
+    /// Path of the paragraph that holds it.
+    pub para_path: String,
+    /// Its `w:font`.
+    pub font: String,
+    /// Its `w:char`, as written.
+    pub char_hex: String,
+    /// The Unicode character it shows, which the paragraph's text then has in its place;
+    /// `None` when [`crate::symbols::map_sym`] has none, and the text leaves it out.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub unicode: Option<char>,
+}
+
 /// Footnote vs endnote kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1770,6 +1859,20 @@ pub enum DocEdit {
     SetTextboxText {
         target: String,
         paragraphs: Vec<String>,
+    },
+    /// Adds an equation, written in the LaTeX subset of [`crate::math`], at the end of the
+    /// paragraph at `path`: in line with the text, or with `display` on a line of its own.
+    InsertEquation {
+        path: String,
+        latex: String,
+        #[cfg_attr(feature = "serde", serde(default))]
+        display: bool,
+    },
+    /// Replaces the equation at `target` (`/body/p[2]/math[1]`) with `latex`. Everything
+    /// around it stays as written.
+    SetEquation {
+        target: String,
+        latex: String,
     },
 }
 

@@ -13,6 +13,7 @@ pub mod floating;
 pub mod headers_footers;
 pub mod markdown;
 pub mod markdown_io;
+pub mod math;
 pub mod merge;
 pub mod notes;
 pub mod numbering;
@@ -24,6 +25,7 @@ pub mod revisions;
 mod sanitize;
 pub mod sdt;
 mod styles_edit;
+pub mod symbols;
 pub mod table_ops;
 pub mod table_styles;
 mod template;
@@ -41,8 +43,10 @@ pub use markdown_io::{
     CleanMarkdownOptions, MarkdownDoc, MarkdownRevisionView, MdBlock, MdFootnote, MdInline,
     MdListItem,
 };
+pub use math::{latex_to_omml, nodes_to_latex, nodes_to_omml, omml_to_latex, parse_latex};
 pub use merge::{MergeOptions, MergeOutcome};
 pub use sanitize::{SanitizeOptions, SanitizeOutcome};
+pub use symbols::map_sym;
 pub use table_ops::{resolve_table_footprints, CellFootprint};
 pub use toc::{TocEntryInput, TocInfo};
 pub use types::{
@@ -50,13 +54,13 @@ pub use types::{
     DiffEntry, DiffKind, DocDiff, DocEdit, DocOutline, DocStats, DocTarget, DocumentProtection,
     DocxError, EditOptions, EditOutcome, FillChange, FillOutcome, FloatingAnchor, FloatingWrap,
     GetContent, HeaderFooterAction, HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot,
-    HeadingItem, InlineSegment, ListKind, ListMarker, ListSpec, NoteItem, NoteKind, PageFieldKind,
-    PageMargins, PageNumberStyle, ParagraphAlign, ParagraphBorders, ParagraphData, ParagraphIndent,
-    ParagraphSpacing, PropChange, ProtectionKind, RevisionItem, RevisionKind, SdtControl, SdtKind,
-    SdtLock, SdtOption, SdtValue, SectionBreakType, SectionColumns, SectionSetup, StyleSummary,
-    StyledRunInput, TabAlign, TabLeader, TabStop, TableCellData, TableCellResolvedStyle,
-    TableCellStep, TableData, TableRowData, TextboxBranch, TextboxItem, VMerge, VertAlign,
-    WatermarkAction, WatermarkSpec, WrapSide,
+    HeadingItem, InlineSegment, ListKind, ListMarker, ListSpec, MathEquation, MathNode, NoteItem,
+    NoteKind, PageFieldKind, PageMargins, PageNumberStyle, ParagraphAlign, ParagraphBorders,
+    ParagraphData, ParagraphIndent, ParagraphSpacing, PropChange, ProtectionKind, RevisionItem,
+    RevisionKind, SdtControl, SdtKind, SdtLock, SdtOption, SdtValue, SectionBreakType,
+    SectionColumns, SectionSetup, StyleSummary, StyledRunInput, SymbolItem, TabAlign, TabLeader,
+    TabStop, TableCellData, TableCellResolvedStyle, TableCellStep, TableData, TableRowData,
+    TextboxBranch, TextboxItem, VMerge, VertAlign, WatermarkAction, WatermarkSpec, WrapSide,
 };
 
 use bitefoundry_opc::OpcPackage;
@@ -84,6 +88,8 @@ pub struct DocxDocument {
     pub(crate) column_breaks: Vec<(String, usize)>,
     pub(crate) floating_anchors: Vec<FloatingAnchor>,
     pub(crate) textboxes: Vec<TextboxItem>,
+    pub(crate) equations: Vec<MathEquation>,
+    pub(crate) symbols: Vec<SymbolItem>,
 }
 
 impl DocxDocument {
@@ -251,6 +257,20 @@ impl DocxDocument {
     /// item. [`DocEdit::SetTextboxText`] replaces the text of one.
     pub fn textboxes(&self) -> &[TextboxItem] {
         &self.textboxes
+    }
+
+    /// Every equation (`<m:oMath>`) in a paragraph of the body or of a table cell, in document
+    /// order, under a path of its own (`/body/p[2]/math[1]`), as a tree and as LaTeX.
+    /// [`DocEdit::SetEquation`] replaces one, [`DocEdit::InsertEquation`] adds one.
+    pub fn equations(&self) -> &[MathEquation] {
+        &self.equations
+    }
+
+    /// Every symbol-font character (`<w:sym>`) of the body and its tables, in document order.
+    /// One whose font and code [`map_sym`] knows also reads as its Unicode character in the
+    /// text of its paragraph.
+    pub fn symbols(&self) -> &[SymbolItem] {
+        &self.symbols
     }
 
     /// Formats a timestamp with a Word date picture; see [`fields::evaluate_date`].
