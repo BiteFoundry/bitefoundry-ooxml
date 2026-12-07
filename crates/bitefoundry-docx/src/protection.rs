@@ -89,7 +89,10 @@ fn formats(edit: &DocEdit) -> bool {
                 || r.font_size_half_pt.is_some()
                 || r.color.is_some()
                 || r.highlight.is_some()
+                || r.shading.is_some()
                 || r.vert_align.is_some()
+                || r.caps
+                || r.small_caps
         })
     };
     match edit {
