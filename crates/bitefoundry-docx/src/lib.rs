@@ -7,10 +7,12 @@ pub mod comments;
 pub mod compare;
 pub mod edit;
 pub mod export_rtf;
+pub mod fields;
 pub mod fill;
 pub mod headers_footers;
 pub mod markdown;
 pub mod markdown_io;
+pub mod merge;
 pub mod notes;
 pub mod numbering;
 pub mod page_setup;
@@ -24,18 +26,22 @@ pub mod table_ops;
 pub mod table_styles;
 mod template;
 mod theme;
+pub mod toc;
 pub mod types;
 
 #[cfg(feature = "tui")]
 pub mod tui;
 
 pub use bitefoundry_opc::OpcConfig;
+pub use fields::{FieldItem, FieldKind};
 pub use markdown_io::{
     CleanMarkdownOptions, MarkdownDoc, MarkdownRevisionView, MdBlock, MdFootnote, MdInline,
     MdListItem,
 };
+pub use merge::{MergeOptions, MergeOutcome};
 pub use sanitize::{SanitizeOptions, SanitizeOutcome};
 pub use table_ops::{resolve_table_footprints, CellFootprint};
+pub use toc::{TocEntryInput, TocInfo};
 pub use types::{
     BodyBlock, BorderSpec, CellBorders, CellVAlign, CommentItem, CompareOutcome, DiffEntry,
     DiffKind, DocDiff, DocEdit, DocOutline, DocStats, DocTarget, DocumentProtection, DocxError,
@@ -66,6 +72,7 @@ pub struct DocxDocument {
     pub(crate) default_tab_stop: u32,
     pub(crate) notes: Vec<NoteItem>,
     pub(crate) styles: Vec<StyleSummary>,
+    pub(crate) fields: Vec<FieldItem>,
 }
 
 impl DocxDocument {
@@ -177,6 +184,79 @@ impl DocxDocument {
     /// localized styles included), each with its resolved look.
     pub fn styles(&self) -> &[StyleSummary] {
         &self.styles
+    }
+
+    /// Every field of the main part and of each distinct header and footer part the sections
+    /// refer to: simple and complex, nested and spanning paragraphs, in document order.
+    pub fn fields(&self) -> &[FieldItem] {
+        &self.fields
+    }
+
+    /// Formats a timestamp with a Word date picture; see [`fields::evaluate_date`].
+    pub fn evaluate_date(format: Option<&str>, rfc3339_utc: &str) -> Result<String, DocxError> {
+        fields::evaluate_date(format, rfc3339_utc)
+    }
+
+    /// The visible text inside the bookmark named `bookmark` in the main part, which is what a
+    /// `REF` field to it shows; `None` when there is no such bookmark.
+    pub fn evaluate_ref(&self, bookmark: &str) -> Option<String> {
+        fields::evaluate_ref(self, bookmark)
+    }
+
+    /// A page number in a `<w:pgNumType w:fmt>` format; see [`fields::format_page_number`].
+    pub fn format_page_number(page: u32, fmt: Option<&str>) -> String {
+        fields::format_page_number(page, fmt)
+    }
+
+    /// Merges one record: `{{key}}` placeholders (across split runs) and `MERGEFIELD` results
+    /// in the body, tables and every distinct header and footer are replaced by the values of
+    /// `vars`, returning the merged bytes. Nothing is produced when the record lacks a value the
+    /// document asks for (unless `opts.strict_missing` is off) or protection refuses.
+    pub fn merge_record_bytes(
+        &self,
+        vars: &BTreeMap<String, String>,
+        opts: &MergeOptions,
+    ) -> Result<(Vec<u8>, MergeOutcome), DocxError> {
+        merge::merge_bytes(self, vars, opts)
+    }
+
+    /// [`Self::merge_record_bytes`] written atomically to `dst`, which must not be the file this
+    /// document was opened from. On any failure `dst` is left untouched.
+    pub fn merge_record_save(
+        &self,
+        dst: impl AsRef<Path>,
+        vars: &BTreeMap<String, String>,
+        opts: &MergeOptions,
+    ) -> Result<MergeOutcome, DocxError> {
+        merge::merge_save(self, dst.as_ref(), vars, opts)
+    }
+
+    /// The first table-of-contents field of the main part; `None` when it has none.
+    pub fn inspect_toc(&self) -> Option<TocInfo> {
+        toc::inspect(self)
+    }
+
+    /// Replaces the cached entries of the existing table of contents with `entries`, returning
+    /// the patched bytes and the number of entries written. The field's switches, a content
+    /// control around it and everything outside it stay as they are; a document with no TOC
+    /// field is refused.
+    pub fn update_toc_bytes(
+        &self,
+        entries: &[TocEntryInput],
+        opts: &EditOptions,
+    ) -> Result<(Vec<u8>, usize), DocxError> {
+        toc::update_bytes(self, entries, opts)
+    }
+
+    /// [`Self::update_toc_bytes`] written atomically to `dst` (which may be the source file).
+    /// On any failure `dst` is left untouched.
+    pub fn update_toc_save(
+        &self,
+        dst: impl AsRef<Path>,
+        entries: &[TocEntryInput],
+        opts: &EditOptions,
+    ) -> Result<usize, DocxError> {
+        toc::update_save(self, dst.as_ref(), entries, opts)
     }
 
     /// Replaces `{{key}}` placeholders across plain split `<w:r>` runs inside body and table-cell

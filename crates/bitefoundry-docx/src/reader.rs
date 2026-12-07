@@ -65,6 +65,7 @@ pub(crate) fn load_document(
     }
     let even_and_odd_headers = crate::page_setup::parse_even_and_odd_headers(&package, &main_part)?;
     crate::headers_footers::load_headers_footers(&package, &main_part, &styles, &mut sections)?;
+    let fields = crate::fields::parse_document_fields(&package, &main_part, &main_xml, &sections)?;
     let notes = crate::notes::load_notes(&package, &main_part, &styles, &mut blocks)?;
     let default_tab_stop = crate::para_box::default_tab_stop(&package, &main_part)?;
     let (mut headings, mut paragraph_count) = (Vec::new(), 0);
@@ -107,6 +108,7 @@ pub(crate) fn load_document(
         default_tab_stop,
         notes,
         styles: styles.summaries(),
+        fields,
     })
 }
 
