@@ -100,6 +100,9 @@ fn echo(p: &ParagraphData) -> Vec<StyledRunInput> {
             highlight,
             vert_align,
             hyperlink,
+            shading,
+            caps,
+            small_caps,
         } => Some(StyledRunInput {
             text: text.clone(),
             bold: *bold,
@@ -112,6 +115,9 @@ fn echo(p: &ParagraphData) -> Vec<StyledRunInput> {
             highlight: highlight.clone(),
             vert_align: *vert_align,
             hyperlink: hyperlink.clone(),
+            shading: shading.clone(),
+            caps: *caps,
+            small_caps: *small_caps,
         }),
         _ => None,
     });
@@ -286,6 +292,9 @@ fn styles_inherit_through_based_on_and_explicit_off_overrides() {
             highlight: None,
             vert_align: None,
             hyperlink: None,
+            shading: None,
+            caps: false,
+            small_caps: false,
         },
         "Child -> Base -> Loop (cycle stops) -> docDefaults"
     );
@@ -303,6 +312,9 @@ fn styles_inherit_through_based_on_and_explicit_off_overrides() {
             highlight: None,
             vert_align: None,
             hyperlink: None,
+            shading: None,
+            caps: false,
+            small_caps: false,
         },
         "direct formatting wins; auto color is no color"
     );

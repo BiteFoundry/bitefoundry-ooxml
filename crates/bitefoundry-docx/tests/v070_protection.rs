@@ -138,6 +138,9 @@ fn props() -> DocEdit {
         spacing: None,
         indent: None,
         page_break_before: None,
+        tabs: bitefoundry_docx::PropChange::Keep,
+        borders: bitefoundry_docx::PropChange::Keep,
+        shading: bitefoundry_docx::PropChange::Keep,
     }
 }
 
