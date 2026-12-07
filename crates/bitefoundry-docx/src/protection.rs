@@ -94,6 +94,7 @@ fn formats(edit: &DocEdit) -> bool {
     };
     match edit {
         DocEdit::SetParagraphProps { .. }
+        | DocEdit::SetParagraphStyle { .. }
         | DocEdit::SetParagraphList { .. }
         | DocEdit::TableStyleCell { .. }
         | DocEdit::SetPageSetup { .. } => true,

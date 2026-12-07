@@ -2,6 +2,7 @@
 //! [`crate::types::TableCellResolvedStyle`].
 
 use crate::reader::{attr, hex_color, next, related_part, xml_reader, Mark, Ns, Tracker};
+use crate::theme::Theme;
 use crate::types::{
     BodyBlock, BorderSpec, CellBorders, CellVAlign, DocxError, TableCellResolvedStyle, TableData,
 };
@@ -142,8 +143,14 @@ fn on(v: Option<&str>) -> bool {
     !matches!(v, Some("0" | "false" | "off"))
 }
 
-/// A `<w:shd>`: its hex fill, or `Some(None)` for an explicit `auto` fill.
-fn shading(e: &BytesStart) -> Option<Option<String>> {
+const THEME_FILL: [&str; 3] = ["themeFill", "themeFillTint", "themeFillShade"];
+const THEME_COLOR: [&str; 3] = ["themeColor", "themeTint", "themeShade"];
+
+/// A `<w:shd>`: its theme fill or hex fill, or `Some(None)` for an explicit `auto` fill.
+fn shading(e: &BytesStart, theme: &Theme) -> Option<Option<String>> {
+    if let Some(themed) = theme.themed(e, THEME_FILL) {
+        return Some(Some(themed));
+    }
     let fill = attr(e, "fill")?;
     match hex_color(&fill) {
         Some(hex) => Some(Some(hex)),
@@ -151,7 +158,7 @@ fn shading(e: &BytesStart) -> Option<Option<String>> {
     }
 }
 
-fn set_edge(borders: &mut CellBorders, local: &str, e: &BytesStart) {
+fn set_edge(borders: &mut CellBorders, local: &str, e: &BytesStart, theme: &Theme) {
     let slot = match local {
         "top" => &mut borders.top,
         "bottom" => &mut borders.bottom,
@@ -166,6 +173,7 @@ fn set_edge(borders: &mut CellBorders, local: &str, e: &BytesStart) {
         true => Some("auto".to_string()),
         false => hex_color(&c),
     });
+    let color = theme.themed(e, THEME_COLOR).or(color);
     *slot = Some(BorderSpec {
         style,
         size_eighths_pt: attr(e, "sz").and_then(|v| v.parse().ok()),
@@ -213,7 +221,7 @@ struct Style {
 
 impl Style {
     /// Reads the element at `path` below `<w:style>`.
-    fn read(&mut self, path: &[&str], e: &BytesStart) {
+    fn read(&mut self, path: &[&str], e: &BytesStart, theme: &Theme) {
         let (layer, path) = match path {
             ["tblStylePr"] => {
                 self.cond = attr(e, "type").and_then(|t| LAYERS.iter().position(|n| *n == t));
@@ -231,9 +239,9 @@ impl Style {
             ["basedOn"] => self.based_on = val,
             ["tblPr", "tblStyleRowBandSize"] => self.row_band = val.and_then(|v| v.parse().ok()),
             ["tblPr", "tblStyleColBandSize"] => self.col_band = val.and_then(|v| v.parse().ok()),
-            ["tblPr" | "tcPr", "shd"] => lay(&mut props.shading, &shading(e)),
+            ["tblPr" | "tcPr", "shd"] => lay(&mut props.shading, &shading(e, theme)),
             ["tblPr", "tblBorders", edge] | ["tcPr", "tcBorders", edge] => {
-                set_edge(&mut props.borders, edge, e)
+                set_edge(&mut props.borders, edge, e, theme)
             }
             ["tcPr", "vAlign"] => match val.as_deref() {
                 Some("top") => props.v_align = Some(CellVAlign::Top),
@@ -243,12 +251,22 @@ impl Style {
             },
             ["rPr", "b"] => props.bold = Some(on(val.as_deref())),
             ["rPr", "i"] => props.italic = Some(on(val.as_deref())),
-            ["rPr", "color"] => lay(&mut props.color, &val.and_then(|v| hex_color(&v))),
+            ["rPr", "color"] => {
+                let themed = theme.themed(e, THEME_COLOR);
+                lay(
+                    &mut props.color,
+                    &themed.or_else(|| val.and_then(|v| hex_color(&v))),
+                );
+            }
             ["rPr", "rFonts"] => {
-                let font = ["ascii", "hAnsi", "eastAsia"]
+                let themed = ["asciiTheme", "hAnsiTheme", "eastAsiaTheme"]
                     .iter()
-                    .find_map(|a| attr(e, a));
-                lay(&mut props.font, &font);
+                    .find_map(|a| theme.font(&attr(e, a)?));
+                let plain = || {
+                    let mut names = ["ascii", "hAnsi", "eastAsia"].iter();
+                    names.find_map(|a| attr(e, a))
+                };
+                lay(&mut props.font, &themed.or_else(plain));
             }
             ["rPr", "sz"] => lay(&mut props.size, &val.and_then(|v| v.parse().ok())),
             _ => {}
@@ -257,7 +275,7 @@ impl Style {
 }
 
 /// Every `<w:style w:type="table">` of the styles part, by style id.
-fn parse_styles(part: &str, xml: &str) -> Result<HashMap<String, Style>, DocxError> {
+fn parse_styles(part: &str, xml: &str, theme: &Theme) -> Result<HashMap<String, Style>, DocxError> {
     let mut reader = xml_reader(xml);
     let (mut styles, mut names) = (HashMap::new(), Vec::<String>::new());
     let mut open: Option<(String, Style)> = None;
@@ -277,7 +295,7 @@ fn parse_styles(part: &str, xml: &str) -> Result<HashMap<String, Style>, DocxErr
                         .map(|id| (id, Style::default()));
                 } else if let Some((_, style)) = open.as_mut().filter(|_| names.len() > 2) {
                     let path: Vec<&str> = names[2..].iter().map(String::as_str).collect();
-                    style.read(&path, e);
+                    style.read(&path, e, theme);
                 }
                 matches!(event, Event::Empty(_))
             }
@@ -323,7 +341,7 @@ struct Scan {
     cleared: HashSet<String>,
 }
 
-fn scan(part: &str, xml: &str) -> Result<Scan, DocxError> {
+fn scan(part: &str, xml: &str, theme: &Theme) -> Result<Scan, DocxError> {
     let mut reader = xml_reader(xml);
     let (mut out, mut tracker) = (Scan::default(), Tracker::default());
     let mut parents = Vec::<String>::new();
@@ -369,7 +387,7 @@ fn scan(part: &str, xml: &str) -> Result<Scan, DocxError> {
                     }
                     ("tcPr", "shd") => {
                         if let Some(c) = cell.filter(|c| c.1 + 2 == depth) {
-                            if shading(e) == Some(None) {
+                            if shading(e, theme) == Some(None) {
                                 out.cleared.insert(c.0.clone());
                             }
                         }
@@ -482,11 +500,12 @@ pub(crate) fn resolve_table_styles(
     main_part: &str,
     main_xml: &str,
     blocks: &mut [BodyBlock],
+    theme: &Theme,
 ) -> Result<(), DocxError> {
     let styles = match related_part(package, main_part, "/styles")? {
-        Some(part) => parse_styles(&part, &package.read_part_xml_utf8(&part)?)?,
+        Some(part) => parse_styles(&part, &package.read_part_xml_utf8(&part)?, theme)?,
         None => HashMap::new(),
     };
-    resolve_blocks(blocks, &styles, &scan(main_part, main_xml)?);
+    resolve_blocks(blocks, &styles, &scan(main_part, main_xml, theme)?);
     Ok(())
 }
