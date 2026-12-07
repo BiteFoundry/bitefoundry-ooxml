@@ -16,6 +16,51 @@ use quick_xml::events::BytesStart;
 /// `<w:pBdr>` children in `CT_PBdr` order.
 const PBDR_ORDER: &[&str] = &["top", "left", "bottom", "right", "between", "bar"];
 
+/// Standard ISO/IEC 29500-1 §17.18.2 `ST_Border` line values for paragraph and table borders.
+const BORDER_STYLES: &[&str] = &[
+    "nil",
+    "none",
+    "single",
+    "thick",
+    "double",
+    "dotted",
+    "dashed",
+    "dotDash",
+    "dotDotDash",
+    "triple",
+    "thinThickSmallGap",
+    "thickThinSmallGap",
+    "thinThickThinSmallGap",
+    "thinThickMediumGap",
+    "thickThinMediumGap",
+    "thinThickThinMediumGap",
+    "thinThickLargeGap",
+    "thickThinLargeGap",
+    "thinThickThinLargeGap",
+    "wave",
+    "doubleWave",
+    "dashSmallGap",
+    "dashDotStroked",
+    "threeDEmboss",
+    "threeDEngrave",
+    "outset",
+    "inset",
+];
+
+pub(crate) fn validate_border_style(edge: &str, style: &str) -> Result<(), DocxError> {
+    check_chars(style)?;
+    if style.trim().is_empty() {
+        return invalid(format!("{edge} border has no style"));
+    }
+    if !BORDER_STYLES.contains(&style) {
+        return invalid(format!(
+            "unknown {edge} border style {style:?}; expected an OOXML ST_Border value such as \
+             single, double, thick, dotted, dashed, none or nil"
+        ));
+    }
+    Ok(())
+}
+
 /// `<w:defaultTabStop w:val>` of the settings part the main part points to; 720 twips (ECMA-376)
 /// when the part or the element is missing.
 pub(crate) fn default_tab_stop(package: &OpcPackage, main_part: &str) -> Result<u32, DocxError> {
@@ -204,10 +249,7 @@ fn tab_xml(stop: &TabStop) -> String {
 }
 
 fn border_xml(edge: &str, spec: &BorderSpec) -> Result<String, DocxError> {
-    check_chars(&spec.style)?;
-    if spec.style.trim().is_empty() {
-        return invalid(format!("{edge} border has no style"));
-    }
+    validate_border_style(edge, &spec.style)?;
     let color = match spec.color.as_deref() {
         None => String::new(),
         Some(c) if c.eq_ignore_ascii_case("auto") => r#" w:color="auto""#.to_string(),

@@ -1,7 +1,7 @@
 //! Lossless table cell styling (`w:shd`, `w:vAlign`, `w:tcBorders`), grid-footprint resolution,
 //! and rectangular cell merge / split operations.
 
-use crate::edit::{check_chars, invalid, splice, splice_props_container, Batch};
+use crate::edit::{invalid, splice, splice_props_container, Batch};
 use crate::reader::{attr, hex_color, next, xml_reader, Mark, Ns, Tracker};
 use crate::types::{
     BorderSpec, CellBorders, CellVAlign, DocTarget, DocxError, PropChange, TableCellData,
@@ -357,7 +357,7 @@ fn fresh_tc(props: &str, inner: &str) -> String {
 // ---- edits ----
 
 fn border_xml(edge: &str, spec: &BorderSpec) -> Result<String, DocxError> {
-    check_chars(&spec.style)?;
+    crate::para_box::validate_border_style(edge, &spec.style)?;
     let color = match spec.color.as_deref() {
         None => String::new(),
         Some(c) if c.eq_ignore_ascii_case("auto") => r#" w:color="auto""#.to_string(),

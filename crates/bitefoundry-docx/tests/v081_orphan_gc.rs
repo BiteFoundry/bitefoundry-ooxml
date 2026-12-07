@@ -409,3 +409,59 @@ fn an_edit_that_detaches_nothing_leaves_the_package_parts_alone() {
     let saved = apply(&source, &[edit], &[]);
     assert_eq!(names(&saved), names(&source));
 }
+
+#[test]
+fn invalid_border_styles_are_rejected_for_paragraphs_and_table_cells() {
+    use bitefoundry_docx::{BorderSpec, CellBorders, DocxError, ParagraphBorders, PropChange};
+
+    let body = "<w:p><w:r><w:t>hi</w:t></w:r></w:p>\
+                <w:tbl><w:tblGrid><w:gridCol w:w=\"2000\"/></w:tblGrid>\
+                <w:tr><w:tc><w:p><w:r><w:t>c</w:t></w:r></w:p></w:tc></w:tr></w:tbl>";
+    let source = package(body, "", &[]);
+    let doc = DocxDocument::from_bytes(source, OpcConfig::default()).unwrap();
+    let bad = BorderSpec {
+        style: "bogus".to_string(),
+        size_eighths_pt: Some(6),
+        color: Some("1F4E79".to_string()),
+    };
+    let para_err = doc
+        .apply_edits_bytes(
+            &[DocEdit::SetParagraphProps {
+                path: "/body/p[1]".to_string(),
+                align: None,
+                spacing: None,
+                indent: None,
+                page_break_before: None,
+                tabs: PropChange::Keep,
+                borders: PropChange::Set(Box::new(ParagraphBorders {
+                    top: Some(bad.clone()),
+                    ..ParagraphBorders::default()
+                })),
+                shading: PropChange::Keep,
+            }],
+            &EditOptions::default(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(para_err, DocxError::InvalidEdit(ref m) if m.contains("bogus")),
+        "{para_err:?}"
+    );
+    let cell_err = doc
+        .apply_edits_bytes(
+            &[DocEdit::TableStyleCell {
+                cell_path: "/body/tbl[1]/tr[1]/tc[1]".to_string(),
+                shading: PropChange::Keep,
+                v_align: PropChange::Keep,
+                borders: Some(Box::new(CellBorders {
+                    top: Some(bad),
+                    ..CellBorders::default()
+                })),
+            }],
+            &EditOptions::default(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(cell_err, DocxError::InvalidEdit(ref m) if m.contains("bogus")),
+        "{cell_err:?}"
+    );
+}
