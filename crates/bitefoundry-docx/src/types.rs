@@ -1147,6 +1147,56 @@ pub struct SymbolItem {
     pub unicode: Option<char>,
 }
 
+/// A DrawingML chart (`<c:chart>` in a `<w:drawing>`) in a paragraph of the body or of a table
+/// cell, as its chart part's cached data describes it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ChartSummary {
+    /// Path of the chart, e.g. `/body/p[2]/chart[1]`; counted from 1 in its paragraph.
+    pub target: String,
+    /// Path of the paragraph that holds it.
+    pub para_path: String,
+    /// The plots of its plot area: `bar` (horizontal) or `column` for a bar chart, else the
+    /// element name without `Chart` (`line`, `pie`, `ofPie`, `line3D`, `scatter`), several
+    /// kinds joined with `+` (`column+line`). Empty when the chart part cannot be read.
+    pub chart_type: String,
+    /// The chart's own title, never an axis title.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub title: Option<String>,
+    /// Extent of the drawing, in EMU.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub width_emu: Option<i64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub height_emu: Option<i64>,
+    /// Cached category labels of the first series that has any (the X values of a scatter or
+    /// bubble chart; the innermost level of multi-level categories), each at its point index.
+    pub categories: Vec<String>,
+    pub series: Vec<ChartSeries>,
+}
+
+/// One series of a [`ChartSummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ChartSeries {
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub name: Option<String>,
+    /// Cached values as written (the Y values of a scatter or bubble chart), each at its point
+    /// index; an empty string where a point is missing.
+    pub values: Vec<String>,
+}
+
 /// Footnote vs endnote kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

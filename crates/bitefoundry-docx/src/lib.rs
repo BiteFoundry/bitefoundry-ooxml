@@ -3,6 +3,7 @@
 //! optional `ratatui 0.30` viewer (`tui`).
 
 pub mod blank;
+mod charts;
 pub mod comments;
 pub mod compare;
 pub mod edit;
@@ -51,10 +52,10 @@ pub use symbols::map_sym;
 pub use table_ops::{resolve_table_footprints, CellFootprint};
 pub use toc::{TocEntryInput, TocInfo};
 pub use types::{
-    BodyBlock, BorderSpec, CellBorders, CellVAlign, ColumnSpec, CommentItem, CompareOutcome,
-    CoreProperties, DiffEntry, DiffKind, DocDiff, DocEdit, DocOutline, DocStats, DocTarget,
-    DocumentProtection, DocxError, EditOptions, EditOutcome, FillChange, FillOutcome,
-    FloatingAnchor, FloatingWrap, GetContent, HeaderFooterAction, HeaderFooterKind,
+    BodyBlock, BorderSpec, CellBorders, CellVAlign, ChartSeries, ChartSummary, ColumnSpec,
+    CommentItem, CompareOutcome, CoreProperties, DiffEntry, DiffKind, DocDiff, DocEdit, DocOutline,
+    DocStats, DocTarget, DocumentProtection, DocxError, EditOptions, EditOutcome, FillChange,
+    FillOutcome, FloatingAnchor, FloatingWrap, GetContent, HeaderFooterAction, HeaderFooterKind,
     HeaderFooterRef, HeaderFooterSlot, HeadingItem, InlineSegment, ListKind, ListMarker, ListSpec,
     MathEquation, MathNode, NoteItem, NoteKind, PageFieldKind, PageMargins, PageNumberStyle,
     ParagraphAlign, ParagraphBorders, ParagraphData, ParagraphIndent, ParagraphSpacing, PropChange,
@@ -92,6 +93,7 @@ pub struct DocxDocument {
     pub(crate) textboxes: Vec<TextboxItem>,
     pub(crate) equations: Vec<MathEquation>,
     pub(crate) symbols: Vec<SymbolItem>,
+    pub(crate) charts: Vec<ChartSummary>,
 }
 
 impl DocxDocument {
@@ -280,6 +282,13 @@ impl DocxDocument {
     /// text of its paragraph.
     pub fn symbols(&self) -> &[SymbolItem] {
         &self.symbols
+    }
+
+    /// Every DrawingML chart in a paragraph of the body or of a table cell, in document order,
+    /// under a path of its own (`/body/p[2]/chart[1]`), with the type, title, categories and
+    /// series its chart part caches.
+    pub fn charts(&self) -> &[ChartSummary] {
+        &self.charts
     }
 
     /// Formats a timestamp with a Word date picture; see [`fields::evaluate_date`].
