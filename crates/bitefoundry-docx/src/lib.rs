@@ -58,11 +58,11 @@ pub use types::{
     HeaderFooterRef, HeaderFooterSlot, HeadingItem, InlineSegment, ListKind, ListMarker, ListSpec,
     MathEquation, MathNode, NoteItem, NoteKind, PageFieldKind, PageMargins, PageNumberStyle,
     ParagraphAlign, ParagraphBorders, ParagraphData, ParagraphIndent, ParagraphSpacing, PropChange,
-    ProtectionKind, RevisionItem, RevisionKind, SdtControl, SdtKind, SdtLock, SdtOption, SdtValue,
-    SectionBreakType, SectionColumns, SectionSetup, StyleSummary, StyledRunInput, SymbolItem,
-    TabAlign, TabLeader, TabStop, TableCellData, TableCellResolvedStyle, TableCellStep, TableData,
-    TableRowData, TextboxBranch, TextboxItem, VMerge, VertAlign, WatermarkAction, WatermarkSpec,
-    WrapSide,
+    ProtectionKind, RevisionItem, RevisionKind, SdtControl, SdtInsertKind, SdtKind, SdtLock,
+    SdtOption, SdtValue, SectionBreakType, SectionColumns, SectionSetup, StyleSummary,
+    StyledRunInput, SymbolItem, TabAlign, TabLeader, TabStop, TableCellData,
+    TableCellResolvedStyle, TableCellStep, TableData, TableRowData, TextboxBranch, TextboxItem,
+    VMerge, VertAlign, WatermarkAction, WatermarkSpec, WrapSide,
 };
 
 use bitefoundry_opc::OpcPackage;

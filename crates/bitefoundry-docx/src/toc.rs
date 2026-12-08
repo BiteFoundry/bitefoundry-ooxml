@@ -67,6 +67,25 @@ fn locate(scan: &StoryScan) -> Option<&RawField> {
     scan.fields.iter().find(is_toc)
 }
 
+/// A paragraph holding an empty TOC field for heading levels min to max, for the main part
+/// xml. [locate] only ever finds the first TOC field, so a second one is refused.
+pub(crate) fn field_paragraph(
+    part: &str,
+    xml: &str,
+    (min, max): (u8, u8),
+    hyperlinks: bool,
+) -> Result<String, DocxError> {
+    if locate(&scan_story(part, xml, "body", "/body")?).is_some() {
+        return Err(invalid(
+            "document already has a TOC field; use toc update instead",
+        ));
+    }
+    let h = if hyperlinks { " \\h" } else { "" };
+    Ok(format!(
+        r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "{min}-{max}"{h} \z \u </w:instrText></w:r>{SEPARATE}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#
+    ))
+}
+
 fn info(scan: &StoryScan, field: &RawField) -> TocInfo {
     let switches = match &field.kind {
         FieldKind::Toc { switches } => switches.clone(),

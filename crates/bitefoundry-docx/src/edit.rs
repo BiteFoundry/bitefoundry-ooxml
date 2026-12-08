@@ -14,7 +14,8 @@ use crate::reader::{
 };
 use crate::types::{
     DocEdit, DocTarget, DocxError, EditOptions, EditOutcome, HeaderFooterAction, ParagraphAlign,
-    ParagraphIndent, ParagraphSpacing, PropChange, StyledRunInput, VertAlign,
+    ParagraphIndent, ParagraphSpacing, PropChange, SdtInsertKind, SdtLock, StyledRunInput,
+    VertAlign,
 };
 use crate::DocxDocument;
 use bitefoundry_opc::{
@@ -187,6 +188,44 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
         }
         DocEdit::DeleteTable { path } => {
             return crate::table_ops::table_target(path).map(|_| ());
+        }
+        DocEdit::InsertToc {
+            min_level,
+            max_level,
+            ..
+        } => {
+            if *min_level < 1 || min_level > max_level || *max_level > 9 {
+                return invalid(format!(
+                    "TOC levels {min_level}-{max_level} are not within 1..=9"
+                ));
+            }
+            return Ok(());
+        }
+        DocEdit::InsertSdt {
+            after_path,
+            in_paragraph,
+            at_char,
+            kind,
+            alias,
+            tag,
+            placeholder,
+            ..
+        } => {
+            if after_path.is_some() && in_paragraph.is_some() {
+                return invalid("pass after_path or in_paragraph, not both".into());
+            }
+            if at_char.is_some() && in_paragraph.is_none() {
+                return invalid("at_char needs in_paragraph".into());
+            }
+            let mut texts: Vec<&String> = [alias, tag, placeholder].into_iter().flatten().collect();
+            match kind {
+                SdtInsertKind::Dropdown { options, .. } => {
+                    texts.extend(options.iter().flat_map(|o| [&o.display_text, &o.value]));
+                }
+                SdtInsertKind::Date { format } => texts.extend(format),
+                _ => {}
+            }
+            return texts.into_iter().try_for_each(|t| check_chars(t));
         }
         DocEdit::InsertTable { rows, cols, .. } if *rows == 0 || *cols == 0 => {
             return invalid(format!(
@@ -2147,6 +2186,72 @@ impl Batch<'_> {
             } => crate::math::apply_insert_equation(self, xml, path, latex, *display),
             DocEdit::SetEquation { target, latex } => {
                 crate::math::apply_set_equation(self, xml, target, latex)
+            }
+            DocEdit::InsertToc {
+                after_path,
+                min_level,
+                max_level,
+                use_hyperlinks,
+            } => {
+                let levels = (*min_level, *max_level);
+                let field = crate::toc::field_paragraph(self.part, xml, levels, *use_hyperlinks)?;
+                let found = scan(xml, self.part, None)?;
+                let (at, created, _) = self.insertion(&found, after_path, true)?;
+                self.outcome.created_paths.push(created);
+                Ok(splice(xml, vec![(at..at, field)]))
+            }
+            DocEdit::InsertSdt {
+                after_path,
+                in_paragraph,
+                at_char,
+                kind,
+                alias,
+                tag,
+                placeholder,
+                lock,
+                value,
+            } => {
+                let id = crate::sdt::next_id(xml, self.part)?;
+                // SetSdtValue refuses a content-locked control: the lock goes in after the value
+                let early = match value {
+                    Some(_) => SdtLock::Unlocked,
+                    None => *lock,
+                };
+                let (alias, tag, prompt) =
+                    (alias.as_deref(), tag.as_deref(), placeholder.as_deref());
+                let sdt =
+                    crate::sdt::control_xml(id, kind, alias, tag, prompt, early, value.is_none());
+                let found = scan(xml, self.part, None)?;
+                let edits = match in_paragraph {
+                    Some(path) => {
+                        let block = &found.blocks[found.index(&canonical(path)?)?];
+                        if !block.para {
+                            return invalid(format!("{path} is not a paragraph"));
+                        }
+                        crate::comments::splice_at_char(
+                            xml,
+                            self.part,
+                            &block.span,
+                            *at_char,
+                            &sdt,
+                        )?
+                    }
+                    None => {
+                        let (at, _, _) = self.insertion(&found, after_path, true)?;
+                        vec![(at..at, format!("<w:p>{sdt}</w:p>"))]
+                    }
+                };
+                let mut out = splice(xml, edits);
+                if let Some(value) = value {
+                    out = crate::sdt::apply_set_sdt_value(self, &out, &format!("id:{id}"), value)?;
+                    let id_tag = format!(r#"<w:id w:val="{id}"/>"#);
+                    let locked = format!("{id_tag}{}", crate::sdt::lock_xml(*lock));
+                    out = out.replacen(&id_tag, &locked, 1);
+                }
+                let controls = crate::sdt::controls(&out, self.part)?;
+                let made = controls.into_iter().find(|c| c.id == Some(id.to_string()));
+                self.outcome.created_paths.extend(made.map(|c| c.target));
+                Ok(out)
             }
         }
     }
