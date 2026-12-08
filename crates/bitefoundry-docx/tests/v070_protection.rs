@@ -118,6 +118,8 @@ fn insert_paragraph(text: &str) -> DocEdit {
         runs: run(text),
         heading_level: None,
         align: None,
+        style_id: None,
+        list: None,
     }
 }
 

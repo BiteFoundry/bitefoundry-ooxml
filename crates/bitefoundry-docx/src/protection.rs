@@ -116,7 +116,13 @@ fn formats(edit: &DocEdit) -> bool {
                 || indent.is_some()
                 || page_break_before.is_some()
         }
-        DocEdit::InsertParagraphAfter { runs, align, .. } => styled(runs) || align.is_some(),
+        DocEdit::InsertParagraphAfter {
+            runs,
+            align,
+            style_id,
+            list,
+            ..
+        } => styled(runs) || align.is_some() || style_id.is_some() || list.is_some(),
         _ => false,
     }
 }

@@ -314,7 +314,7 @@ fn scan_table(xml: &str, part: &str, path: &str) -> Result<Grid, DocxError> {
 }
 
 /// The canonical path of a table target.
-fn table_target(path: &str) -> Result<String, DocxError> {
+pub(crate) fn table_target(path: &str) -> Result<String, DocxError> {
     match DocTarget::parse(path)? {
         target @ DocTarget::Table { .. } => Ok(target.to_path_string()),
         _ => invalid(format!("{path}: not a table path")),

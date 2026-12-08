@@ -1613,8 +1613,28 @@ pub enum DocEdit {
         heading_level: Option<u8>,
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         align: Option<ParagraphAlign>,
+        /// Paragraph style of the new paragraph, resolved as in [`DocEdit::SetParagraphStyle`].
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        style_id: Option<String>,
+        /// List membership of the new paragraph, as in [`DocEdit::SetParagraphList`].
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        list: Option<ListSpec>,
     },
+    /// Removes the paragraph. A section break it holds moves to the paragraph right before it;
+    /// when no paragraph comes right before it the edit is refused.
     DeleteParagraph {
+        path: String,
+    },
+    /// Removes the whole table at `path` (`/body/tbl[N]`, or a nested table path); a body or cell
+    /// it leaves without a paragraph gets an empty one. The removal is never recorded as a
+    /// tracked change.
+    DeleteTable {
         path: String,
     },
     InsertTable {

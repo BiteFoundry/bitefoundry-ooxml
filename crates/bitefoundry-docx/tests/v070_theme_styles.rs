@@ -519,6 +519,8 @@ fn set_paragraph_style_adds_only_the_missing_built_in_and_refreshes_the_batch() 
         }],
         heading_level: Some(1),
         align: None,
+        style_id: None,
+        list: None,
     };
     let set_text = DocEdit::SetParagraph {
         path: "/body/p[1]".to_string(),
