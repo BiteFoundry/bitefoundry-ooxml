@@ -145,6 +145,14 @@ impl Rtf<'_> {
         if p.page_break_before {
             out.push_str("\\pagebb");
         }
+        let flow = [
+            (p.keep_next, "\\keepn"),
+            (p.keep_lines, "\\keep"),
+            (!p.widow_control, "\\nowidctlpar"),
+        ];
+        for (_, word) in flow.iter().filter(|f| f.0) {
+            out.push_str(word);
+        }
         if let Some(c) = p.shading.as_deref().and_then(|c| self.color(c)) {
             out.push_str(&format!("\\cbpat{c}"));
         }
@@ -287,6 +295,9 @@ impl Rtf<'_> {
             out.push_str("\\trowd\\trgaph108");
             if row.tbl_header {
                 out.push_str("\\trhdr");
+            }
+            if row.cant_split {
+                out.push_str("\\trkeep");
             }
             let mut col = usize::from(row.grid_before);
             let mut right = across(0, col);

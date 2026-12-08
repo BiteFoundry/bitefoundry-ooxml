@@ -7,8 +7,8 @@ use crate::types::{
     BodyBlock, BorderSpec, CellBorders, CellVAlign, CoreProperties, DocOutline, DocStats,
     DocTarget, DocxError, GetContent, HeadingItem, InlineSegment, NoteKind, PageFieldKind,
     ParagraphAlign, ParagraphData, ParagraphIndent, ParagraphSpacing, RevisionItem, RevisionKind,
-    SectionSetup, StyleSummary, SymbolItem, TableCellData, TableData, TableRowData, VMerge,
-    VertAlign,
+    SectionSetup, StyleSummary, SymbolItem, TableCellData, TableData, TableRowData, TableWidth,
+    VMerge, VertAlign,
 };
 use crate::DocxDocument;
 use bitefoundry_opc::{parse_relationships, rels_path_for, resolve_rel_target, OpcPackage};
@@ -690,6 +690,9 @@ struct ParaFmt {
     indent: ParagraphIndent,
     align: Option<ParagraphAlign>,
     page_break: Option<bool>,
+    keep_next: Option<bool>,
+    keep_lines: Option<bool>,
+    widow_control: Option<bool>,
     /// tab stops, borders and shading
     boxes: ParaBox,
 }
@@ -725,9 +728,15 @@ impl ParaFmt {
                     _ => ParagraphAlign::Left,
                 })
             }
-            "pageBreakBefore" => {
+            "pageBreakBefore" | "keepNext" | "keepLines" | "widowControl" => {
                 let off = |v: String| matches!(v.as_str(), "0" | "false" | "off");
-                self.page_break = Some(attr(e, "val").is_none_or(|v| !off(v)));
+                let on = Some(attr(e, "val").is_none_or(|v| !off(v)));
+                match local {
+                    "keepNext" => self.keep_next = on,
+                    "keepLines" => self.keep_lines = on,
+                    "widowControl" => self.widow_control = on,
+                    _ => self.page_break = on,
+                }
             }
             _ => {}
         }
@@ -749,6 +758,9 @@ impl ParaFmt {
         }
         self.align = self.align.or(base.align);
         self.page_break = self.page_break.or(base.page_break);
+        self.keep_next = self.keep_next.or(base.keep_next);
+        self.keep_lines = self.keep_lines.or(base.keep_lines);
+        self.widow_control = self.widow_control.or(base.widow_control);
         self.boxes = self.boxes.or(&base.boxes);
         self
     }
@@ -1138,6 +1150,9 @@ impl Para {
             borders: None,
             shading: None,
             page_break_before: false,
+            keep_next: false,
+            keep_lines: false,
+            widow_control: true,
             has_revisions: false,
             text: String::new(),
             segments: Vec::new(),
@@ -1504,6 +1519,9 @@ impl BodyWalk {
                     let fmt = styles.para_fmt(p.fmt, p.data.style.as_deref());
                     p.data.align = fmt.align.unwrap_or_default();
                     p.data.page_break_before = fmt.page_break.unwrap_or(false);
+                    p.data.keep_next = fmt.keep_next.unwrap_or(false);
+                    p.data.keep_lines = fmt.keep_lines.unwrap_or(false);
+                    p.data.widow_control = fmt.widow_control.unwrap_or(true);
                     p.data.spacing =
                         Some(fmt.spacing).filter(|s| *s != ParagraphSpacing::default());
                     p.data.indent = Some(fmt.indent).filter(|i| *i != ParagraphIndent::default());
@@ -1523,6 +1541,7 @@ impl BodyWalk {
                 path,
                 rows: Vec::new(),
                 grid_cols_dxa: Vec::new(),
+                width: None,
                 style: None,
                 borders: None,
             }),
@@ -1532,6 +1551,7 @@ impl BodyWalk {
                         cells: Vec::new(),
                         grid_before: 0,
                         tbl_header: false,
+                        cant_split: false,
                     });
                 }
             }
@@ -1602,6 +1622,16 @@ impl BodyWalk {
                     table.grid_cols_dxa.push(width);
                 }
             }
+            (_, "tbl", "tblPr", "tblW") if owned_by("tbl") => {
+                let w = attr(e, "w").and_then(|w| w.parse().ok());
+                if let Some(table) = self.tables.last_mut() {
+                    table.width = match attr(e, "type").as_deref() {
+                        Some("auto" | "nil") => None,
+                        Some("pct") => w.map(TableWidth::Pct),
+                        _ => w.map(TableWidth::Dxa),
+                    };
+                }
+            }
             (_, "tbl", "tblPr", "tblStyle") if owned_by("tbl") => {
                 if let Some(table) = self.tables.last_mut() {
                     table.style = attr(e, "val");
@@ -1620,11 +1650,14 @@ impl BodyWalk {
                     row.grid_before = n;
                 }
             }
-            (_, "tr", "trPr", "tblHeader") if owned_by("tr") => {
+            (_, "tr", "trPr", "tblHeader" | "cantSplit") if owned_by("tr") => {
                 let on =
                     attr(e, "val").is_none_or(|v| !matches!(v.as_str(), "0" | "false" | "off"));
                 if let Some(row) = self.tables.last_mut().and_then(|t| t.rows.last_mut()) {
-                    row.tbl_header = on;
+                    match local {
+                        "cantSplit" => row.cant_split = on,
+                        _ => row.tbl_header = on,
+                    }
                 }
             }
             (_, "tc", "tcPr", "gridSpan") if owned_by("tc") => {
@@ -1740,7 +1773,10 @@ impl BodyWalk {
             "outlineLvl" if (parent, grand) == ("pPr", "p") => {
                 p.outline = attr(e, "val").and_then(|v| v.parse().ok());
             }
-            "spacing" | "ind" | "jc" | "pageBreakBefore" if (parent, grand) == ("pPr", "p") => {
+            "spacing" | "ind" | "jc" | "pageBreakBefore" | "keepNext" | "keepLines"
+            | "widowControl"
+                if (parent, grand) == ("pPr", "p") =>
+            {
                 p.fmt.apply(local, e)
             }
             "numId" if (parent, grand) == ("numPr", "pPr") && up(3) == "p" => {

@@ -432,6 +432,9 @@ fn invalid_border_styles_are_rejected_for_paragraphs_and_table_cells() {
                 spacing: None,
                 indent: None,
                 page_break_before: None,
+                keep_next: None,
+                keep_lines: None,
+                widow_control: None,
                 tabs: PropChange::Keep,
                 borders: PropChange::Set(Box::new(ParagraphBorders {
                     top: Some(bad.clone()),

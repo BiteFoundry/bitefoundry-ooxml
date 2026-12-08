@@ -1,11 +1,11 @@
 //! Lossless table cell styling (`w:shd`, `w:vAlign`, `w:tcBorders`), grid-footprint resolution,
 //! and rectangular cell merge / split operations.
 
-use crate::edit::{invalid, splice, splice_props_container, Batch};
+use crate::edit::{grid_xml, invalid, on_off, splice, splice_props_container, Batch};
 use crate::reader::{attr, hex_color, next, xml_reader, Mark, Ns, Tracker};
 use crate::types::{
     BorderSpec, CellBorders, CellVAlign, DocTarget, DocxError, PropChange, TableCellData,
-    TableData, TableRowData, VMerge,
+    TableData, TableRowData, TableWidth, VMerge,
 };
 use quick_xml::escape::escape;
 use quick_xml::events::{BytesStart, Event};
@@ -54,6 +54,22 @@ pub const TBLPR_ORDER: &[&str] = &[
     "tblCaption",
     "tblDescription",
     "tblPrChange",
+];
+
+/// ECMA-376 `CT_TrPrBase` child order.
+pub const TRPR_ORDER: &[&str] = &[
+    "cnfStyle",
+    "divId",
+    "gridBefore",
+    "gridAfter",
+    "wBefore",
+    "wAfter",
+    "cantSplit",
+    "trHeight",
+    "tblHeader",
+    "tblCellSpacing",
+    "jc",
+    "hidden",
 ];
 
 /// ECMA-376 `CT_TcBorders` / `CT_TblBorders` child order (`start`/`end` share `left`/`right`).
@@ -163,11 +179,27 @@ impl Tc {
         let raw = self.tcpr.clone().map(|t| &xml[t]);
         splice_props_container(raw, "w:tcPr", TCPR_ORDER, sets)
     }
+
+    /// The splice that puts `sets` into the cell's `<w:tcPr>`.
+    fn set_props(&self, xml: &str, sets: &[(&str, String)]) -> (Range<usize>, String) {
+        let tcpr = self.tcpr_xml(xml, sets);
+        match &self.tcpr {
+            Some(old) => (old.clone(), tcpr),
+            None if self.close == self.span.end => (
+                self.span.clone(),
+                format!("{}{tcpr}<w:p/></w:tc>", self.head(xml)),
+            ),
+            None => (self.open_end..self.open_end, tcpr),
+        }
+    }
 }
 
 #[derive(Default)]
 struct Tr {
     grid_before: usize,
+    trpr: Option<Range<usize>>,
+    /// where a new `<w:trPr>` goes: after the `<w:tr>` start tag and its `<w:tblPrEx>`
+    props_at: usize,
     cells: Vec<Tc>,
 }
 
@@ -177,6 +209,10 @@ struct Grid {
     /// `<w:tblGrid>` column widths
     cols: Vec<u32>,
     rows: Vec<Tr>,
+    /// end of the `<w:tbl>` start tag
+    open_end: usize,
+    tblpr: Option<Range<usize>>,
+    tblgrid: Option<Range<usize>>,
 }
 
 impl Grid {
@@ -188,13 +224,19 @@ impl Grid {
                 let width = attr(e, "w").and_then(|w| w.parse().ok());
                 self.cols.push(width.unwrap_or(0));
             }
-            ([], "tr") => self.rows.push(Tr::default()),
+            ([], "tr") => self.rows.push(Tr {
+                props_at: span.end,
+                ..Tr::default()
+            }),
+            ([], "tblPr") => self.tblpr = Some(span.clone()),
+            ([], "tblGrid") => self.tblgrid = Some(span.clone()),
             _ => {}
         }
         let Some(row) = self.rows.last_mut() else {
             return;
         };
         match (at, name) {
+            (["tr"], "trPr") => row.trpr = Some(span.clone()),
             (["tr", "trPr"], "gridBefore") => row.grid_before = number().unwrap_or(0),
             (["tr"], "tc") => row.cells.push(Tc {
                 open_end: span.end,
@@ -229,6 +271,19 @@ impl Grid {
 
     /// Takes the end tag (or the whole empty element) of an element [`Grid::start`] saw.
     fn end(&mut self, at: &[&str], name: &str, span: Range<usize>) {
+        let closed = |r: Option<Range<usize>>| r.map(|r| r.start..span.end);
+        match (at, name) {
+            ([], "tblPr") => self.tblpr = closed(self.tblpr.take()),
+            ([], "tblGrid") => self.tblgrid = closed(self.tblgrid.take()),
+            _ => {}
+        }
+        if let Some(row) = self.rows.last_mut() {
+            match (at, name) {
+                (["tr"], "tblPrEx") => row.props_at = span.end,
+                (["tr"], "trPr") => row.trpr = closed(row.trpr.take()),
+                _ => {}
+            }
+        }
         let Some(cell) = self.rows.last_mut().and_then(|r| r.cells.last_mut()) else {
             return;
         };
@@ -258,6 +313,13 @@ impl Grid {
         footprints(self.rows.iter().map(|r| (r.grid_before, cells(r))))
     }
 
+    /// Grid columns the table has: what `<w:tblGrid>` lists, or more when a row reaches further.
+    fn logical_cols(&self) -> usize {
+        let reach = |r: &Tr| r.grid_before + r.cells.iter().map(|c| c.grid_span).sum::<usize>();
+        let widest = self.rows.iter().map(reach).max().unwrap_or(0);
+        widest.max(self.cols.len())
+    }
+
     /// `<w:tcW>` for grid columns `col..col + span`, when `<w:tblGrid>` has them all.
     fn tcw(&self, col: usize, span: usize) -> Option<String> {
         let width: u32 = self.cols.get(col..col + span)?.iter().sum();
@@ -285,6 +347,7 @@ fn scan_table(xml: &str, part: &str, path: &str) -> Result<Grid, DocxError> {
                     names.push(name.to_string());
                 } else if matches!(mark, Mark::Table(found) if found == path) {
                     base = Some(tracker.depth);
+                    grid.open_end = span.end;
                 }
                 matches!(event, Event::Empty(_))
             }
@@ -445,16 +508,78 @@ pub(crate) fn apply_style_cell(
         }
     }
 
-    let tcpr = cell.tcpr_xml(xml, &sets);
-    let edit = match &cell.tcpr {
-        Some(old) => (old.clone(), tcpr),
-        None if cell.close == cell.span.end => (
-            cell.span.clone(),
-            format!("{}{tcpr}<w:p/></w:tc>", cell.head(xml)),
-        ),
-        None => (cell.open_end..cell.open_end, tcpr),
+    Ok(splice(xml, vec![cell.set_props(xml, &sets)]))
+}
+
+pub(crate) fn apply_table_layout(
+    batch: &mut Batch<'_>,
+    xml: &str,
+    table_path: &str,
+    width: Option<TableWidth>,
+    col_widths: Option<&[u32]>,
+) -> Result<String, DocxError> {
+    let path = table_target(table_path)?;
+    let grid = scan_table(xml, batch.part, &path)?;
+    let sum = |widths: &[u32]| widths.iter().map(|w| u64::from(*w)).sum::<u64>();
+    let mut tblw = width.map(|w| match w {
+        TableWidth::Dxa(w) => (u64::from(w), "dxa"),
+        TableWidth::Pct(w) => (u64::from(w), "pct"),
+    });
+    let tblpr = grid.tblpr.clone();
+    let tblpr_at = tblpr.clone().unwrap_or(grid.open_end..grid.open_end);
+    let (mut sets, mut edits) = (Vec::new(), Vec::new());
+    if let Some(cols) = col_widths {
+        let n = grid.logical_cols();
+        if cols.len() != n || cols.contains(&0) {
+            return invalid(format!(
+                "{path}: needs {n} column widths above 0, got {cols:?}"
+            ));
+        }
+        tblw = tblw.or(Some((sum(cols), "dxa")));
+        let fixed = r#"<w:tblLayout w:type="fixed"/>"#;
+        sets.push(("tblLayout", fixed.to_string()));
+        // before the `<w:tblPr>` splice, so that a new `<w:tblPr>` lands in front of a new grid
+        let at = grid.tblgrid.clone().unwrap_or(tblpr_at.end..tblpr_at.end);
+        edits.push((at, grid_xml(cols)));
+        for cell in grid.rows.iter().flat_map(|r| &r.cells) {
+            let w = sum(&cols[cell.col..cell.col + cell.grid_span]);
+            let tcw = format!(r#"<w:tcW w:w="{w}" w:type="dxa"/>"#);
+            edits.push(cell.set_props(xml, &[("tcW", tcw)]));
+        }
+    }
+    if let Some((w, unit)) = tblw {
+        let tblw = format!(r#"<w:tblW w:w="{w}" w:type="{unit}"/>"#);
+        sets.push(("tblW", tblw));
+    }
+    let old = tblpr.map(|t| &xml[t]);
+    let new = splice_props_container(old, "w:tblPr", TBLPR_ORDER, &sets);
+    edits.push((tblpr_at, new));
+    Ok(splice(xml, edits))
+}
+
+pub(crate) fn apply_row_props(
+    batch: &mut Batch<'_>,
+    xml: &str,
+    table_path: &str,
+    row: usize,
+    cant_split: Option<bool>,
+    tbl_header: Option<bool>,
+) -> Result<String, DocxError> {
+    let path = table_target(table_path)?;
+    let grid = scan_table(xml, batch.part, &path)?;
+    let Some(tr) = row.checked_sub(1).and_then(|r| grid.rows.get(r)) else {
+        let rows = grid.rows.len();
+        return invalid(format!("{path}: no row {row}, the table has {rows}"));
     };
-    Ok(splice(xml, vec![edit]))
+    let flags = [("cantSplit", cant_split), ("tblHeader", tbl_header)];
+    let sets: Vec<(&str, String)> = flags
+        .into_iter()
+        .filter_map(|(name, on)| Some(on_off(name, on?)))
+        .collect();
+    let old = tr.trpr.clone().map(|t| &xml[t]);
+    let new = splice_props_container(old, "w:trPr", TRPR_ORDER, &sets);
+    let at = tr.trpr.clone().unwrap_or(tr.props_at..tr.props_at);
+    Ok(splice(xml, vec![(at, new)]))
 }
 
 pub(crate) fn apply_merge_cells(

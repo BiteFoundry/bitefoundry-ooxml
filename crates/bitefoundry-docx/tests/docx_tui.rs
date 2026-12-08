@@ -47,6 +47,9 @@ fn para_data(path: &str, segments: Vec<InlineSegment>) -> ParagraphData {
         borders: None,
         shading: None,
         page_break_before: false,
+        keep_next: false,
+        keep_lines: false,
+        widow_control: true,
         has_revisions: false,
         text: String::new(),
         segments,
@@ -95,9 +98,11 @@ fn table(path: &str, rows: Vec<Vec<Vec<BodyBlock>>>) -> BodyBlock {
                     .collect(),
                 grid_before: 0,
                 tbl_header: false,
+                cant_split: false,
             })
             .collect(),
         grid_cols_dxa: Vec::new(),
+        width: None,
         style: None,
         borders: None,
     })
