@@ -131,6 +131,8 @@ fn blank_document_add_reply_resolve_and_delete_a_thread() {
                 runs: runs("둘째 문단", false),
                 heading_level: None,
                 align: None,
+                style_id: None,
+                list: None,
             },
             // inside one run: both ends cut it
             add((P1, Some(6)), (None, Some(9)), "첫 줄\n둘째 <줄>"),

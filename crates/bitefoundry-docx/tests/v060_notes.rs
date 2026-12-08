@@ -493,6 +493,8 @@ fn annotated_markdown_lists_only_the_notes_its_target_refers_to() {
                 }],
                 heading_level: None,
                 align: None,
+                style_id: None,
+                list: None,
             },
             add(Footnote, P1, None, "각주 본문"),
             add(Endnote, P1, Some(1), "미주 본문"),

@@ -170,8 +170,24 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
         DocEdit::InsertParagraphAfter {
             runs,
             heading_level,
+            style_id,
+            list,
             ..
-        } => (runs, *heading_level),
+        } => {
+            if let Some(id) = style_id {
+                if id.trim().is_empty() {
+                    return invalid("paragraph style id is empty".into());
+                }
+                check_chars(id)?;
+            }
+            if let Some(spec) = list.as_ref().filter(|s| s.level > 8) {
+                return invalid(format!("list level {} is not 0..=8", spec.level));
+            }
+            (runs, *heading_level)
+        }
+        DocEdit::DeleteTable { path } => {
+            return crate::table_ops::table_target(path).map(|_| ());
+        }
         DocEdit::InsertTable { rows, cols, .. } if *rows == 0 || *cols == 0 => {
             return invalid(format!(
                 "a table needs rows and columns, not {rows} x {cols}"
@@ -1639,6 +1655,8 @@ impl Batch<'_> {
                 runs,
                 heading_level,
                 align,
+                style_id,
+                list,
             } => {
                 let found = scan(xml, self.part, None)?;
                 let (at, created, _) = self.insertion(&found, after_path, true)?;
@@ -1674,11 +1692,15 @@ impl Batch<'_> {
                         body.push_str(&piece);
                     }
                 }
-                self.outcome.created_paths.push(created);
-                Ok(splice(
-                    xml,
-                    vec![(at..at, format!("<w:p>{ppr}{body}</w:p>"))],
-                ))
+                self.outcome.created_paths.push(created.clone());
+                let mut out = splice(xml, vec![(at..at, format!("<w:p>{ppr}{body}</w:p>"))]);
+                if let Some(id) = style_id {
+                    out = crate::styles_edit::set_paragraph_style(self, &out, &created, id)?;
+                }
+                if list.is_some() {
+                    out = crate::numbering::apply_set_list(self, &out, &created, list.as_ref())?;
+                }
+                Ok(out)
             }
             DocEdit::DeleteParagraph { path } => {
                 let path = canonical(path)?;
@@ -1722,8 +1744,30 @@ impl Batch<'_> {
                 // range markers whose partner lives elsewhere move to a neighbouring paragraph
                 let (ends, starts) = para.unmatched(xml);
                 let (prev, next) = found.siblings(i);
+                // the block right before it and whether it is the last one, tables included
+                let parent = block.parent();
+                let same = |b: &&Block| b.parent() == parent;
+                let before = found.blocks[..i].iter().rfind(same);
+                let last = !found.blocks[i + 1..].iter().any(|b| b.parent() == parent);
+                // a section break goes to the paragraph right before it: on any other block it
+                // would move a table into the next section
+                let sect = para.kids.iter().find(|k| k.0 == "sectPr");
+                let sect = sect.map(|k| xml[k.1.clone()].to_string());
+                let host = match (&sect, before) {
+                    (None, _) => None,
+                    (Some(_), Some(b)) if b.para => Some(b.path.clone()),
+                    _ => {
+                        return invalid(format!(
+                            "{path} holds the section break of the section it ends and no \
+                             paragraph comes right before it; empty it with set --text \"\" instead"
+                        ));
+                    }
+                };
+                // a cell has to end with a paragraph, also when a table comes right before
+                let cell_tail = parent != "/body" && last && before.is_some_and(|b| !b.para);
+                let filler = (prev.is_none() && next.is_none()) || cell_tail;
                 let mut edits = vec![(block.span.clone(), String::new())];
-                if prev.is_none() && next.is_none() {
+                if filler {
                     edits[0].1 = match ends.len() + starts.len() {
                         0 => "<w:p/>".to_string(),
                         _ => format!("<w:p>{ends}{starts}</w:p>"),
@@ -1733,12 +1777,31 @@ impl Batch<'_> {
                 let to_prev = format!("{ends}{}", only(next.is_none(), &starts));
                 let to_next = format!("{}{starts}", only(prev.is_none(), &ends));
                 for (target, at_start, markers) in [(prev, false, to_prev), (next, true, to_next)] {
-                    if let Some(target) = target.filter(|_| !markers.is_empty()) {
+                    if let Some(target) = target.filter(|_| !filler && !markers.is_empty()) {
                         let host = scan(xml, self.part, Some(&target.path))?.para;
                         edits.extend(host.map(|h| h.inject(xml, at_start, &markers)));
                     }
                 }
-                Ok(splice(xml, edits))
+                crate::orphan_gc::record_span(self, xml, &block.span)?;
+                let out = splice(xml, edits);
+                // the break is added once the paragraph is gone, so no two edits overlap
+                let (Some(host), Some(sect)) = (host, sect) else {
+                    return Ok(out);
+                };
+                let found = scan(&out, self.part, Some(&host))?;
+                let span = found.blocks[found.index(&host)?].span.clone();
+                let p = found.para.ok_or(DocxError::TargetNotFound(host))?;
+                if p.kids.iter().any(|k| k.0 == "sectPr") {
+                    return invalid(format!(
+                        "{path} holds a section break and the paragraph before it ends a \
+                         section too; empty it with set --text \"\" instead"
+                    ));
+                }
+                Ok(splice_ppr(&out, &p, span, &[("sectPr", sect)]))
+            }
+            DocEdit::DeleteTable { path } => {
+                let path = canonical(path)?;
+                self.remove_table(xml, &path)
             }
             DocEdit::InsertTable {
                 after_path,
@@ -2120,7 +2183,7 @@ impl Batch<'_> {
     }
 
     /// Cuts the table at `path` out; a body or cell it leaves without a paragraph gets an empty one.
-    fn remove_table(&self, xml: &str, path: &str) -> Result<String, DocxError> {
+    fn remove_table(&mut self, xml: &str, path: &str) -> Result<String, DocxError> {
         let found = scan(xml, self.part, None)?;
         let i = found.index(path)?;
         let filler = match found.siblings(i) {
@@ -2128,6 +2191,7 @@ impl Batch<'_> {
             _ => "",
         };
         let span = found.blocks[i].span.clone();
+        crate::orphan_gc::record_span(self, xml, &span)?;
         Ok(splice(xml, vec![(span, filler.to_string())]))
     }
 

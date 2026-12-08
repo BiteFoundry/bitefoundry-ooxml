@@ -150,6 +150,8 @@ fn insert(after: Option<&str>, text: &str) -> DocEdit {
         runs: vec![run(text)],
         heading_level: None,
         align: None,
+        style_id: None,
+        list: None,
     }
 }
 
@@ -356,6 +358,8 @@ fn blank_document_opens_edits_saves_and_reopens() {
             runs: vec![run("Chapter\tone\nline two")],
             heading_level: Some(2),
             align: Some(ParagraphAlign::Right),
+            style_id: None,
+            list: None,
         },
     ];
     let outcome = blank.apply_edits_save(&dst, &edits, &opts()).unwrap();
@@ -911,6 +915,8 @@ fn invalid_or_failing_edits_write_nothing() {
             runs: vec![],
             heading_level: Some(10),
             align: None,
+            style_id: None,
+            list: None,
         },
         DocEdit::InsertTable {
             after_path: None,

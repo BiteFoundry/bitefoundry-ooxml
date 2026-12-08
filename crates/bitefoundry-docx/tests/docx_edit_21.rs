@@ -475,6 +475,8 @@ fn track_all_changes_records_set_insert_and_delete_on_plain_paragraphs() {
             runs: vec![run("새 문단")],
             heading_level: None,
             align: None,
+            style_id: None,
+            list: None,
         },
         DocEdit::DeleteParagraph {
             path: "/body/p[3]".into(),

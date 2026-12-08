@@ -131,6 +131,8 @@ fn rejecting_a_tracked_inserted_paragraph_removes_it() {
         }],
         heading_level: None,
         align: None,
+        style_id: None,
+        list: None,
     };
     let opts = EditOptions {
         track_all_changes: true,
