@@ -1906,6 +1906,82 @@ pub enum DocEdit {
         target: String,
         latex: String,
     },
+    /// Adds a paragraph holding an empty table-of-contents field for heading levels
+    /// `min_level` to `max_level` (1 to 9); [`crate::DocxDocument::update_toc_bytes`] fills it.
+    /// `after_path` is as in [`DocEdit::InsertParagraphAfter`]. A document that already has a
+    /// TOC field is refused.
+    InsertToc {
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        after_path: Option<String>,
+        #[cfg_attr(feature = "serde", serde(default = "default_toc_min"))]
+        min_level: u8,
+        #[cfg_attr(feature = "serde", serde(default = "default_toc_max"))]
+        max_level: u8,
+        /// Whether entries link to their headings (`h`).
+        #[cfg_attr(feature = "serde", serde(default = "default_true"))]
+        use_hyperlinks: bool,
+    },
+    /// Adds a content control among the runs of a paragraph: the paragraph at `in_paragraph`,
+    /// before character `at_char` (`None`: at its end), or else a new paragraph placed by
+    /// `after_path` as in [`DocEdit::InsertParagraphAfter`]. `value` is set as
+    /// [`DocEdit::SetSdtValue`] would; without one the control shows `placeholder`. The path of
+    /// the new control (`/body/p[2]/sdt[1]`) is reported in `created_paths`.
+    InsertSdt {
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        after_path: Option<String>,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        in_paragraph: Option<String>,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        at_char: Option<usize>,
+        kind: SdtInsertKind,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        alias: Option<String>,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        tag: Option<String>,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        placeholder: Option<String>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        lock: SdtLock,
+        #[cfg_attr(feature = "serde", serde(default))]
+        value: Option<SdtValue>,
+    },
+}
+
+#[cfg(feature = "serde")]
+fn default_toc_min() -> u8 {
+    1
+}
+
+#[cfg(feature = "serde")]
+fn default_toc_max() -> u8 {
+    3
+}
+
+#[cfg(feature = "serde")]
+fn default_true() -> bool {
+    true
+}
+
+/// The kind of content control [`DocEdit::InsertSdt`] makes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(tag = "kind", rename_all = "snake_case"))]
+pub enum SdtInsertKind {
+    Checkbox,
+    /// A drop-down list, or with `combo_box` a combo box, which also takes text not on its list.
+    Dropdown {
+        #[cfg_attr(feature = "serde", serde(default))]
+        options: Vec<SdtOption>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        combo_box: bool,
+    },
+    /// `format` is the `<w:dateFormat>` picture; `yyyy-MM-dd` without one.
+    Date {
+        #[cfg_attr(feature = "serde", serde(default))]
+        format: Option<String>,
+    },
+    PlainText,
+    RichText,
 }
 
 /// What kind of content control a `<w:sdt>` is, with the state that kind keeps.

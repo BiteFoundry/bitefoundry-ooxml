@@ -13,7 +13,7 @@ use crate::edit::{check_chars, invalid, replace_xml_attr, splice, Batch};
 use crate::fields::{esc_attr, evaluate_date, run_xml};
 use crate::page_setup::{children, on, Kid};
 use crate::reader::{decode_ref, is_opaque, next, xml_err, xml_reader, Mark, Ns, Tracker};
-use crate::types::{DocxError, SdtControl, SdtKind, SdtLock, SdtOption, SdtValue};
+use crate::types::{DocxError, SdtControl, SdtInsertKind, SdtKind, SdtLock, SdtOption, SdtValue};
 use quick_xml::events::Event;
 use std::ops::Range;
 
@@ -441,6 +441,82 @@ fn describe(xml: &str, part: &str, raw: &mut RawSdt) -> Result<(), DocxError> {
         }
     }
     Ok(())
+}
+
+/// A `<w:id>` no control of xml has.
+pub(crate) fn next_id(xml: &str, part: &str) -> Result<i64, DocxError> {
+    let sdts = scan(xml, part)?;
+    let ids = sdts
+        .iter()
+        .filter_map(|s| s.control.id.as_ref()?.parse().ok());
+    Ok(ids.max().unwrap_or(0) + 1)
+}
+
+pub(crate) fn lock_xml(lock: SdtLock) -> String {
+    let val = match lock {
+        SdtLock::Unlocked => return String::new(),
+        SdtLock::ContentLocked => "contentLocked",
+        SdtLock::SdtLocked => "sdtLocked",
+        SdtLock::SdtContentLocked => "sdtContentLocked",
+    };
+    format!(r#"<w:lock w:val="{val}"/>"#)
+}
+
+/// The source of a new control to go among the runs of a paragraph. With prompt it shows
+/// placeholder as its prompt text; a checkbox shows its unchecked box either way.
+pub(crate) fn control_xml(
+    id: i64,
+    kind: &SdtInsertKind,
+    alias: Option<&str>,
+    tag: Option<&str>,
+    placeholder: Option<&str>,
+    lock: SdtLock,
+    prompt: bool,
+) -> String {
+    let mut pr = String::new();
+    for (name, val) in [("alias", alias), ("tag", tag)] {
+        if let Some(val) = val {
+            pr.push_str(&format!(r#"<w:{name} w:val="{}"/>"#, esc_attr(val)));
+        }
+    }
+    pr.push_str(&format!(r#"<w:id w:val="{id}"/>{}"#, lock_xml(lock)));
+    let checkbox = *kind == SdtInsertKind::Checkbox;
+    if prompt && placeholder.is_some() && !checkbox {
+        pr.push_str("<w:showingPlcHdr/>");
+    }
+    let mut run = run_xml("", placeholder.unwrap_or(""));
+    match kind {
+        SdtInsertKind::Checkbox => {
+            // the namespace is declared here, as InsertImage does for wp and a
+            pr.push_str(r#"<w14:checkbox xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w14:checked w14:val="0"/><w14:checkedState w14:val="2611" w14:font="Segoe UI Symbol"/><w14:uncheckedState w14:val="2610" w14:font="Segoe UI Symbol"/></w14:checkbox>"#);
+            let font = r#"<w:rPr><w:rFonts w:ascii="Segoe UI Symbol" w:hAnsi="Segoe UI Symbol" w:eastAsia="Segoe UI Symbol"/></w:rPr>"#;
+            run = format!("<w:r>{font}<w:t>\u{2610}</w:t></w:r>");
+        }
+        SdtInsertKind::Dropdown { options, combo_box } => {
+            let list = if *combo_box {
+                "comboBox"
+            } else {
+                "dropDownList"
+            };
+            pr.push_str(&format!("<w:{list}>"));
+            for o in options {
+                let (text, value) = (esc_attr(&o.display_text), esc_attr(&o.value));
+                pr.push_str(&format!(
+                    r#"<w:listItem w:displayText="{text}" w:value="{value}"/>"#
+                ));
+            }
+            pr.push_str(&format!("</w:{list}>"));
+        }
+        SdtInsertKind::Date { format } => {
+            let picture = esc_attr(format.as_deref().unwrap_or("yyyy-MM-dd"));
+            pr.push_str(&format!(
+                r#"<w:date><w:dateFormat w:val="{picture}"/><w:storeMappedDataAs w:val="dateTime"/><w:calendar w:val="gregorian"/></w:date>"#
+            ));
+        }
+        SdtInsertKind::PlainText => pr.push_str("<w:text/>"),
+        SdtInsertKind::RichText => pr.push_str("<w:richText/>"),
+    }
+    format!("<w:sdt><w:sdtPr>{pr}</w:sdtPr><w:sdtContent>{run}</w:sdtContent></w:sdt>")
 }
 
 /// The control selector names: a control path, id:`<w:id>` or tag:`<w:tag>`.
