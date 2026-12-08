@@ -4,10 +4,11 @@
 use crate::para_box::{ParaBox, Shd};
 use crate::theme::Theme;
 use crate::types::{
-    BodyBlock, BorderSpec, CellBorders, CellVAlign, DocOutline, DocStats, DocTarget, DocxError,
-    GetContent, HeadingItem, InlineSegment, NoteKind, PageFieldKind, ParagraphAlign, ParagraphData,
-    ParagraphIndent, ParagraphSpacing, RevisionItem, RevisionKind, SectionSetup, StyleSummary,
-    SymbolItem, TableCellData, TableData, TableRowData, VMerge, VertAlign,
+    BodyBlock, BorderSpec, CellBorders, CellVAlign, CoreProperties, DocOutline, DocStats,
+    DocTarget, DocxError, GetContent, HeadingItem, InlineSegment, NoteKind, PageFieldKind,
+    ParagraphAlign, ParagraphData, ParagraphIndent, ParagraphSpacing, RevisionItem, RevisionKind,
+    SectionSetup, StyleSummary, SymbolItem, TableCellData, TableData, TableRowData, VMerge,
+    VertAlign,
 };
 use crate::DocxDocument;
 use bitefoundry_opc::{parse_relationships, rels_path_for, resolve_rel_target, OpcPackage};
@@ -244,6 +245,39 @@ pub(crate) fn related_part(
     Ok(rel
         .map(|r| resolve_rel_target(source, &r.target))
         .transpose()?)
+}
+
+/// The core properties part the package root relates to; the default when it relates to none.
+pub(crate) fn core_properties(package: &OpcPackage) -> Result<CoreProperties, DocxError> {
+    let mut props = CoreProperties::default();
+    let Some(part) = related_part(package, "", "/metadata/core-properties")? else {
+        return Ok(props);
+    };
+    let xml = package.read_part_xml_utf8(&part)?;
+    let mut reader = xml_reader(&xml[bitefoundry_opc::strip_utf8_bom(xml.as_bytes()).1..]);
+    let mut text = String::new();
+    loop {
+        match next(&mut reader, &part)?.1 {
+            Event::Start(_) => text.clear(),
+            Event::Text(t) => text.push_str(&t.xml10_content()),
+            Event::CData(t) => text.push_str(&t.xml10_content()),
+            Event::GeneralRef(r) => text.push(decode_ref(&r, &part)?),
+            Event::End(e) => {
+                let value = Some(text.trim().to_string()).filter(|v| !v.is_empty());
+                match e.local_name().as_ref() {
+                    "title" => props.title = value,
+                    "creator" => props.creator = value,
+                    "subject" => props.subject = value,
+                    "description" => props.description = value,
+                    "keywords" => props.keywords = value,
+                    _ => {}
+                }
+                text.clear();
+            }
+            Event::Eof => return Ok(props),
+            _ => {}
+        }
+    }
 }
 
 /// Relationship id to part for every internal relationship of `source`.

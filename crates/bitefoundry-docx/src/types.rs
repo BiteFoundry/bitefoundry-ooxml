@@ -563,6 +563,18 @@ pub struct DocStats {
     pub tables: usize,
 }
 
+/// The Dublin Core fields of the package's core properties part; `None` for one that is absent
+/// or blank.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CoreProperties {
+    pub title: Option<String>,
+    pub creator: Option<String>,
+    pub subject: Option<String>,
+    pub description: Option<String>,
+    pub keywords: Option<String>,
+}
+
 /// Inline content segment inside a paragraph.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
