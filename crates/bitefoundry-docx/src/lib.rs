@@ -52,16 +52,17 @@ pub use table_ops::{resolve_table_footprints, CellFootprint};
 pub use toc::{TocEntryInput, TocInfo};
 pub use types::{
     BodyBlock, BorderSpec, CellBorders, CellVAlign, ColumnSpec, CommentItem, CompareOutcome,
-    DiffEntry, DiffKind, DocDiff, DocEdit, DocOutline, DocStats, DocTarget, DocumentProtection,
-    DocxError, EditOptions, EditOutcome, FillChange, FillOutcome, FloatingAnchor, FloatingWrap,
-    GetContent, HeaderFooterAction, HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot,
-    HeadingItem, InlineSegment, ListKind, ListMarker, ListSpec, MathEquation, MathNode, NoteItem,
-    NoteKind, PageFieldKind, PageMargins, PageNumberStyle, ParagraphAlign, ParagraphBorders,
-    ParagraphData, ParagraphIndent, ParagraphSpacing, PropChange, ProtectionKind, RevisionItem,
-    RevisionKind, SdtControl, SdtKind, SdtLock, SdtOption, SdtValue, SectionBreakType,
-    SectionColumns, SectionSetup, StyleSummary, StyledRunInput, SymbolItem, TabAlign, TabLeader,
-    TabStop, TableCellData, TableCellResolvedStyle, TableCellStep, TableData, TableRowData,
-    TextboxBranch, TextboxItem, VMerge, VertAlign, WatermarkAction, WatermarkSpec, WrapSide,
+    CoreProperties, DiffEntry, DiffKind, DocDiff, DocEdit, DocOutline, DocStats, DocTarget,
+    DocumentProtection, DocxError, EditOptions, EditOutcome, FillChange, FillOutcome,
+    FloatingAnchor, FloatingWrap, GetContent, HeaderFooterAction, HeaderFooterKind,
+    HeaderFooterRef, HeaderFooterSlot, HeadingItem, InlineSegment, ListKind, ListMarker, ListSpec,
+    MathEquation, MathNode, NoteItem, NoteKind, PageFieldKind, PageMargins, PageNumberStyle,
+    ParagraphAlign, ParagraphBorders, ParagraphData, ParagraphIndent, ParagraphSpacing, PropChange,
+    ProtectionKind, RevisionItem, RevisionKind, SdtControl, SdtKind, SdtLock, SdtOption, SdtValue,
+    SectionBreakType, SectionColumns, SectionSetup, StyleSummary, StyledRunInput, SymbolItem,
+    TabAlign, TabLeader, TabStop, TableCellData, TableCellResolvedStyle, TableCellStep, TableData,
+    TableRowData, TextboxBranch, TextboxItem, VMerge, VertAlign, WatermarkAction, WatermarkSpec,
+    WrapSide,
 };
 
 use bitefoundry_opc::OpcPackage;
@@ -143,6 +144,13 @@ impl DocxDocument {
     /// Visible word, character, Hangul, paragraph and table counts across the body and tables.
     pub fn stats(&self) -> DocStats {
         reader::compute_stats(&self.blocks)
+    }
+
+    /// Title, creator, subject, description and keywords of the core properties part the package
+    /// root relates to, read on each call. All `None` when the package has no such part (a
+    /// sanitized document has none) or the part is not well-formed XML.
+    pub fn core_properties(&self) -> CoreProperties {
+        reader::core_properties(&self.package).unwrap_or_default()
     }
 
     /// Top-level `<w:body>` blocks (paragraphs and tables in document order).

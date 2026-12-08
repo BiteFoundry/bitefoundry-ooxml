@@ -7,15 +7,15 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.1"
+version = "0.8.2"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/BiteFoundry/bitefoundry-ooxml"
 
 [workspace.dependencies]
-bitefoundry-opc = { path = "crates/bitefoundry-opc", version = "0.8.1" }
-bitefoundry-xlsx = { path = "crates/bitefoundry-xlsx", version = "0.8.1", default-features = false }
-bitefoundry-docx = { path = "crates/bitefoundry-docx", version = "0.8.1", default-features = false }
+bitefoundry-opc = { path = "crates/bitefoundry-opc", version = "0.8.2" }
+bitefoundry-xlsx = { path = "crates/bitefoundry-xlsx", version = "0.8.2", default-features = false }
+bitefoundry-docx = { path = "crates/bitefoundry-docx", version = "0.8.2", default-features = false }
 bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.11.1", default-features = false }
 ironcalc = "=0.9.1"
 ironcalc_base = "=0.9.1"
