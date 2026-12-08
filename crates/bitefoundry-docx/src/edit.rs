@@ -1047,10 +1047,18 @@ fn build_ppr_sets(
     spacing: Option<&ParagraphSpacing>,
     indent: Option<&ParagraphIndent>,
     page_break_before: Option<bool>,
+    // keepNext, keepLines, widowControl
+    flow: [Option<bool>; 3],
 ) -> Vec<(&'static str, String)> {
     let text = |v: Option<u32>| v.map(|v| v.to_string());
     let signed = |v: Option<i32>| v.map(|v| v.to_string());
     let mut sets = Vec::new();
+    for (name, on) in ["keepNext", "keepLines", "widowControl"]
+        .into_iter()
+        .zip(flow)
+    {
+        sets.extend(on.map(|on| on_off(name, on)));
+    }
     if let Some(pb) = page_break_before {
         sets.push((
             "pageBreakBefore",
@@ -1083,6 +1091,12 @@ fn build_ppr_sets(
         sets.push(("jc", jc(*a)));
     }
     sets
+}
+
+/// An on/off property as a `(name, XML)` set: `<w:name/>` when on, `<w:name w:val="0"/>` when off.
+pub(crate) fn on_off(name: &'static str, on: bool) -> (&'static str, String) {
+    let val = if on { "" } else { r#" w:val="0""# };
+    (name, format!("<w:{name}{val}/>"))
 }
 
 pub(crate) fn jc(align: ParagraphAlign) -> String {
@@ -1650,6 +1664,7 @@ impl Batch<'_> {
                     spacing.as_ref(),
                     indent.as_ref(),
                     *page_break_before,
+                    [None; 3],
                 );
                 let new =
                     self.set_paragraph(xml, &path, &para, runs, &sets, *preserve_base_style)?;
@@ -1661,6 +1676,9 @@ impl Batch<'_> {
                 spacing,
                 indent,
                 page_break_before,
+                keep_next,
+                keep_lines,
+                widow_control,
                 tabs,
                 borders,
                 shading,
@@ -1674,6 +1692,7 @@ impl Batch<'_> {
                     spacing.as_ref(),
                     indent.as_ref(),
                     *page_break_before,
+                    [*keep_next, *keep_lines, *widow_control],
                 );
                 let pbdr = para.kids.iter().find(|k| k.0 == "pBdr");
                 let pbdr = pbdr.map(|k| &xml[k.1.clone()]);
@@ -2055,6 +2074,30 @@ impl Batch<'_> {
                 row,
                 col,
             } => crate::table_ops::apply_split_cell(self, xml, table_path, *row, *col),
+            DocEdit::SetTableLayout {
+                table_path,
+                width,
+                col_widths_dxa,
+            } => crate::table_ops::apply_table_layout(
+                self,
+                xml,
+                table_path,
+                *width,
+                col_widths_dxa.as_deref(),
+            ),
+            DocEdit::SetTableRowProps {
+                table_path,
+                row,
+                cant_split,
+                tbl_header,
+            } => crate::table_ops::apply_row_props(
+                self,
+                xml,
+                table_path,
+                *row,
+                *cant_split,
+                *tbl_header,
+            ),
             DocEdit::AcceptRevision { id } => {
                 crate::revisions::apply_accept_revision(self, xml, id)
             }
@@ -2780,7 +2823,7 @@ fn widths(total: u32, n: usize) -> Vec<u32> {
     widths
 }
 
-fn grid_xml(widths: &[u32]) -> String {
+pub(crate) fn grid_xml(widths: &[u32]) -> String {
     let col = |w: &u32| format!(r#"<w:gridCol w:w="{w}"/>"#);
     let cols: String = widths.iter().map(col).collect();
     format!("<w:tblGrid>{cols}</w:tblGrid>")

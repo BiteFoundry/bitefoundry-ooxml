@@ -61,8 +61,8 @@ pub use types::{
     ProtectionKind, RevisionItem, RevisionKind, SdtControl, SdtInsertKind, SdtKind, SdtLock,
     SdtOption, SdtValue, SectionBreakType, SectionColumns, SectionSetup, StyleSummary,
     StyledRunInput, SymbolItem, TabAlign, TabLeader, TabStop, TableCellData,
-    TableCellResolvedStyle, TableCellStep, TableData, TableRowData, TextboxBranch, TextboxItem,
-    VMerge, VertAlign, WatermarkAction, WatermarkSpec, WrapSide,
+    TableCellResolvedStyle, TableCellStep, TableData, TableRowData, TableWidth, TextboxBranch,
+    TextboxItem, VMerge, VertAlign, WatermarkAction, WatermarkSpec, WrapSide,
 };
 
 use bitefoundry_opc::OpcPackage;

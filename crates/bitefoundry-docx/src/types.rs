@@ -390,6 +390,11 @@ fn is_false(flag: &bool) -> bool {
     !*flag
 }
 
+#[cfg(feature = "serde")]
+fn is_true(flag: &bool) -> bool {
+    *flag
+}
+
 /// How text lines up at a tab stop (`<w:tab w:val>`); `Clear` removes the stop a style gives at
 /// that position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1263,6 +1268,19 @@ pub struct ParagraphData {
     pub shading: Option<String>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub page_break_before: bool,
+    /// Stays on the page of the paragraph after it (`<w:keepNext/>`), style chain resolved.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+    pub keep_next: bool,
+    /// Never splits across pages (`<w:keepLines/>`), style chain resolved.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+    pub keep_lines: bool,
+    /// Never leaves a single line at a page end or start (`<w:widowControl/>`); on unless the
+    /// paragraph, its style chain or the document defaults turn it off.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "default_true", skip_serializing_if = "is_true")
+    )]
+    pub widow_control: bool,
     #[cfg_attr(feature = "serde", serde(default))]
     pub has_revisions: bool,
     /// Current visible text (plain + inserted + moveTo; excludes deleted & moveFrom).
@@ -1322,6 +1340,20 @@ pub struct TableRowData {
     /// Repeating table header row (`<w:trPr><w:tblHeader/>`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub tbl_header: bool,
+    /// The row never splits across pages (`<w:trPr><w:cantSplit/>`).
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+    pub cant_split: bool,
+}
+
+/// A table's preferred width (`<w:tblW>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum TableWidth {
+    /// Twentieths of a point.
+    Dxa(u32),
+    /// Fiftieths of a percent of the text width: 5000 is 100%.
+    Pct(u32),
 }
 
 /// One `<w:tbl>` table.
@@ -1332,6 +1364,12 @@ pub struct TableData {
     pub rows: Vec<TableRowData>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub grid_cols_dxa: Vec<u32>,
+    /// Preferred width (`<w:tblW>`); `None` when automatic or absent.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub width: Option<TableWidth>,
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Option::is_none")
@@ -1566,6 +1604,23 @@ pub enum DocEdit {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         page_break_before: Option<bool>,
+        /// `<w:keepNext>`, `<w:keepLines>` and `<w:widowControl>`: `true` writes the element,
+        /// `false` writes it with `w:val="0"` (which also overrides a style), `None` leaves it.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        keep_next: Option<bool>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        keep_lines: Option<bool>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        widow_control: Option<bool>,
         /// The paragraph's own `<w:tabs>`. A `TabAlign::Clear` stop cancels a stop its style gives.
         #[cfg_attr(
             feature = "serde",
@@ -1706,6 +1761,39 @@ pub enum DocEdit {
         table_path: String,
         row: usize,
         col: usize,
+    },
+    /// Sets the table's preferred width (`<w:tblW>`) and, with `col_widths_dxa` (one width per
+    /// grid column), fixed column widths: `<w:tblGrid>`, every cell's `<w:tcW>` and
+    /// `<w:tblLayout w:type="fixed"/>`; the table is then as wide as its columns unless `width`
+    /// says otherwise.
+    SetTableLayout {
+        table_path: String,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        width: Option<TableWidth>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        col_widths_dxa: Option<Vec<u32>>,
+    },
+    /// Sets `<w:cantSplit>` and `<w:tblHeader>` of the 1-based `row`: `true` writes the element,
+    /// `false` writes it with `w:val="0"`, `None` leaves it.
+    SetTableRowProps {
+        table_path: String,
+        row: usize,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        cant_split: Option<bool>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        tbl_header: Option<bool>,
     },
     AcceptRevision {
         id: String,
