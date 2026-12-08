@@ -1,7 +1,8 @@
 //! Reusable scrollable Ratatui 0.30 document viewer widget (`feature = "tui"`).
 
 use crate::types::{
-    BodyBlock, CommentItem, InlineSegment, NoteKind, PageFieldKind, ParagraphData, TableData,
+    BodyBlock, ChartSummary, CommentItem, InlineSegment, NoteKind, PageFieldKind, ParagraphData,
+    TableData,
 };
 use bitefoundry_theme::ThemeTokens;
 use ratatui::buffer::Buffer;
@@ -138,6 +139,7 @@ impl DocViewState {
 pub struct DocViewer<'a> {
     pub blocks: &'a [BodyBlock],
     pub comments: &'a [CommentItem],
+    pub charts: &'a [ChartSummary],
     pub theme: &'a ThemeTokens,
 }
 
@@ -146,8 +148,15 @@ impl<'a> DocViewer<'a> {
         Self {
             blocks,
             comments: &[],
+            charts: &[],
             theme,
         }
+    }
+
+    /// The document's charts; each is shown as one line after its paragraph.
+    pub fn charts(mut self, charts: &'a [ChartSummary]) -> Self {
+        self.charts = charts;
+        self
     }
 
     pub fn comments(mut self, comments: &'a [CommentItem]) -> Self {
@@ -349,6 +358,14 @@ impl DocViewer<'_> {
         for (i, id) in p.comment_ids.iter().enumerate() {
             push(&mut cells, " ", base, None);
             push(&mut cells, &format!("[#{id}]"), t.tag_style(), Some(i));
+        }
+        for c in self.charts.iter().filter(|c| c.para_path == p.path) {
+            let title = c.title.as_ref().map_or(String::new(), |t| format!("{t} "));
+            let (kind, n) = (&c.chart_type, c.series.len());
+            let label = format!("[chart: {title}({kind}, {n} series)]");
+            let lead = if cells.is_empty() { "" } else { "\n" };
+            push(&mut cells, lead, base, None);
+            push(&mut cells, &label, t.muted_style(), None);
         }
 
         let start = out.rows.len();

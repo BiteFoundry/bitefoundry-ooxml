@@ -4,11 +4,11 @@
 use crate::para_box::{ParaBox, Shd};
 use crate::theme::Theme;
 use crate::types::{
-    BodyBlock, BorderSpec, CellBorders, CellVAlign, CoreProperties, DocOutline, DocStats,
-    DocTarget, DocxError, GetContent, HeadingItem, InlineSegment, NoteKind, PageFieldKind,
-    ParagraphAlign, ParagraphData, ParagraphIndent, ParagraphSpacing, RevisionItem, RevisionKind,
-    SectionSetup, StyleSummary, SymbolItem, TableCellData, TableData, TableRowData, TableWidth,
-    VMerge, VertAlign,
+    BodyBlock, BorderSpec, CellBorders, CellVAlign, ChartSummary, CoreProperties, DocOutline,
+    DocStats, DocTarget, DocxError, GetContent, HeadingItem, InlineSegment, NoteKind,
+    PageFieldKind, ParagraphAlign, ParagraphData, ParagraphIndent, ParagraphSpacing, RevisionItem,
+    RevisionKind, SectionSetup, StyleSummary, SymbolItem, TableCellData, TableData, TableRowData,
+    TableWidth, VMerge, VertAlign,
 };
 use crate::DocxDocument;
 use bitefoundry_opc::{parse_relationships, rels_path_for, resolve_rel_target, OpcPackage};
@@ -77,6 +77,9 @@ pub(crate) fn load_document(
     let (floating_anchors, textboxes) =
         crate::floating::parse_floating_and_textboxes(&package, &main_part, &main_xml)?;
     let equations = crate::math::equations(body_xml, &main_part)?;
+    let charts = body.charts.into_iter();
+    let charts = charts.map(|(c, part)| crate::charts::summary(&package, part.as_deref(), c));
+    let charts = charts.collect();
     let (mut headings, mut paragraph_count) = (Vec::new(), 0);
     visit(&blocks, &mut |p| {
         paragraph_count += 1;
@@ -126,6 +129,7 @@ pub(crate) fn load_document(
         textboxes,
         equations,
         symbols: body.symbols,
+        charts,
     })
 }
 
@@ -1323,6 +1327,8 @@ struct BodyWalk {
     column_breaks: Vec<(String, usize)>,
     /// every `<w:sym>` of a run
     symbols: Vec<SymbolItem>,
+    /// every chart drawing, with its chart part when its relationship resolves
+    charts: Vec<(ChartSummary, Option<String>)>,
 }
 
 /// Parses block-level content (`<w:p>`, `<w:tbl>`) from a header (`"hdr"`), footer (`"ftr"`),
@@ -1457,6 +1463,8 @@ struct Drawing {
     extent: Option<(u64, u64)>,
     /// `<a:ext>` of the picture's own transform
     ext: Option<(u64, u64)>,
+    /// `r:id` of its `<c:chart>`
+    chart: Option<String>,
 }
 
 /// Reads to the end of the `<w:drawing>` whose start tag was just read. Text boxes inside it are
@@ -1492,6 +1500,7 @@ fn read_drawing(reader: &mut NsReader<&[u8]>, part: &str) -> Result<Drawing, Doc
                     .or_else(|| attr(e, "name").filter(filled));
             }
             "blip" => drawing.rel_id = drawing.rel_id.take().or_else(|| attr(e, "embed")),
+            "chart" => drawing.chart = drawing.chart.take().or_else(|| attr(e, "id")),
             _ => {}
         }
     }
@@ -1729,11 +1738,30 @@ impl BodyWalk {
         self.revisions.push(item);
     }
 
-    /// Counts a `<w:drawing>` of the open paragraph and records it when it shows a picture.
+    /// Counts a `<w:drawing>` of the open paragraph and records it when it shows a picture or a
+    /// chart.
     fn drawing(&mut self, drawing: Drawing) {
         let Some(p) = self.para.as_mut() else { return };
         let drawing_index = p.drawings;
         p.drawings += 1;
+        if let (Some(rel_id), false) = (&drawing.chart, p.deleted()) {
+            let path = &p.data.path;
+            let n = self
+                .charts
+                .iter()
+                .filter(|c| c.0.para_path == *path)
+                .count()
+                + 1;
+            let side = |pick: fn((u64, u64)) -> u64| drawing.extent.map(pick);
+            let chart = ChartSummary {
+                target: format!("{path}/chart[{n}]"),
+                para_path: path.clone(),
+                width_emu: side(|e| e.0).and_then(|v| v.try_into().ok()),
+                height_emu: side(|e| e.1).and_then(|v| v.try_into().ok()),
+                ..ChartSummary::default()
+            };
+            self.charts.push((chart, self.rels.get(rel_id).cloned()));
+        }
         let (Some(rel_id), false) = (drawing.rel_id, p.deleted()) else {
             return;
         };
