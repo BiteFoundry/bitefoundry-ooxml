@@ -134,8 +134,9 @@ pub(crate) fn children(xml: &str, part: &str) -> Result<Vec<Kid>, DocxError> {
     }
 }
 
-/// Every section-defining `<w:sectPr>` in document order with the path of the direct `<w:body>`
-/// paragraph carrying it (`None` for the final one), plus the offset of `</w:body>`.
+/// Every section-defining `<w:sectPr>` in document order with the path of the `/body/p[N]`
+/// paragraph carrying it, block content controls looked through (`None` for the final one), plus
+/// the offset of `</w:body>`.
 type SectPrs = (Vec<(Range<usize>, Option<String>)>, Option<usize>);
 
 fn scan_sect_prs(xml: &str, part: &str) -> Result<SectPrs, DocxError> {
@@ -152,13 +153,16 @@ fn scan_sect_prs(xml: &str, part: &str) -> Result<SectPrs, DocxError> {
                 let name = e.local_name();
                 let local = if ns == Ns::W { name.as_ref() } else { "" }.to_string();
                 if let Mark::Para(path) = tracker.open(ns, &local) {
-                    para = Some(path);
+                    para = Some((path, stack.len()));
                 }
                 let at: Vec<&str> = stack.iter().map(String::as_str).collect();
+                // the <w:pPr> of an open body paragraph, never the one in a <w:pPrChange>
+                let body_para = para.as_ref().filter(|(path, len)| {
+                    path.starts_with("/body/p[") && at.len() == len + 2 && at[len + 1] == "pPr"
+                });
                 let owner = match at.as_slice() {
                     [_, "body"] => Some(None),
-                    [_, "body", "p", "pPr"] => Some(para.clone()),
-                    _ => None,
+                    _ => body_para.map(|p| Some(p.0.clone())),
                 };
                 let empty = matches!(event, Event::Empty(_));
                 match owner.filter(|_| local == "sectPr") {
@@ -173,7 +177,9 @@ fn scan_sect_prs(xml: &str, part: &str) -> Result<SectPrs, DocxError> {
                 }
             }
             Event::End(_) => {
-                tracker.close();
+                if matches!(tracker.close(), Mark::ParaEnd) {
+                    para = None;
+                }
                 let closed = stack.pop();
                 if let Some((_, from, owner)) = open.take_if(|o| o.0 == stack.len()) {
                     found.push((from..end, owner));

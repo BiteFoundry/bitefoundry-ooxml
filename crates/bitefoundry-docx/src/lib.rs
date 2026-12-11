@@ -221,8 +221,9 @@ impl DocxDocument {
     }
 
     /// Every content control (`<w:sdt>`) of the main part, in document order, each under a path
-    /// of its own (`/body/sdt[1]`, `/body/p[2]/sdt[1]`); paragraph and table paths do not count
-    /// them. [`DocEdit::SetSdtValue`] sets the value of one.
+    /// of its own (`/body/sdt[1]`, `/body/p[2]/sdt[1]`). A block-level control is transparent to
+    /// paragraph and table paths: what it holds counts as `/body/p[N]` and `/body/tbl[T]`.
+    /// [`DocEdit::SetSdtValue`] sets the value of one.
     pub fn sdts(&self) -> &[SdtControl] {
         &self.sdts
     }

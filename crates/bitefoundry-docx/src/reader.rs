@@ -400,8 +400,9 @@ pub(crate) enum Mark {
 }
 
 /// Follows `root_container -> p | tbl -> tr -> tc -> p | tbl`, counting only direct same-kind
-/// children, so paragraphs nested in text boxes, `mc:AlternateContent`, drawings or block wrappers
-/// never count.
+/// children, so paragraphs nested in text boxes, `mc:AlternateContent` or drawings never count.
+/// A block-level `<w:sdt>` of the root container or of a cell is transparent: the blocks of its
+/// `<w:sdtContent>` count as the container's own. Controls around rows or cells stay opaque.
 pub(crate) struct Tracker {
     pub(crate) depth: usize,
     frames: Vec<Frame>,
@@ -421,6 +422,8 @@ struct Frame {
     depth: usize,
     path: String,
     counts: [usize; 4],
+    /// open block-level `<w:sdt>` of a body or cell: its depth and that of its open content
+    sdts: Vec<(usize, Option<usize>)>,
 }
 
 impl Tracker {
@@ -447,8 +450,20 @@ impl Tracker {
             }
             return Mark::None;
         };
+        if let Some(sdt) = top.sdts.last_mut().filter(|s| s.0 + 1 == depth) {
+            if local == "sdtContent" {
+                sdt.1 = Some(depth);
+            }
+            return Mark::None;
+        }
+        // the element whose children are the container's blocks
+        let host = top.sdts.last().map_or(Some(top.depth), |s| s.1);
         let slot = match (top.kind, local) {
-            _ if top.depth + 1 != depth => return Mark::None,
+            _ if host.is_none_or(|d| d + 1 != depth) => return Mark::None,
+            ("body" | "tc", "sdt") if self.para.is_none() => {
+                top.sdts.push((depth, None));
+                return Mark::None;
+            }
             ("body" | "tc", "p") => 0,
             ("body" | "tc", "tbl") => 1,
             ("tbl", "tr") => 2,
@@ -485,6 +500,14 @@ impl Tracker {
             self.para = None;
             return Mark::ParaEnd;
         }
+        if let Some(top) = self.frames.last_mut() {
+            if top.sdts.pop_if(|s| s.0 == depth).is_some() {
+                return Mark::None;
+            }
+            if let Some(sdt) = top.sdts.last_mut().filter(|s| s.1 == Some(depth)) {
+                sdt.1 = None;
+            }
+        }
         match self.frames.pop_if(|f| f.depth == depth).map(|f| f.kind) {
             Some("tbl") => Mark::TableEnd,
             Some("tc") => Mark::CellEnd,
@@ -506,12 +529,13 @@ impl Tracker {
     }
 
     fn push(&mut self, kind: &'static str, depth: usize, path: String) {
-        let counts = [0; 4];
+        let (counts, sdts) = ([0; 4], Vec::new());
         self.frames.push(Frame {
             kind,
             depth,
             path,
             counts,
+            sdts,
         });
     }
 }

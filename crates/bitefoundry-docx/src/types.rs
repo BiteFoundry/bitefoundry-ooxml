@@ -2189,8 +2189,8 @@ pub enum SdtLock {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SdtControl {
     /// The control's own path: `/body/sdt[1]`, `/body/p[2]/sdt[1]`,
-    /// `/body/tbl[1]/tr[1]/tc[1]/sdt[1]`. Controls are counted apart from paragraphs and tables,
-    /// whose paths they never change.
+    /// `/body/tbl[1]/tr[1]/tc[1]/sdt[1]`. Controls are counted apart from paragraphs and tables;
+    /// the paragraphs and tables a block-level control holds keep their own paths.
     pub target: String,
     #[cfg_attr(
         feature = "serde",
