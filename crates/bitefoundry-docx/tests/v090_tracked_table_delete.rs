@@ -617,4 +617,20 @@ fn a_row_is_deleted_only_by_its_own_row_mark_and_markdown_leaves_it_out() {
     );
     let text = markdown(&headless);
     assert!(text.ends_with("| first |\n| --- |\n| next |"), "{text}");
+
+    // clean Markdown export matches annotated Markdown on deleted rows
+    let clean = read.to_clean_markdown(&bitefoundry_docx::CleanMarkdownOptions::default());
+    for kept in ["before", "head 1", "stays", "inner kept", "after"] {
+        assert!(clean.contains(kept), "{kept}: {clean}");
+    }
+    for dropped in ["gone 1", "gone 2", "inner gone", "lost 1", "lost 2"] {
+        assert!(!clean.contains(dropped), "{dropped}: {clean}");
+    }
+    let clean_headless =
+        headless.to_clean_markdown(&bitefoundry_docx::CleanMarkdownOptions::default());
+    assert!(
+        clean_headless.contains("| first |\n| --- |\n| next |"),
+        "{clean_headless}"
+    );
+    assert!(!clean_headless.contains("gone"), "{clean_headless}");
 }
