@@ -1,10 +1,11 @@
 //! Edit-local orphan part reclamation. An edit that takes a relationship id out of the XML
-//! (`DeleteImage`, `SetHeaderFooter`) records the `(source_part, rel_id)` it detached; once the
-//! batch is done, each recorded id that nothing in its source part mentions any more loses its
-//! relationship, and the part it pointed to goes too when no relationship in the staged package
-//! still resolves to it. Only `word/media/*`, `word/header*.xml` and `word/footer*.xml` are ever
-//! dropped, and nothing but the recorded candidates (and the media of a header or footer dropped
-//! here) is looked at: parts that were unreferenced before the edit stay where they are.
+//! (`DeleteImage`, `SetHeaderFooter`, a deleted table row or column) records the
+//! `(source_part, rel_id)` it detached; once the batch is done, each recorded id that nothing in
+//! its source part mentions any more loses its relationship, and the part it pointed to goes too
+//! when no relationship in the staged package still resolves to it. Only `word/media/*`,
+//! `word/header*.xml` and `word/footer*.xml` are ever dropped, and nothing but the recorded
+//! candidates (and the media of a header or footer dropped here) is looked at: parts that were
+//! unreferenced before the edit stay where they are.
 
 use crate::edit::{Batch, CONTENT_TYPES, REL};
 use crate::reader::{next, xml_err, xml_reader};
@@ -31,14 +32,25 @@ pub(crate) fn record_span(
     xml: &str,
     span: &Range<usize>,
 ) -> Result<(), DocxError> {
+    record_spans(batch, xml, std::slice::from_ref(span))
+}
+
+/// [`record_span`] for several cuts in one scan; `spans` are sorted and do not overlap.
+pub(crate) fn record_spans(
+    batch: &mut Batch<'_>,
+    xml: &str,
+    spans: &[Range<usize>],
+) -> Result<(), DocxError> {
     let mut reader = xml_reader(xml);
+    let mut spans = spans.iter().peekable();
     loop {
         let start = reader.buffer_position() as usize;
-        if start >= span.end {
+        while spans.next_if(|s| s.end <= start).is_some() {}
+        let Some(from) = spans.peek().map(|s| s.start) else {
             return Ok(());
-        }
+        };
         match next(&mut reader, batch.part)?.1 {
-            Event::Start(e) | Event::Empty(e) if start >= span.start => {
+            Event::Start(e) | Event::Empty(e) if start >= from => {
                 for a in e.attributes().flatten() {
                     let ns = reader.resolver().resolve_attribute(a.key).0;
                     if ns != ResolveResult::Bound(Namespace(REL)) {

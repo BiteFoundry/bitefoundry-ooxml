@@ -1941,6 +1941,7 @@ impl Batch<'_> {
                     return self.remove_table(xml, &path);
                 }
                 let gone = &table.rows[row - 1];
+                crate::orphan_gc::record_span(self, xml, &gone.span)?;
                 let mut edits = vec![(gone.span.clone(), String::new())];
                 // a vertical merge that started in this row now starts in the next one
                 let below = table.rows.get(*row).map(Row::columns).unwrap_or_default();
@@ -1993,16 +1994,19 @@ impl Batch<'_> {
                 }
                 let widths = widths(table.width(), count - 1);
                 let mut edits = vec![table.set_grid(&widths)];
+                let mut removed = Vec::new();
                 for row in &table.rows {
                     let mut left = widths.iter();
                     for (c, cell) in row.cells.iter().enumerate() {
                         if c + 1 == *col {
-                            edits.push((cell.span.clone(), String::new()));
+                            removed.push(cell.span.clone());
                         } else if let Some(width) = left.next() {
                             edits.push(cell.set_width(*width));
                         }
                     }
                 }
+                crate::orphan_gc::record_spans(self, xml, &removed)?;
+                edits.extend(removed.into_iter().map(|span| (span, String::new())));
                 Ok(splice(xml, edits))
             }
             DocEdit::InsertImage {

@@ -33,6 +33,7 @@ pub struct DocViewState {
     /// Wrapped line indices containing `search_query` populated on every render.
     pub search_match_lines: Vec<usize>,
     pub(crate) hit_rects: Vec<(Rect, DocHit)>,
+    reveal: bool,
 }
 
 impl DocViewState {
@@ -57,6 +58,12 @@ impl DocViewState {
 
     pub fn page_up(&mut self) {
         self.scroll_up(self.last_viewport_height.saturating_sub(1).max(1));
+    }
+
+    /// Makes the next render scroll just far enough to show the viewer's `selected_path`: the
+    /// whole block when it fits the viewport, otherwise its first line at the top.
+    pub fn reveal_selected(&mut self) {
+        self.reveal = true;
     }
 
     pub fn set_search_query(&mut self, query: impl Into<String>) {
@@ -141,6 +148,7 @@ pub struct DocViewer<'a> {
     pub comments: &'a [CommentItem],
     pub charts: &'a [ChartSummary],
     pub theme: &'a ThemeTokens,
+    pub selected: Option<&'a str>,
 }
 
 impl<'a> DocViewer<'a> {
@@ -150,7 +158,14 @@ impl<'a> DocViewer<'a> {
             comments: &[],
             charts: &[],
             theme,
+            selected: None,
         }
+    }
+
+    /// The block (paragraph, table or table cell) drawn in the theme's selection style.
+    pub fn selected_path(mut self, path: Option<&'a str>) -> Self {
+        self.selected = path;
+        self
     }
 
     /// The document's charts; each is shown as one line after its paragraph.
@@ -206,6 +221,23 @@ impl StatefulWidget for DocViewer<'_> {
         state.heading_lines = doc.headings;
         state.block_lines = doc.blocks;
         let height = usize::from(area.height);
+        let selected =
+            |h: &DocHit| matches!(h, DocHit::BlockPath(p) if Some(p.as_str()) == self.selected);
+        if mem::take(&mut state.reveal) {
+            let on = |row: &Row| row.hits.iter().any(|(.., h)| selected(h));
+            let ends = doc
+                .rows
+                .iter()
+                .position(on)
+                .zip(doc.rows.iter().rposition(on));
+            if let Some((first, last)) = ends {
+                if first < state.scroll || last - first >= height {
+                    state.scroll = first;
+                } else if last >= state.scroll + height {
+                    state.scroll = last + 1 - height;
+                }
+            }
+        }
         state.scroll = state.scroll.min(state.total_lines.saturating_sub(height));
 
         for pos in area.positions() {
@@ -224,6 +256,9 @@ impl StatefulWidget for DocViewer<'_> {
                 if *hx < width {
                     let w = (*hw).min(width - hx) as u16;
                     let rect = Rect::new(area.x + *hx as u16, y, w, 1);
+                    if selected(hit) {
+                        buf.set_style(rect, self.theme.selection_style());
+                    }
                     state.hit_rects.push((rect, hit.clone()));
                 }
             }
