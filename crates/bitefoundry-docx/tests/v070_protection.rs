@@ -347,13 +347,31 @@ fn tracked_changes_protection_forces_tracking_and_refuses_untracked_edits() {
         accept,
         DocEdit::AcceptAllRevisions,
         DocEdit::RejectAllRevisions,
-        props(),
         insert_table(),
     ] {
         refuses_edits(&doc, std::slice::from_ref(&edit), kind);
         refuses_edits(&doc, &[set_paragraph("x"), edit], kind);
     }
     assert_eq!(refused(doc.fill_bytes(&vars())), kind);
+
+    // a paragraph property edit is recorded as a <w:pPrChange>
+    let (bytes, outcome) = doc
+        .apply_edits_bytes(&[props()], &EditOptions::default())
+        .unwrap();
+    assert_eq!(outcome.tracked_revisions_added, 1);
+    let main = part(&bytes, "word/document.xml");
+    assert!(
+        main.contains(r#"<w:jc w:val="center"/><w:pPrChange "#) && main.contains("<w:pPr/>"),
+        "{main}"
+    );
+
+    // with formatting restricted as well, it is refused and a text edit is still recorded
+    let both = protected(r#"w:edit="trackedChanges" w:formatting="1" w:enforcement="1""#);
+    refuses_edits(&both, &[props()], kind);
+    let (bytes, _) = both
+        .apply_edits_bytes(&[set_paragraph("x")], &EditOptions::default())
+        .unwrap();
+    assert!(part(&bytes, "word/document.xml").contains("<w:ins "));
 }
 
 #[test]

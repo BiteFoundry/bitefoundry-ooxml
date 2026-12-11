@@ -1,7 +1,7 @@
 //! `word/numbering.xml` parsing, multi-level list marker calculation (including Korean formats),
 //! and surgical `<w:numPr>` / `numbering.xml` splicing (`SetParagraphList`).
 
-use crate::edit::{canonical, scan, splice, Batch};
+use crate::edit::{canonical, scan, splice, splice_ppr_tracked, Batch};
 use crate::reader::{attr, next, related_part, xml_err, xml_reader, Ns};
 use crate::types::{BodyBlock, DocxError, ListKind, ListMarker, ListSpec};
 use bitefoundry_opc::OpcPackage;
@@ -408,11 +408,6 @@ pub(crate) fn apply_set_list(
         }
         None => String::new(),
     };
-    let ppr = para.ppr_xml(xml, &[("numPr", num_pr)]);
-    if para.empty {
-        let open = &xml[para.open.start..para.open.end - 2];
-        return Ok(splice(xml, vec![(span, format!("{open}>{ppr}</w:p>"))]));
-    }
-    let at = para.ppr.clone().unwrap_or(para.open.end..para.open.end);
-    Ok(splice(xml, vec![(at, ppr)]))
+    let sets = [("numPr", num_pr)];
+    Ok(splice_ppr_tracked(batch, xml, &para, span, &sets))
 }

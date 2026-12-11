@@ -67,13 +67,17 @@ fn is_comment(edit: &DocEdit) -> bool {
     )
 }
 
-/// Paragraph edits the engine records as `<w:ins>` / `<w:del>` when tracking is on.
+/// Paragraph edits the engine records as `<w:ins>` / `<w:del>` / `<w:pPrChange>` /
+/// `<w:rPrChange>` when tracking is on.
 fn is_tracked(edit: &DocEdit) -> bool {
     matches!(
         edit,
         DocEdit::SetParagraph { .. }
             | DocEdit::InsertParagraphAfter { .. }
             | DocEdit::DeleteParagraph { .. }
+            | DocEdit::SetParagraphProps { .. }
+            | DocEdit::SetParagraphStyle { .. }
+            | DocEdit::SetParagraphList { .. }
     )
 }
 
@@ -157,10 +161,15 @@ pub fn check_edits_allowed(
             edits.iter().find(|e| !is_comment(e)),
             "only comment edits are allowed",
         ),
-        ProtectionKind::TrackedChanges => (
-            edits.iter().find(|e| !is_comment(e) && !is_tracked(e)),
-            "it cannot be recorded as a tracked change",
-        ),
+        ProtectionKind::TrackedChanges => {
+            match edits.iter().find(|e| !is_comment(e) && !is_tracked(e)) {
+                Some(edit) => (Some(edit), "it cannot be recorded as a tracked change"),
+                None => (
+                    edits.iter().find(|e| p.formatting && formats(e)),
+                    "formatting changes are restricted",
+                ),
+            }
+        }
         ProtectionKind::None if p.formatting => (
             edits.iter().find(|e| formats(e)),
             "formatting changes are restricted",

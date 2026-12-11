@@ -2,7 +2,7 @@
 //! caller names, adds that one built-in style to the styles part when the document lacks it, and
 //! rewrites the paragraph's `<w:pStyle>`; the paragraph's runs are not touched.
 
-use crate::edit::{canonical, invalid, scan, splice_ppr, Batch, StagedXml, REL};
+use crate::edit::{canonical, invalid, scan, splice_ppr_tracked, Batch, StagedXml, REL};
 use crate::reader::{parse_styles, xml_err};
 use crate::types::DocxError;
 use bitefoundry_opc::{parse_relationships, rels_path_for, resolve_rel_target, strip_utf8_bom};
@@ -175,5 +175,5 @@ pub(crate) fn set_paragraph_style(
     let id = resolve(batch, style_id)?;
     let style = format!(r#"<w:pStyle w:val="{}"/>"#, escape(id.as_str()));
     let sets = [("pStyle", style), ("outlineLvl", String::new())];
-    Ok(splice_ppr(xml, &para, span, &sets))
+    Ok(splice_ppr_tracked(batch, xml, &para, span, &sets))
 }
