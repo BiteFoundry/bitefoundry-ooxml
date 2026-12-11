@@ -19,6 +19,7 @@
 
 use crate::edit::{splice, Batch};
 use crate::reader::{attr, is_opaque, next, xml_err, xml_reader, Ns};
+use crate::table_ops::promote_vmerge;
 use crate::types::DocxError;
 use quick_xml::events::Event;
 use std::cmp::Reverse;
@@ -142,8 +143,10 @@ struct Frame<'a> {
 struct Scan {
     revs: Vec<Rev>,
     paras: Vec<Para>,
-    /// span and row count of each `<w:tbl>`
-    tables: Vec<(Range<usize>, usize)>,
+    /// span and row count of each `<w:tbl>`, and whether `<w:body>` is its parent
+    tables: Vec<(Range<usize>, usize, bool)>,
+    /// paragraphs that are children of `<w:body>`
+    body_paras: usize,
     ranges: Vec<MoveRange>,
     /// local-name spans of `delText` / `delInstrText` tags, the name they get when restored and
     /// the innermost `<w:del>` / `<w:moveFrom>` around them
@@ -257,6 +260,7 @@ fn scan(xml: &str, part: &str) -> Result<Scan, DocxError> {
                 let (mut open, mut rev) = (Open::Plain, None);
                 match (name, parent) {
                     ("p", _) => {
+                        s.body_paras += usize::from(up(1) == "body");
                         s.paras.push(Para {
                             open: span.clone(),
                             close: span.end..span.end,
@@ -277,7 +281,7 @@ fn scan(xml: &str, part: &str) -> Result<Scan, DocxError> {
                     }
                     ("tbl", _) => {
                         open = Open::Table(s.tables.len());
-                        s.tables.push((span.clone(), 0));
+                        s.tables.push((span.clone(), 0, up(1) == "body"));
                     }
                     ("tr", _) => {
                         let table = frames.iter().rev().find_map(|f| match f.open {
@@ -556,13 +560,14 @@ impl Scan {
             return Ok((edits, count));
         }
         // structural revisions: whole rows, then what is left of the property changes
-        let (mut found, mut rows) = (Vec::<Edit>::new(), vec![0; self.tables.len()]);
+        // `rows[t]`: where the rows that leave `tables[t]` start
+        let (mut found, mut rows) = (Vec::<Edit>::new(), vec![Vec::new(); self.tables.len()]);
         for r in picked.iter().map(|k| &self.revs[*k]) {
             match r.kind {
                 // an accepted deletion and a rejected insertion remove the row
                 Kind::Row(t) if accept == r.del => {
                     if !found.iter().any(|f| f.0 == r.host) {
-                        rows[t] += 1;
+                        rows[t].push(r.host.start);
                         found.push((r.host.clone(), String::new()));
                     }
                 }
@@ -575,11 +580,24 @@ impl Scan {
                 _ => {}
             }
         }
-        // a table goes with its last row
-        let emptied = self.tables.iter().zip(&rows);
-        let emptied = emptied.filter(|(t, n)| **n > 0 && t.1 == **n);
-        let emptied: Vec<Edit> = emptied.map(|(t, _)| (t.0.clone(), String::new())).collect();
-        found.extend(emptied);
+        let mut heirs = Vec::new();
+        for (t, gone) in self.tables.iter().zip(&rows) {
+            if gone.is_empty() {
+                continue;
+            }
+            if gone.len() < t.1 {
+                // a vertical merge that started in a removed row starts in the next one left
+                heirs.extend(promote_vmerge(xml, part, t.0.start, gone)?);
+            } else {
+                // a table goes with its last row; a body it leaves without a paragraph gets one
+                let filler = if t.2 && self.body_paras == 0 {
+                    "<w:p/>"
+                } else {
+                    ""
+                };
+                found.push((t.0.clone(), filler.to_string()));
+            }
+        }
         // what lies inside an earlier splice waits for the next pass, or is gone with it
         found.sort_by_key(|f| (f.0.start, Reverse(f.0.end)));
         let mut done = 0;
@@ -589,6 +607,13 @@ impl Scan {
                 edits.push(f);
             }
         }
+        let inside = |h: &Edit| {
+            edits
+                .iter()
+                .any(|e| e.0.start <= h.0.start && h.0.end <= e.0.end)
+        };
+        heirs.retain(|h| !inside(h));
+        edits.extend(heirs);
         Ok((edits, count))
     }
 }

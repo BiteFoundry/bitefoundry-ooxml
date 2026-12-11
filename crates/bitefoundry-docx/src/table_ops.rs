@@ -56,7 +56,7 @@ pub const TBLPR_ORDER: &[&str] = &[
     "tblPrChange",
 ];
 
-/// ECMA-376 `CT_TrPrBase` child order.
+/// ECMA-376 `CT_TrPr` child order: `CT_TrPrBase`, then the row's revisions.
 pub const TRPR_ORDER: &[&str] = &[
     "cnfStyle",
     "divId",
@@ -70,6 +70,9 @@ pub const TRPR_ORDER: &[&str] = &[
     "tblCellSpacing",
     "jc",
     "hidden",
+    "ins",
+    "del",
+    "trPrChange",
 ];
 
 /// ECMA-376 `CT_TcBorders` / `CT_TblBorders` child order (`start`/`end` share `left`/`right`).
@@ -196,6 +199,10 @@ impl Tc {
 
 #[derive(Default)]
 struct Tr {
+    /// start of the `<w:tr>` start tag
+    start: usize,
+    /// `<w:trPr>` holds a `<w:del>`: the row is a pending deletion
+    deleted: bool,
     grid_before: usize,
     trpr: Option<Range<usize>>,
     /// where a new `<w:trPr>` goes: after the `<w:tr>` start tag and its `<w:tblPrEx>`
@@ -225,6 +232,7 @@ impl Grid {
                 self.cols.push(width.unwrap_or(0));
             }
             ([], "tr") => self.rows.push(Tr {
+                start: span.start,
                 props_at: span.end,
                 ..Tr::default()
             }),
@@ -238,6 +246,7 @@ impl Grid {
         match (at, name) {
             (["tr"], "trPr") => row.trpr = Some(span.clone()),
             (["tr", "trPr"], "gridBefore") => row.grid_before = number().unwrap_or(0),
+            (["tr", "trPr"], "del") => row.deleted = true,
             (["tr"], "tc") => row.cells.push(Tc {
                 open_end: span.end,
                 close: span.end,
@@ -329,6 +338,21 @@ impl Grid {
 
 /// Reads the direct rows and cells of the table at `path`.
 fn scan_table(xml: &str, part: &str, path: &str) -> Result<Grid, DocxError> {
+    let found = scan_grid(
+        xml,
+        part,
+        |mark, _| matches!(mark, Mark::Table(found) if found == path),
+    )?;
+    found.ok_or_else(|| DocxError::TargetNotFound(path.to_string()))
+}
+
+/// Reads the direct rows and cells of the first table `wanted` picks by its path mark or by
+/// where its start tag starts.
+fn scan_grid(
+    xml: &str,
+    part: &str,
+    wanted: impl Fn(&Mark, usize) -> bool,
+) -> Result<Option<Grid>, DocxError> {
     let (mut reader, mut tracker) = (xml_reader(xml), Tracker::default());
     let (mut grid, mut base) = (Grid::default(), None::<usize>);
     let mut names: Vec<String> = Vec::new();
@@ -345,14 +369,14 @@ fn scan_table(xml: &str, part: &str, path: &str) -> Result<Grid, DocxError> {
                     let at: Vec<&str> = names.iter().map(String::as_str).collect();
                     grid.start(&at, name, e, span.clone());
                     names.push(name.to_string());
-                } else if matches!(mark, Mark::Table(found) if found == path) {
+                } else if wanted(&mark, span.start) {
                     base = Some(tracker.depth);
                     grid.open_end = span.end;
                 }
                 matches!(event, Event::Empty(_))
             }
             Event::End(_) => true,
-            Event::Eof => return Err(DocxError::TargetNotFound(path.to_string())),
+            Event::Eof => return Ok(None),
             _ => false,
         };
         if closes {
@@ -373,7 +397,7 @@ fn scan_table(xml: &str, part: &str, path: &str) -> Result<Grid, DocxError> {
             col += cell.grid_span;
         }
     }
-    Ok(grid)
+    Ok(Some(grid))
 }
 
 /// The canonical path of a table target.
@@ -580,6 +604,71 @@ pub(crate) fn apply_row_props(
     let new = splice_props_container(old, "w:trPr", TRPR_ORDER, &sets);
     let at = tr.trpr.clone().unwrap_or(tr.props_at..tr.props_at);
     Ok(splice(xml, vec![(at, new)]))
+}
+
+/// The splice that puts a `<w:del/>` of this batch into the row's `<w:trPr>`; none for a row
+/// that is a pending deletion already.
+fn mark_row_deleted(batch: &mut Batch<'_>, xml: &str, tr: &Tr) -> Option<(Range<usize>, String)> {
+    if tr.deleted {
+        return None;
+    }
+    let old = tr.trpr.clone().map(|t| &xml[t]);
+    let del = [("del", batch.mark("del"))];
+    let new = splice_props_container(old, "w:trPr", TRPR_ORDER, &del);
+    Some((tr.trpr.clone().unwrap_or(tr.props_at..tr.props_at), new))
+}
+
+/// Records the removal of row `row` of the table at `table_path`, or of all its rows, as tracked
+/// deletions. The rows and what they hold stay as they are until the revisions are accepted.
+pub(crate) fn apply_delete_rows_tracked(
+    batch: &mut Batch<'_>,
+    xml: &str,
+    table_path: &str,
+    row: Option<usize>,
+) -> Result<String, DocxError> {
+    let path = table_target(table_path)?;
+    let grid = scan_table(xml, batch.part, &path)?;
+    let count = grid.rows.len();
+    let rows = match row {
+        Some(row) if !(1..=count).contains(&row) => {
+            return invalid(format!("{path}: row {row} is not 1..={count}"));
+        }
+        Some(row) => &grid.rows[row - 1..row],
+        None => &grid.rows[..],
+    };
+    let marks = rows
+        .iter()
+        .filter_map(|tr| mark_row_deleted(batch, xml, tr));
+    Ok(splice(xml, marks.collect()))
+}
+
+/// The splices that keep vertical merges whole once the rows starting at `gone` leave the table
+/// starting at `table`: a merge that started in one of them starts in the first row left below.
+pub(crate) fn promote_vmerge(
+    xml: &str,
+    part: &str,
+    table: usize,
+    gone: &[usize],
+) -> Result<Vec<(Range<usize>, String)>, DocxError> {
+    let grid = scan_grid(xml, part, |_, at| at == table)?.unwrap_or_default();
+    // grid columns of the merges whose start went with the rows right above
+    let (mut edits, mut heads) = (Vec::new(), Vec::<usize>::new());
+    for row in &grid.rows {
+        let gone = gone.contains(&row.start);
+        let mut below = Vec::new();
+        for cell in &row.cells {
+            let heir = cell.v_merge == Some(VMerge::Continue) && heads.contains(&cell.col);
+            if gone && (heir || cell.v_merge == Some(VMerge::Restart)) {
+                below.push(cell.col);
+            } else if heir {
+                let old = cell.props.iter().find(|p| p.0 == "vMerge");
+                let restart = r#"<w:vMerge w:val="restart"/>"#.to_string();
+                edits.extend(old.map(|p| (p.1.clone(), restart)));
+            }
+        }
+        heads = below;
+    }
+    Ok(edits)
 }
 
 pub(crate) fn apply_merge_cells(

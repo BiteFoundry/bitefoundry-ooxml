@@ -1769,8 +1769,8 @@ impl Batch<'_> {
         }
     }
 
-    /// A fresh `<w:ins/>` / `<w:del/>` for a paragraph mark.
-    fn mark(&mut self, name: &str) -> String {
+    /// A fresh `<w:ins/>` / `<w:del/>` for a paragraph mark or a table row.
+    pub(crate) fn mark(&mut self, name: &str) -> String {
         let tag = self.revision(name, None);
         format!("{}/>", tag.trim_end_matches('>'))
     }
@@ -2011,6 +2011,9 @@ impl Batch<'_> {
                 }
                 Ok(splice_ppr(&out, &p, span, &[("sectPr", sect)]))
             }
+            DocEdit::DeleteTable { path } if self.track_all => {
+                crate::table_ops::apply_delete_rows_tracked(self, xml, path, None)
+            }
             DocEdit::DeleteTable { path } => {
                 let path = canonical(path)?;
                 self.remove_table(xml, &path)
@@ -2077,6 +2080,9 @@ impl Batch<'_> {
                 };
                 Ok(splice(xml, vec![(at..at, row + "</w:tr>")]))
             }
+            DocEdit::TableDeleteRow { table_path, row } if self.track_all => {
+                crate::table_ops::apply_delete_rows_tracked(self, xml, table_path, Some(*row))
+            }
             DocEdit::TableDeleteRow { table_path, row } => {
                 let path = canonical(table_path)?;
                 let table = scan_table(xml, self.part, &path)?;
@@ -2091,17 +2097,9 @@ impl Batch<'_> {
                 crate::orphan_gc::record_span(self, xml, &gone.span)?;
                 let mut edits = vec![(gone.span.clone(), String::new())];
                 // a vertical merge that started in this row now starts in the next one
-                let below = table.rows.get(*row).map(Row::columns).unwrap_or_default();
-                for (col, cell) in gone.columns() {
-                    let continues = |(c, heir): &&(usize, &Cell)| {
-                        *c == col && cell.v_merge == Some(true) && heir.v_merge == Some(false)
-                    };
-                    let heir = below.iter().find(continues);
-                    if let Some(old) = heir.and_then(|(_, heir)| heir.prop("vMerge")) {
-                        let restart = r#"<w:vMerge w:val="restart"/>"#.to_string();
-                        edits.push((old.clone(), restart));
-                    }
-                }
+                let rows = [gone.span.start];
+                let heirs = crate::table_ops::promote_vmerge(xml, self.part, table.start, &rows)?;
+                edits.extend(heirs);
                 Ok(splice(xml, edits))
             }
             DocEdit::TableAddCol { table_path, at_col } => {
@@ -2256,14 +2254,33 @@ impl Batch<'_> {
                 *cant_split,
                 *tbl_header,
             ),
-            DocEdit::AcceptRevision { id } => {
-                crate::revisions::apply_accept_revision(self, xml, id)
+            DocEdit::AcceptRevision { .. }
+            | DocEdit::RejectRevision { .. }
+            | DocEdit::AcceptAllRevisions
+            | DocEdit::RejectAllRevisions => {
+                let out = match edit {
+                    DocEdit::AcceptRevision { id } => {
+                        crate::revisions::apply_accept_revision(self, xml, id)
+                    }
+                    DocEdit::RejectRevision { id } => {
+                        crate::revisions::apply_reject_revision(self, xml, id)
+                    }
+                    DocEdit::AcceptAllRevisions => {
+                        crate::revisions::apply_accept_all_revisions(self, xml)
+                    }
+                    _ => crate::revisions::apply_reject_all_revisions(self, xml),
+                }?;
+                // content that went with a resolved revision may have been an image's last use
+                let after = crate::orphan_gc::collect_rel_ids(&out, self.part)?;
+                let before = crate::orphan_gc::collect_rel_ids(xml, self.part)?;
+                for rel_id in before.difference(&after) {
+                    self.detached.push(crate::orphan_gc::DetachedCandidate {
+                        source_part: self.part.to_string(),
+                        rel_id: rel_id.clone(),
+                    });
+                }
+                Ok(out)
             }
-            DocEdit::RejectRevision { id } => {
-                crate::revisions::apply_reject_revision(self, xml, id)
-            }
-            DocEdit::AcceptAllRevisions => crate::revisions::apply_accept_all_revisions(self, xml),
-            DocEdit::RejectAllRevisions => crate::revisions::apply_reject_all_revisions(self, xml),
             DocEdit::AddComment {
                 start_path,
                 start_char,
@@ -2793,22 +2810,11 @@ struct Row {
     cells: Vec<Cell>,
 }
 
-impl Row {
-    /// Each cell with the grid column it starts in.
-    fn columns(&self) -> Vec<(usize, &Cell)> {
-        let (mut col, mut out) = (self.grid_before, Vec::new());
-        for cell in &self.cells {
-            out.push((col, cell));
-            col += cell.grid_span;
-        }
-        out
-    }
-}
-
 /// The direct rows and cells of one table.
 #[derive(Default)]
 struct Table {
-    /// end of the `<w:tbl>` start tag
+    /// start and end of the `<w:tbl>` start tag
+    start: usize,
     open_end: usize,
     tblpr_end: Option<usize>,
     grid: Option<Range<usize>>,
@@ -2960,6 +2966,7 @@ fn scan_table(xml: &str, part: &str, path: &str) -> Result<Table, DocxError> {
                     let open_end = span.end;
                     table = Some((
                         Table {
+                            start: span.start,
                             open_end,
                             ..Table::default()
                         },

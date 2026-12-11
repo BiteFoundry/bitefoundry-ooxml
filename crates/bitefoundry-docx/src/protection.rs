@@ -67,8 +67,8 @@ fn is_comment(edit: &DocEdit) -> bool {
     )
 }
 
-/// Paragraph edits the engine records as `<w:ins>` / `<w:del>` / `<w:pPrChange>` /
-/// `<w:rPrChange>` when tracking is on.
+/// Edits the engine records as `<w:ins>` / `<w:del>` / `<w:pPrChange>` / `<w:rPrChange>` when
+/// tracking is on.
 fn is_tracked(edit: &DocEdit) -> bool {
     matches!(
         edit,
@@ -78,6 +78,8 @@ fn is_tracked(edit: &DocEdit) -> bool {
             | DocEdit::SetParagraphProps { .. }
             | DocEdit::SetParagraphStyle { .. }
             | DocEdit::SetParagraphList { .. }
+            | DocEdit::TableDeleteRow { .. }
+            | DocEdit::DeleteTable { .. }
     )
 }
 

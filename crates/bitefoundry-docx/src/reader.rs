@@ -1588,6 +1588,7 @@ impl BodyWalk {
                         grid_before: 0,
                         tbl_header: false,
                         cant_split: false,
+                        deleted: false,
                     });
                 }
             }
@@ -1684,6 +1685,11 @@ impl BodyWalk {
                     .unwrap_or(0);
                 if let Some(row) = self.tables.last_mut().and_then(|t| t.rows.last_mut()) {
                     row.grid_before = n;
+                }
+            }
+            (_, "tr", "trPr", "del") if owned_by("tr") => {
+                if let Some(row) = self.tables.last_mut().and_then(|t| t.rows.last_mut()) {
+                    row.deleted = true;
                 }
             }
             (_, "tr", "trPr", "tblHeader" | "cantSplit") if owned_by("tr") => {

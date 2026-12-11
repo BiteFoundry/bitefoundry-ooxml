@@ -95,6 +95,10 @@ fn render_blocks(
     for block in blocks {
         out.push(match block {
             BodyBlock::Paragraph(p) => paragraph(p, false, ids, note_refs),
+            // a table whose rows are all pending deletions is gone from the accepted text
+            BodyBlock::Table(t) if t.rows.iter().all(|r| r.deleted) && !t.rows.is_empty() => {
+                continue
+            }
             BodyBlock::Table(t) => table(t, ids, note_refs),
         });
     }
@@ -103,7 +107,7 @@ fn render_blocks(
 
 fn table(t: &TableData, ids: &mut Vec<String>, note_refs: &mut Vec<(NoteKind, i32)>) -> String {
     let mut out = format!("<!-- {} -->", t.path);
-    for (i, row) in t.rows.iter().enumerate() {
+    for (i, row) in t.rows.iter().filter(|r| !r.deleted).enumerate() {
         out.push_str("\n|");
         for cell in &row.cells {
             let mut parts = Vec::new();
@@ -131,7 +135,8 @@ fn cell_parts(
             BodyBlock::Paragraph(p) => parts.push(paragraph(p, true, ids, note_refs)),
             BodyBlock::Table(t) => {
                 parts.push(format!("<!-- {} -->", t.path));
-                for cell in t.rows.iter().flat_map(|r| &r.cells) {
+                let rows = t.rows.iter().filter(|r| !r.deleted);
+                for cell in rows.flat_map(|r| &r.cells) {
                     cell_parts(&cell.blocks, ids, note_refs, parts);
                 }
             }

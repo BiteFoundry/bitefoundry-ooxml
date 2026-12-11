@@ -222,24 +222,58 @@ fn delete_table_removes_the_table_and_keeps_a_paragraph_in_an_emptied_body() {
 }
 
 #[test]
-fn delete_table_is_refused_on_a_protected_document() {
+fn delete_table_is_refused_on_a_read_only_document_and_tracked_under_tracked_changes() {
     let body = format!("{}{}", para("kept"), table(&para("cell")));
     let rels = rel("rId9", "settings", "settings.xml");
-    for (edit, kind) in [
-        ("readOnly", ProtectionKind::ReadOnly),
-        ("trackedChanges", ProtectionKind::TrackedChanges),
-    ] {
+    let protected = |edit: &str| {
         let settings = format!(
             r#"{HEAD}<w:settings {NS}><w:documentProtection w:edit="{edit}" w:enforcement="1"/></w:settings>"#
         );
-        let doc = open(package(&body, &rels, &[("word/settings.xml", &settings)]));
-        let edits = [delete_table("/body/tbl[1]")];
-        match doc.apply_edits_bytes(&edits, &EditOptions::default()) {
+        open(package(&body, &rels, &[("word/settings.xml", &settings)]))
+    };
+    let delete_col = DocEdit::TableDeleteCol {
+        table_path: "/body/tbl[1]".to_string(),
+        col: 1,
+    };
+    for (edit, kind, op) in [
+        (
+            "readOnly",
+            ProtectionKind::ReadOnly,
+            delete_table("/body/tbl[1]"),
+        ),
+        ("trackedChanges", ProtectionKind::TrackedChanges, delete_col),
+    ] {
+        match protected(edit).apply_edits_bytes(&[op], &EditOptions::default()) {
             Err(DocxError::ProtectedDocument { kind: got, .. }) => assert_eq!(got, kind),
             Err(other) => panic!("expected a protection refusal, got {other}"),
             Ok(_) => panic!("expected a protection refusal, got success"),
         }
     }
+
+    // under trackedChanges the table stays, its row a tracked deletion, and so does the protection
+    let options = EditOptions {
+        timestamp_utc: Some("2026-02-02T00:00:00Z".to_string()),
+        ..EditOptions::default()
+    };
+    let edits = [delete_table("/body/tbl[1]")];
+    let doc = protected("trackedChanges");
+    let (saved, outcome) = doc.apply_edits_bytes(&edits, &options).unwrap();
+    assert_eq!(outcome.tracked_revisions_added, 1);
+    let del = r#"<w:trPr><w:del w:id="1" w:author="user" w:date="2026-02-02T00:00:00Z"/></w:trPr>"#;
+    let row = format!(
+        "<w:tbl><w:tr>{del}<w:tc>{}</w:tc></w:tr></w:tbl>",
+        para("cell")
+    );
+    assert_eq!(
+        part(&saved, DOC).unwrap(),
+        main(&format!("{}{row}", para("kept")))
+    );
+    let settings = part(&saved, "word/settings.xml").unwrap();
+    assert!(settings.contains(r#"<w:documentProtection w:edit="trackedChanges""#));
+    assert_eq!(
+        open(saved).protection().map(|p| p.kind),
+        Some(ProtectionKind::TrackedChanges)
+    );
 }
 
 // ---- InsertParagraphAfter ----
