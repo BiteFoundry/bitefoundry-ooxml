@@ -99,6 +99,7 @@ fn table(path: &str, rows: Vec<Vec<Vec<BodyBlock>>>) -> BodyBlock {
                 grid_before: 0,
                 tbl_header: false,
                 cant_split: false,
+                deleted: false,
             })
             .collect(),
         grid_cols_dxa: Vec::new(),

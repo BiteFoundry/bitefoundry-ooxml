@@ -276,6 +276,7 @@ mod tui {
                 grid_before: 0,
                 tbl_header: false,
                 cant_split: false,
+                deleted: false,
             }],
             grid_cols_dxa: Vec::new(),
             width: None,

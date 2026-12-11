@@ -1393,6 +1393,9 @@ pub struct TableRowData {
     /// The row never splits across pages (`<w:trPr><w:cantSplit/>`).
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
     pub cant_split: bool,
+    /// The row is a pending tracked deletion (`<w:trPr><w:del/>`).
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+    pub deleted: bool,
 }
 
 /// A table's preferred width (`<w:tblW>`).
@@ -1771,8 +1774,8 @@ pub enum DocEdit {
         path: String,
     },
     /// Removes the whole table at `path` (`/body/tbl[N]`, or a nested table path); a body or cell
-    /// it leaves without a paragraph gets an empty one. The removal is never recorded as a
-    /// tracked change.
+    /// it leaves without a paragraph gets an empty one. With tracking on the table stays and each
+    /// of its rows becomes a tracked deletion (`<w:trPr><w:del/>`); accepting them removes it.
     DeleteTable {
         path: String,
     },

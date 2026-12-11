@@ -1,5 +1,5 @@
 //! Edit-local orphan part reclamation. An edit that takes a relationship id out of the XML
-//! (`DeleteImage`, `SetHeaderFooter`, a deleted table row or column) records the
+//! (`DeleteImage`, `SetHeaderFooter`, a deleted table row or column, a resolved revision) records the
 //! `(source_part, rel_id)` it detached; once the batch is done, each recorded id that nothing in
 //! its source part mentions any more loses its relationship, and the part it pointed to goes too
 //! when no relationship in the staged package still resolves to it. Only `word/media/*`,
@@ -17,6 +17,7 @@ use bitefoundry_opc::{
 use quick_xml::events::Event;
 use quick_xml::name::{Namespace, ResolveResult};
 use quick_xml::XmlVersion;
+use std::collections::HashSet;
 use std::ops::Range;
 
 /// A relationship id an edit of this batch took out of `source_part`'s XML.
@@ -65,6 +66,28 @@ pub(crate) fn record_spans(
                 }
             }
             Event::Eof => return Ok(()),
+            _ => {}
+        }
+    }
+}
+
+/// Every relationship-namespace attribute value (`r:embed`, `r:id`, `r:link`, ...) in `xml`.
+pub(crate) fn collect_rel_ids(xml: &str, part: &str) -> Result<HashSet<String>, DocxError> {
+    let (mut reader, mut ids) = (xml_reader(xml), HashSet::new());
+    loop {
+        match next(&mut reader, part)?.1 {
+            Event::Start(e) | Event::Empty(e) => {
+                for a in e.attributes().flatten() {
+                    let ns = reader.resolver().resolve_attribute(a.key).0;
+                    if ns != ResolveResult::Bound(Namespace(REL)) {
+                        continue;
+                    }
+                    if let Ok(rel_id) = a.normalized_value(XmlVersion::Implicit1_0) {
+                        ids.insert(rel_id.into_owned());
+                    }
+                }
+            }
+            Event::Eof => return Ok(ids),
             _ => {}
         }
     }
