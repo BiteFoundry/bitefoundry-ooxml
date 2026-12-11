@@ -457,10 +457,11 @@ fn splitting_a_run_with_a_pending_rpr_change_gives_each_piece_its_own_id() {
         ..bold(text)
     };
     // text put into the middle, text taken out of it, and a new look for its second half
-    for (runs, pieces) in [
-        (vec![bold("abXcd")], 3),
-        (vec![bold("abd")], 3),
-        (vec![bold("ab"), both("cd")], 2),
+    // (newly inserted "X" inherits live <w:b/> without copying the host's <w:rPrChange>).
+    for (runs, pieces, remaining_bold) in [
+        (vec![bold("abXcd")], 2, 1),
+        (vec![bold("abd")], 3, 0),
+        (vec![bold("ab"), both("cd")], 2, 0),
     ] {
         // no tracking asked for: the pending record switches it on
         let out = apply(&source, &[set(runs, true)], false);
@@ -482,7 +483,7 @@ fn splitting_a_run_with_a_pending_rpr_change_gives_each_piece_its_own_id() {
                 body(&doc)
             );
         }
-        assert_eq!(count(&doc, "<w:b/>"), 0, "{}", body(&doc));
+        assert_eq!(count(&doc, "<w:b/>"), remaining_bold, "{}", body(&doc));
     }
 
     // back to the recorded look: the record goes

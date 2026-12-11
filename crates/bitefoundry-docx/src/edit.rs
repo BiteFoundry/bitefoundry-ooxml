@@ -2655,7 +2655,8 @@ impl Batch<'_> {
                 emit.raw(orig_link, unit.ins, &xml[unit.raw.clone()])?;
                 continue;
             }
-            let host: Host = Some((&same_look, raw_rpr, unit.link));
+            let (live_rpr, _) = split_change(raw_rpr);
+            let host: Host = Some((&same_look, &live_rpr, unit.link));
             for piece in &run.pieces {
                 let (k, raw) = match piece {
                     Piece::Raw(raw) => {
