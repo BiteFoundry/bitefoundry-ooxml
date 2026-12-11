@@ -1483,6 +1483,10 @@ pub enum RevisionKind {
     TableCellPropsChange,
     /// `<w:sectPrChange>` section property change.
     SectionPropsChange,
+    /// `<w:tblGridChange>` table grid change.
+    TableGridChange,
+    /// `<w:tblPrExChange>` change of a row's table property exceptions.
+    TablePropsExChange,
 }
 
 /// One tracked change found in `<w:body>`.
@@ -1528,6 +1532,36 @@ pub struct CommentItem {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub quoted_text: Option<String>,
+    /// Unicode scalar offset of `<w:commentRangeStart>` in the text of `anchor_path`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub start_char: Option<usize>,
+    /// Paragraph that holds `<w:commentRangeEnd>`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub end_path: Option<String>,
+    /// Unicode scalar offset of `<w:commentRangeEnd>` in the text of `end_path`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub end_char: Option<usize>,
+    /// `w14:paraId` of the comment's last paragraph.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub para_id: Option<String>,
+    /// `w16cid:durableId` that `commentsIds.xml` gives the comment.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub durable_id: Option<String>,
 }
 
 /// One placeholder replacement performed by `fill`.

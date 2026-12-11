@@ -573,6 +573,8 @@ fn editing_inside_an_insertion_splits_it_into_sibling_insertions() {
     assert_eq!(p2.comment_ids, ["30"]);
     let mut expected_comments = doc.comments().to_vec();
     expected_comments[0].quoted_text = Some("지급 기한은 1X5일".to_string());
+    // the inserted character moved the range end
+    expected_comments[0].end_char = Some(11);
     assert_eq!(out.comments(), expected_comments.as_slice());
     let inserted: Vec<_> = p2
         .segments

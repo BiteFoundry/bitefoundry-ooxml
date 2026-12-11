@@ -389,6 +389,11 @@ fn comment_badges_are_hit_targets_only_while_visible() {
         parent_id: None,
         resolved: false,
         quoted_text: None,
+        start_char: None,
+        end_path: None,
+        end_char: None,
+        para_id: None,
+        durable_id: None,
     }];
     let mut state = DocViewState::new();
     let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();

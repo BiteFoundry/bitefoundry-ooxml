@@ -339,7 +339,7 @@ pub(crate) fn now_utc() -> String {
 
 /// Largest numeric `w:id` on revision and bookmark elements (they share one id space in Word).
 fn max_id(xml: &str, part: &str) -> Result<u64, DocxError> {
-    const OWNERS: [&str; 12] = [
+    const OWNERS: [&str; 21] = [
         "ins",
         "del",
         "moveFrom",
@@ -350,6 +350,15 @@ fn max_id(xml: &str, part: &str) -> Result<u64, DocxError> {
         "trPrChange",
         "tcPrChange",
         "sectPrChange",
+        "tblGridChange",
+        "tblPrExChange",
+        "cellIns",
+        "cellDel",
+        "cellMerge",
+        "moveFromRangeStart",
+        "moveFromRangeEnd",
+        "moveToRangeStart",
+        "moveToRangeEnd",
         "bookmarkStart",
         "bookmarkEnd",
     ];
