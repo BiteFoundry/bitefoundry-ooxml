@@ -2322,7 +2322,8 @@ pub struct EditOutcome {
     pub tracked_revisions_added: usize,
     pub signature_stripped: bool,
     pub created_paths: Vec<String>,
-    /// Unsupported revisions (such as move/property changes) left untouched by bulk accept/reject.
+    /// Count of unsupported body revisions remaining after each bulk accept or reject, summed
+    /// across the batch. Examples include `w:cellIns`, `w:cellDel`, `w:cellMerge` and `w:numberingChange`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub skipped_revisions: usize,
 }
