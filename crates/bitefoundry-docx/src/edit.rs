@@ -25,7 +25,7 @@ use bitefoundry_opc::{
 };
 use quick_xml::escape::escape;
 use quick_xml::events::{BytesStart, Event};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -531,6 +531,9 @@ impl Para {
         let local = e.local_name();
         let local = if ns == Ns::W { local.as_ref() } else { "" };
         let parent = self.names.last().map_or("", String::as_str).to_string();
+        if matches!(local, "pPrChange" | "rPrChange") {
+            self.revised = true;
+        }
         if matches!(local, "ins" | "del" | "moveFrom" | "moveTo") {
             self.revised = true;
             if matches!(local, "del" | "moveFrom") && !matches!(parent.as_str(), "rPr" | "numPr") {
@@ -1030,7 +1033,21 @@ pub(crate) fn splice_ppr(
     span: Range<usize>,
     sets: &[(&str, String)],
 ) -> String {
-    let ppr = para.ppr_xml(xml, sets);
+    put_ppr(xml, para, span, para.ppr_xml(xml, sets))
+}
+
+/// [`splice_ppr`] that records the change in a `<w:pPrChange>` when the batch tracks every edit.
+pub(crate) fn splice_ppr_tracked(
+    batch: &mut Batch<'_>,
+    xml: &str,
+    para: &Para,
+    span: Range<usize>,
+    sets: &[(&str, String)],
+) -> String {
+    put_ppr(xml, para, span, batch.ppr_tracked(xml, para, sets))
+}
+
+fn put_ppr(xml: &str, para: &Para, span: Range<usize>, ppr: String) -> String {
     if para.empty {
         let open = &xml[para.open.start..para.open.end - 2];
         return splice(xml, vec![(span, format!("{open}>{ppr}</w:p>"))]);
@@ -1277,11 +1294,37 @@ enum LinkOut {
     New(String),
 }
 
+/// How a restyled run looked before, for its `<w:rPrChange>`.
+#[derive(PartialEq)]
+enum PrevRpr {
+    /// the pending `<w:rPrChange>` it already carries
+    Record(String),
+    /// the `<w:rPr>` it had, nothing when it had none
+    Fresh(String),
+}
+
+/// A run's `<w:rPr>` without its `<w:rPrChange>` (nothing when that leaves it empty), and that
+/// `<w:rPrChange>`.
+fn split_change(rpr: &str) -> (String, &str) {
+    let Some(at) = rpr.find("<w:rPrChange") else {
+        return (rpr.to_string(), "");
+    };
+    let live = match &rpr[..at] {
+        "<w:rPr>" => String::new(),
+        open => format!("{open}</w:rPr>"),
+    };
+    (
+        live,
+        rpr[at..].strip_suffix("</w:rPr>").unwrap_or(&rpr[at..]),
+    )
+}
+
 struct PendingRun {
     mode: Mode,
     link: Option<LinkOut>,
     wrap: Option<usize>,
     rpr: String,
+    prev: Option<PrevRpr>,
     text: String,
 }
 
@@ -1296,9 +1339,29 @@ struct Emit<'a, 'b> {
     open: Option<usize>,
     used: Vec<bool>,
     pending: Option<PendingRun>,
+    /// ids of the `<w:rPrChange>` records written so far
+    seen: HashSet<String>,
 }
 
 impl Emit<'_, '_> {
+    /// `rpr` as one more run may carry it: a `<w:rPrChange>` id an earlier piece of the split run
+    /// already has is replaced by a new one, with the author, date and recorded properties kept.
+    fn unique(&mut self, rpr: &str) -> String {
+        let id = rpr.find("<w:rPrChange ").and_then(|at| {
+            let from = at + rpr[at..].find(r#" w:id=""#)? + 7;
+            Some(from..from + rpr[from..].find('"')?)
+        });
+        match id {
+            Some(id) if !self.seen.insert(rpr[id.clone()].to_string()) => {
+                let fresh = self.batch.next_id;
+                self.batch.next_id += 1;
+                self.batch.outcome.tracked_revisions_added += 1;
+                splice(rpr, vec![(id, fresh.to_string())])
+            }
+            _ => rpr.to_string(),
+        }
+    }
+
     /// A fresh `<w:ins>` / `<w:del>` start tag; `by` is `(author, date)` when it is not ours.
     fn revision(&mut self, name: &str, by: Option<(Option<&str>, Option<&str>)>) -> String {
         self.batch.revision(name, by)
@@ -1365,10 +1428,12 @@ impl Emit<'_, '_> {
         link: Option<LinkOut>,
         wrap: Option<usize>,
         rpr: &str,
+        prev: Option<PrevRpr>,
         c: char,
     ) -> Result<(), DocxError> {
         let same = |p: &PendingRun| {
-            p.mode == mode && p.link == link && p.wrap == wrap && p.rpr.as_str() == rpr
+            (p.mode == mode && p.link == link && p.wrap == wrap)
+                && (p.rpr.as_str() == rpr && p.prev == prev)
         };
         if !self.pending.as_ref().is_some_and(same) {
             self.flush()?;
@@ -1378,6 +1443,7 @@ impl Emit<'_, '_> {
             link,
             wrap,
             rpr: rpr.to_string(),
+            prev,
             text: String::new(),
         };
         self.pending.get_or_insert_with(fresh).text.push(c);
@@ -1390,11 +1456,32 @@ impl Emit<'_, '_> {
         };
         self.link_wrapper(p.link)?;
         self.wrapper(p.wrap);
+        let mut rpr = p.rpr;
+        // a pending record goes when the run looks as recorded again
+        let change = match p.prev {
+            Some(PrevRpr::Record(c)) => {
+                let old = c.split_once('>').map_or("", |s| s.1);
+                let old = old.strip_suffix("</w:rPrChange>").unwrap_or(old);
+                let back = old == rpr || (old == "<w:rPr/>" && rpr.is_empty());
+                (!back).then_some(c)
+            }
+            Some(PrevRpr::Fresh(old)) => {
+                let old = if old.is_empty() { "<w:rPr/>" } else { &old };
+                let open = self.revision("rPrChange", None);
+                Some(format!("{open}{old}</w:rPrChange>"))
+            }
+            None => None,
+        };
+        if let Some(change) = change {
+            let open = rpr.strip_suffix("</w:rPr>").unwrap_or("<w:rPr>");
+            rpr = format!("{open}{change}</w:rPr>");
+        }
+        let rpr = self.unique(&rpr);
         let run = match p.mode {
-            Mode::Text => run_xml(&p.rpr, &p.text, "t"),
-            Mode::Ins => self.revision("ins", None) + &run_xml(&p.rpr, &p.text, "t") + "</w:ins>",
+            Mode::Text => run_xml(&rpr, &p.text, "t"),
+            Mode::Ins => self.revision("ins", None) + &run_xml(&rpr, &p.text, "t") + "</w:ins>",
             Mode::Del => {
-                self.revision("del", None) + &run_xml(&p.rpr, &p.text, "delText") + "</w:del>"
+                self.revision("del", None) + &run_xml(&rpr, &p.text, "delText") + "</w:del>"
             }
         };
         self.out.push_str(&run);
@@ -1622,6 +1709,57 @@ impl Batch<'_> {
         tag
     }
 
+    /// [`Para::ppr_xml`] that, when the batch tracks every edit, records how the properties were
+    /// in a `<w:pPrChange>`. A paragraph whose mark is a pending insertion records nothing; a
+    /// pending record stays as it is, and goes when the properties are back to what it holds.
+    fn ppr_tracked(&mut self, xml: &str, p: &Para, sets: &[(&str, String)]) -> String {
+        let new = p.ppr_xml(xml, sets);
+        let kid = |name: &str| {
+            let old = p.kids.iter().find(|k| k.0 == name);
+            old.map_or("", |k| &xml[k.1.clone()])
+        };
+        if !self.track_all || kid("rPr").contains("<w:ins ") {
+            return new;
+        }
+        // what a record holds: every child but the mark's `<w:rPr>`, `<w:sectPr>`, `<w:pPrChange>`
+        let base = |ppr: &str, now: bool| {
+            let inner = ppr.strip_suffix("</w:pPr>");
+            let mut inner = inner
+                .map_or("", |s| &s[s.find('>').map_or(0, |i| i + 1)..])
+                .to_string();
+            for name in ["rPr", "sectPr", "pPrChange"] {
+                let set = sets.iter().find(|s| now && s.0 == name);
+                inner = inner.replacen(set.map_or(kid(name), |s| &s.1), "", 1);
+            }
+            inner
+        };
+        let old = base(p.ppr.as_ref().map_or("", |r| &xml[r.clone()]), false);
+        let now = base(&new, true);
+        let (change, open) = (kid("pPrChange"), new.strip_suffix("</w:pPr>"));
+        match (change, open) {
+            _ if old == now => new,
+            ("", Some(open)) => {
+                let old = match old.as_str() {
+                    "" => "<w:pPr/>".to_string(),
+                    old => format!("<w:pPr>{old}</w:pPr>"),
+                };
+                let tag = self.revision("pPrChange", None);
+                format!("{open}{tag}{old}</w:pPrChange></w:pPr>")
+            }
+            _ => {
+                let held = change.strip_suffix("</w:pPr></w:pPrChange>");
+                let held = held
+                    .and_then(|s| s.split_once("<w:pPr>"))
+                    .map_or("", |s| s.1);
+                if held == now {
+                    new.replacen(change, "", 1)
+                } else {
+                    new
+                }
+            }
+        }
+    }
+
     /// A fresh `<w:ins/>` / `<w:del/>` for a paragraph mark.
     fn mark(&mut self, name: &str) -> String {
         let tag = self.revision(name, None);
@@ -1701,7 +1839,7 @@ impl Batch<'_> {
                 if sets.is_empty() {
                     return Ok(xml.to_string());
                 }
-                Ok(splice_ppr(xml, &para, span, &sets))
+                Ok(splice_ppr_tracked(self, xml, &para, span, &sets))
             }
             DocEdit::SetParagraphStyle { path, style_id } => {
                 crate::styles_edit::set_paragraph_style(self, xml, path, style_id)
@@ -2427,7 +2565,7 @@ impl Batch<'_> {
             true => format!("{}>", open.trim_end_matches("/>")),
             false => open.to_string(),
         };
-        head.push_str(&p.ppr_xml(xml, ppr));
+        head.push_str(&self.ppr_tracked(xml, p, ppr));
 
         let tracked = p.revised || self.track_all;
         // how each run looks now: direct formatting, its character style, then the paragraph
@@ -2442,6 +2580,7 @@ impl Batch<'_> {
             open: None,
             used: vec![false; p.wraps.len()],
             pending: None,
+            seen: HashSet::new(),
         };
         let link_for = |orig: Option<usize>, target: Option<&str>| -> Option<LinkOut> {
             let url = target?;
@@ -2471,6 +2610,7 @@ impl Batch<'_> {
                     link,
                     None,
                     &rpr,
+                    None,
                     c,
                 )?;
             }
@@ -2510,7 +2650,8 @@ impl Batch<'_> {
             for piece in &run.pieces {
                 let (k, raw) = match piece {
                     Piece::Raw(raw) => {
-                        let raw = format!("<w:r>{raw_rpr}{}</w:r>", &xml[raw.clone()]);
+                        let rpr = emit.unique(raw_rpr);
+                        let raw = format!("<w:r>{rpr}{}</w:r>", &xml[raw.clone()]);
                         emit.raw(orig_link.clone(), unit.ins, &raw)?;
                         continue;
                     }
@@ -2526,17 +2667,28 @@ impl Batch<'_> {
                         } else {
                             orig_link.clone()
                         };
-                        emit.put(Mode::Text, link, unit.ins, &rpr, old[k])?;
+                        // a tracked restyle of text that was already there records its old look
+                        let (live, change) = split_change(raw_rpr);
+                        let prev = match change {
+                            _ if !tracked || unit.ins.is_some() => None,
+                            "" if live == rpr => None,
+                            "" => Some(PrevRpr::Fresh(live)),
+                            change => Some(PrevRpr::Record(change.to_string())),
+                        };
+                        emit.put(Mode::Text, link, unit.ins, &rpr, prev, old[k])?;
                     }
                     Some(_) if !raw.is_empty() => {
-                        let raw = format!("<w:r>{raw_rpr}{}</w:r>", &xml[raw.clone()]);
+                        let rpr = emit.unique(raw_rpr);
+                        let raw = format!("<w:r>{rpr}{}</w:r>", &xml[raw.clone()]);
                         emit.raw(orig_link.clone(), unit.ins, &raw)?;
                     }
                     Some(_) => {
-                        emit.put(Mode::Text, orig_link.clone(), unit.ins, raw_rpr, old[k])?
+                        let link = orig_link.clone();
+                        emit.put(Mode::Text, link, unit.ins, raw_rpr, None, old[k])?
                     }
                     None if tracked => {
-                        emit.put(Mode::Del, orig_link.clone(), unit.ins, raw_rpr, old[k])?
+                        let link = orig_link.clone();
+                        emit.put(Mode::Del, link, unit.ins, raw_rpr, None, old[k])?
                     }
                     None => {}
                 }

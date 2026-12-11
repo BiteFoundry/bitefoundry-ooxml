@@ -684,7 +684,10 @@ fn set_paragraph_style_is_refused_under_protection() {
     for (attrs, kind) in [
         (r#"w:edit="readOnly""#, ProtectionKind::ReadOnly),
         (r#"w:edit="comments""#, ProtectionKind::Comments),
-        (r#"w:edit="trackedChanges""#, ProtectionKind::TrackedChanges),
+        (
+            r#"w:edit="trackedChanges" w:formatting="1""#,
+            ProtectionKind::TrackedChanges,
+        ),
         (r#"w:edit="forms""#, ProtectionKind::Forms),
         (r#"w:formatting="1""#, ProtectionKind::None),
     ] {
@@ -710,6 +713,31 @@ fn set_paragraph_style_is_refused_under_protection() {
             Some("MyQuote")
         );
     }
+
+    // tracked-changes protection alone records the style change as a <w:pPrChange>
+    let doc = protected(r#"w:edit="trackedChanges""#);
+    let (out, outcome) = doc
+        .apply_edits_bytes(&edit, &EditOptions::default())
+        .unwrap();
+    assert_eq!(outcome.tracked_revisions_added, 1);
+    let main = part(&out, MAIN);
+    assert!(
+        main.contains(r#"<w:pStyle w:val="MyQuote"/><w:pPrChange "#),
+        "{main}"
+    );
+    let reopened = open(out);
+    assert_eq!(
+        para(&reopened, "/body/p[1]").style.as_deref(),
+        Some("MyQuote")
+    );
+    let force = EditOptions {
+        force_unprotect: true,
+        ..EditOptions::default()
+    };
+    let (back, _) = reopened
+        .apply_edits_bytes(&[DocEdit::RejectAllRevisions], &force)
+        .unwrap();
+    assert_eq!(para(&open(back), "/body/p[1]").style, None);
 }
 
 #[cfg(feature = "serde")]
