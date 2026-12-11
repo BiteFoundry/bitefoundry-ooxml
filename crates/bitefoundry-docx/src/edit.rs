@@ -1658,6 +1658,7 @@ impl Batch<'_> {
                 let found =
                     scan_with_links(xml, self.part, Some(&path), *edit_hyperlinks, link_rels)?;
                 let span = found.blocks[found.index(&path)?].span.clone();
+                crate::sdt::guard_block_edit(xml, self.part, &path, &span)?;
                 let para = found.para.ok_or(DocxError::TargetNotFound(path.clone()))?;
                 let sets = build_ppr_sets(
                     align.as_ref(),
@@ -1718,6 +1719,10 @@ impl Batch<'_> {
             } => {
                 let found = scan(xml, self.part, None)?;
                 let (at, created, _) = self.insertion(&found, after_path, true)?;
+                // a paragraph right after one inside a block control lands inside that control
+                if let Some(after) = found.blocks.iter().find(|b| b.span.end == at) {
+                    crate::sdt::guard_block_edit(xml, self.part, &after.path, &after.span)?;
+                }
                 let mut ppr = String::new();
                 if let Some(n) = heading_level {
                     ppr.push_str(&format!(r#"<w:pStyle w:val="Heading{n}"/>"#));
@@ -1766,6 +1771,8 @@ impl Batch<'_> {
                 let i = found.index(&path)?;
                 let (block, missing) = (&found.blocks[i], DocxError::TargetNotFound(path.clone()));
                 let para = found.para.as_ref().ok_or(missing)?;
+                // a block control left without a block would no longer show or take text
+                let sole = crate::sdt::guard_block_edit(xml, self.part, &path, &block.span)?;
                 if self.track_all {
                     // The paragraph stays: its mark and its editable text become deletions, and
                     // text that cannot be rewritten (hyperlinks, fields) is kept as it is.
@@ -1823,7 +1830,7 @@ impl Batch<'_> {
                 };
                 // a cell has to end with a paragraph, also when a table comes right before
                 let cell_tail = parent != "/body" && last && before.is_some_and(|b| !b.para);
-                let filler = (prev.is_none() && next.is_none()) || cell_tail;
+                let filler = (prev.is_none() && next.is_none()) || cell_tail || sole;
                 let mut edits = vec![(block.span.clone(), String::new())];
                 if filler {
                     edits[0].1 = match ends.len() + starts.len() {

@@ -171,32 +171,44 @@ fn changed_control<'a>(before: &str, after: &'a str, old: &str) -> &'a str {
 
 const SDT_PATHS: [&str; 7] = [
     "/body/sdt[1]",
-    "/body/p[2]/sdt[1]",
-    "/body/p[2]/sdt[2]",
+    "/body/p[3]/sdt[1]",
+    "/body/p[3]/sdt[2]",
     "/body/tbl[1]/tr[1]/tc[2]/sdt[1]",
     "/body/sdt[2]",
     "/body/sdt[3]",
-    "/body/p[4]/sdt[1]",
+    "/body/p[7]/sdt[1]",
 ];
-const BLOCK_PATHS: [&str; 5] = [
+const BLOCK_PATHS: [&str; 8] = [
     "/body/p[1]",
     "/body/p[2]",
-    "/body/tbl[1]",
     "/body/p[3]",
+    "/body/tbl[1]",
     "/body/p[4]",
+    "/body/p[5]",
+    "/body/p[6]",
+    "/body/p[7]",
 ];
 
 #[test]
-fn controls_have_their_own_paths_and_never_shift_paragraph_or_table_paths() {
+fn controls_have_their_own_paths_and_block_controls_are_transparent_to_paragraph_paths() {
     let doc = form();
     assert_eq!(block_paths(&doc), BLOCK_PATHS);
-    assert_eq!(doc.outline().body_paragraph_count, 4);
+    assert_eq!(doc.outline().body_paragraph_count, 7);
     assert_eq!(doc.outline().table_count, 1);
     assert_eq!(paragraph_text(&doc, "/body/p[1]"), "첫 문단");
-    assert_eq!(paragraph_text(&doc, "/body/p[3]"), "끝 문단");
-    // the paragraph a cell holds directly is p[1] of the cell, whatever a control before it holds
+    // the paragraph a block control holds counts as a body paragraph
+    assert_eq!(
+        paragraph_text(&doc, "/body/p[2]"),
+        "Click here to enter text."
+    );
+    assert_eq!(paragraph_text(&doc, "/body/p[4]"), "끝 문단");
+    // and the one a control of a cell holds counts as a paragraph of the cell
     assert_eq!(
         paragraph_text(&doc, "/body/tbl[1]/tr[1]/tc[2]/p[1]"),
+        "2026-01-02"
+    );
+    assert_eq!(
+        paragraph_text(&doc, "/body/tbl[1]/tr[1]/tc[2]/p[2]"),
         "비고"
     );
     assert_eq!(targets(&doc), SDT_PATHS);
@@ -205,7 +217,7 @@ fn controls_have_their_own_paths_and_never_shift_paragraph_or_table_paths() {
         &doc,
         &[
             set("/body/sdt[1]", SdtValue::Text("홍길동".into())),
-            set("/body/p[2]/sdt[1]", SdtValue::Checkbox(true)),
+            set("/body/p[3]/sdt[1]", SdtValue::Checkbox(true)),
             set(
                 "/body/tbl[1]/tr[1]/tc[2]/sdt[1]",
                 SdtValue::Date {
@@ -219,10 +231,11 @@ fn controls_have_their_own_paths_and_never_shift_paragraph_or_table_paths() {
     let after = open(bytes);
     assert_eq!(block_paths(&after), BLOCK_PATHS);
     assert_eq!(targets(&after), SDT_PATHS);
-    assert_eq!(paragraph_text(&after, "/body/p[3]"), "끝 문단");
+    assert_eq!(paragraph_text(&after, "/body/p[2]"), "홍길동");
+    assert_eq!(paragraph_text(&after, "/body/p[4]"), "끝 문단");
     assert_eq!(
         paragraph_text(&after, "/body/tbl[1]/tr[1]/tc[2]/p[1]"),
-        "비고"
+        "2026-12-25"
     );
 }
 
@@ -443,7 +456,7 @@ fn an_empty_control_gets_a_run_for_its_value() {
     assert!(after.contains(
         r#"<w:sdtContent><w:r><w:t xml:space="preserve">한 줄</w:t></w:r></w:sdtContent>"#
     ));
-    assert_eq!(block_paths(&open(bytes)), ["/body/p[1]"]);
+    assert_eq!(block_paths(&open(bytes)), ["/body/p[1]", "/body/p[2]"]);
 }
 
 #[test]

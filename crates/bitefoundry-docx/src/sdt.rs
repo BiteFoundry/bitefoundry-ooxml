@@ -1,10 +1,12 @@
 //! Content controls (`<w:sdt>`) of the main part: reading them and setting their value.
 //!
-//! A control never takes part in paragraph or table addressing. `/body/p[N]` and `/body/tbl[T]`
-//! count direct children only, exactly as before, and each control gets a path of its own under
-//! the nearest addressable ancestor: `/body/sdt[1]` (block level), `/body/p[2]/sdt[1]` (inside a
+//! A control is never counted as a paragraph or table. A block-level control of the body or of a
+//! cell is transparent to `/body/p[N]` and `/body/tbl[T]`: the paragraphs and tables it holds
+//! count as the body's (or the cell's) own. Each control also gets a path of its own under the
+//! nearest addressable ancestor: `/body/sdt[1]` (block level), `/body/p[2]/sdt[1]` (inside a
 //! paragraph), `/body/tbl[1]/tr[1]/tc[1]/sdt[1]` (inside a cell), `/body/tbl[1]/sdt[1]` (around
-//! rows), `/body/tbl[1]/tr[1]/sdt[1]` (around cells) and `/body/sdt[1]/sdt[1]` (nested).
+//! rows), `/body/tbl[1]/tr[1]/sdt[1]` (around cells) and `/body/sdt[1]/sdt[1]` (nested). What a
+//! control around rows or cells holds has no paragraph or table path.
 //!
 //! Setting a value rewrites the control's state in `<w:sdtPr>` and the text of its first text
 //! run; the run's `<w:rPr>`, the paragraph and everything outside the control stay as written.
@@ -99,6 +101,8 @@ struct Walk {
     opaque: usize,
     section: usize,
     section_break: bool,
+    /// depth of the open `/body/p[N]` paragraph
+    body_para: Option<usize>,
 }
 
 impl Walk {
@@ -122,7 +126,13 @@ impl Walk {
     fn start(&mut self, ns: Ns, name: &str, span: Range<usize>, empty: bool) {
         let local = if ns == Ns::W { name } else { "" };
         match self.tracker.open(ns, local) {
-            Mark::Para(path) | Mark::Table(path) | Mark::Cell(path) => self.frame(path),
+            Mark::Para(path) => {
+                if path.starts_with("/body/p[") {
+                    self.body_para = Some(self.tracker.depth);
+                }
+                self.frame(path);
+            }
+            Mark::Table(path) | Mark::Cell(path) => self.frame(path),
             Mark::Row => {
                 let path = self.frames.last_mut().map_or(String::new(), |t| {
                     t.rows += 1;
@@ -197,7 +207,10 @@ impl Walk {
                 }
                 None
             }
-            "sectPr" if self.names.len() == 4 && self.names[1..] == ["body", "p", "pPr"] => {
+            "sectPr"
+                if self.body_para.is_some_and(|d| d + 2 == depth)
+                    && self.names.last().is_some_and(|n| n == "pPr") =>
+            {
                 self.section_break = true;
                 None
             }
@@ -295,7 +308,9 @@ impl Walk {
         }
         self.frames.pop_if(|f| f.depth == depth);
         // a section ends with the paragraph that carries its <w:sectPr>
-        if depth == 3 && std::mem::take(&mut self.section_break) {
+        if self.body_para.take_if(|d| *d == depth).is_some()
+            && std::mem::take(&mut self.section_break)
+        {
             self.section += 1;
         }
         self.names.pop();
@@ -441,6 +456,47 @@ fn describe(xml: &str, part: &str, raw: &mut RawSdt) -> Result<(), DocxError> {
         }
     }
     Ok(())
+}
+
+/// Checks a paragraph-level edit of the block at span (path) against the block controls around
+/// it: refused when one is data-bound, locked against content changes or showing its placeholder.
+/// Otherwise tells whether the block is the only one the innermost control holds.
+pub(crate) fn guard_block_edit(
+    xml: &str,
+    part: &str,
+    path: &str,
+    span: &Range<usize>,
+) -> Result<bool, DocxError> {
+    let sdts = scan(xml, part)?;
+    let around = sdts.iter().filter(|s| {
+        let content = s.content.as_ref();
+        s.level == Level::Block
+            && content.is_some_and(|c| c.start <= span.start && span.end <= c.end)
+    });
+    let mut innermost = None;
+    for s in around {
+        let c = &s.control;
+        let why = if c.data_bound {
+            "is bound to custom XML data"
+        } else if matches!(c.lock, SdtLock::ContentLocked | SdtLock::SdtContentLocked) {
+            "is locked against content changes (w:lock)"
+        } else if c.showing_placeholder {
+            "is showing its placeholder"
+        } else {
+            innermost = s.content.clone();
+            continue;
+        };
+        return invalid(format!(
+            "{path} is inside content control {}, which {why}; change the control with sdt set \
+             instead of editing its paragraphs",
+            c.target
+        ));
+    }
+    let Some(content) = innermost else {
+        return Ok(false);
+    };
+    let kids = kids_at(xml, part, content)?;
+    Ok(matches!(kids.as_slice(), [only] if only.range == *span))
 }
 
 /// A `<w:id>` no control of xml has.

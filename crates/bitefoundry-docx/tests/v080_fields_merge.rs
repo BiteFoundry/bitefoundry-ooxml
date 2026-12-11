@@ -717,8 +717,8 @@ fn check_toc_update(wrapped: bool) {
     assert_eq!(before.sdt_wrapped, wrapped);
     assert_eq!(before.existing_entries, 2);
 
-    // inside a content control the TOC paragraphs have no body path of their own
-    let first_heading = if wrapped { 2 } else { 5 };
+    // a block content control is transparent: its TOC paragraphs count as body paragraphs
+    let first_heading = 5;
     let (bytes, written) = doc
         .update_toc_bytes(&entries(first_heading), &EditOptions::default())
         .unwrap();
@@ -804,10 +804,7 @@ fn check_toc_update(wrapped: bool) {
 
     // updating again replaces the entries instead of adding to them
     let (again, _) = updated
-        .update_toc_bytes(
-            &entries(first_heading + if wrapped { 0 } else { 1 })[..1],
-            &EditOptions::default(),
-        )
+        .update_toc_bytes(&entries(first_heading + 1)[..1], &EditOptions::default())
         .unwrap();
     let again = open(again);
     assert_eq!(again.inspect_toc().unwrap().existing_entries, 1);
