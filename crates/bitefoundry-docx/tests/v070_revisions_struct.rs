@@ -260,7 +260,23 @@ fn a_table_grid_change_is_dropped_or_put_back() {
     );
     let table = |grid: &str| format!("<w:tbl><w:tblPr/>{grid}{}</w:tbl>", row("", "", "셀"));
     let body = table(&grid(&tracked));
-    assert_eq!(first_table(&synth(&body)).grid_cols_dxa, [4000]);
+    let doc = synth(&body);
+    assert_eq!(first_table(&doc).grid_cols_dxa, [4000]);
+    // `CT_Markup` has an id only: no author or date is made up for it
+    assert_eq!(
+        listed(&doc),
+        [(RevisionKind::TableGridChange, "6", "/body/tbl[1]")]
+    );
+    let rev = &doc.revisions()[0];
+    assert_eq!((rev.author.as_deref(), rev.date.as_deref()), (None, None));
+    let (xml, doc, outcome) = apply(&body, &[accept("6")]);
+    assert_eq!(xml, table(&grid(now)));
+    assert!(doc.revisions().is_empty());
+    assert_eq!(outcome.skipped_revisions, 0);
+    let (xml, doc, outcome) = apply(&body, &[reject("6")]);
+    assert_eq!(xml, table(&grid(old)));
+    assert!(doc.revisions().is_empty());
+    assert_eq!(outcome.skipped_revisions, 0);
 
     let (xml, doc, outcome) = apply(&body, &[DocEdit::AcceptAllRevisions]);
     assert_eq!(xml, table(&grid(now)));
@@ -270,6 +286,43 @@ fn a_table_grid_change_is_dropped_or_put_back() {
     assert_eq!(xml, table(&grid(old)));
     assert_eq!(first_table(&doc).grid_cols_dxa, [3000]);
     assert_eq!(outcome.skipped_revisions, 0);
+}
+
+#[test]
+fn a_row_table_property_exception_change_is_dropped_or_put_back() {
+    let now = r#"<w:jc w:val="center"/>"#;
+    let old = r#"<w:tblInd w:w="200" w:type="dxa"/>"#;
+    let ex = |inner: &str| format!("<w:tblPrEx>{inner}</w:tblPrEx>");
+    let tracked = format!("{now}{}", change("tblPrExChange", 8, &ex(old)));
+    let rows = |ex: &str| {
+        format!(
+            "{}<w:tr>{ex}<w:tc>{}</w:tc></w:tr>",
+            row("", "", "위"),
+            text("셀")
+        )
+    };
+    let body = table("", &rows(&ex(&tracked)));
+
+    let doc = synth(&body);
+    assert_eq!(
+        listed(&doc),
+        [(RevisionKind::TablePropsExChange, "8", "/body/tbl[1]/tr[2]")]
+    );
+    assert_eq!(doc.revisions()[0].author.as_deref(), Some("박편집"));
+
+    for edit in [accept("8"), DocEdit::AcceptAllRevisions] {
+        let (xml, doc, outcome) = apply(&body, &[edit]);
+        assert_eq!(xml, table("", &rows(&ex(now))));
+        assert!(doc.revisions().is_empty());
+        assert_eq!(outcome.skipped_revisions, 0);
+    }
+    for edit in [reject("8"), DocEdit::RejectAllRevisions] {
+        let (xml, doc, outcome) = apply(&body, &[edit]);
+        assert_eq!(xml, table("", &rows(&ex(old))));
+        assert_eq!(row_texts(&doc), ["위", "셀"]);
+        assert!(doc.revisions().is_empty());
+        assert_eq!(outcome.skipped_revisions, 0);
+    }
 }
 
 #[test]

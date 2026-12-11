@@ -46,7 +46,8 @@ pub(crate) fn load_document(
         &package,
         &main_part,
         &main_xml,
-        &body.range_anchor,
+        &body.range_start,
+        &body.range_end,
         &body.ref_anchor,
     )?;
 
@@ -1345,7 +1346,9 @@ struct BodyWalk {
     raw_num_prs: HashMap<String, (i32, u8)>,
     para: Option<Para>,
     revisions: Vec<RevisionItem>,
-    range_anchor: HashMap<String, String>,
+    /// by comment id, where its range starts and ends: paragraph path and character offset
+    range_start: HashMap<String, (String, usize)>,
+    range_end: HashMap<String, (String, usize)>,
     ref_anchor: HashMap<String, String>,
     /// each `<w:br w:type="column"/>`: paragraph path and the character offset of its line feed
     column_breaks: Vec<(String, usize)>,
@@ -1745,6 +1748,8 @@ impl BodyWalk {
             ("tr", "trPr", "ins") => RevisionKind::TableRowInsert,
             ("tr", "trPr", "del") => RevisionKind::TableRowDelete,
             ("tbl", "tblPr", "tblPrChange") => RevisionKind::TablePropsChange,
+            ("tbl", "tblGrid", "tblGridChange") => RevisionKind::TableGridChange,
+            ("tr", "tblPrEx", "tblPrExChange") => RevisionKind::TablePropsExChange,
             ("tr", "trPr", "trPrChange") => RevisionKind::TableRowPropsChange,
             ("tc", "tcPr", "tcPrChange") => RevisionKind::TableCellPropsChange,
             ("body" | "pPr", "sectPr", "sectPrChange") => RevisionKind::SectionPropsChange,
@@ -1992,16 +1997,21 @@ impl BodyWalk {
                 }
             }
             "bookmarkStart" => p.data.bookmark_names.extend(attr(e, "name")),
-            "commentRangeStart" | "commentReference" => {
+            "commentRangeStart" | "commentRangeEnd" | "commentReference" => {
                 let Some(id) = attr(e, "id") else { return };
-                let anchors = match local {
-                    "commentRangeStart" => &mut self.range_anchor,
-                    _ => &mut self.ref_anchor,
-                };
-                anchors
-                    .entry(id.clone())
-                    .or_insert_with(|| p.data.path.clone());
-                if !p.data.comment_ids.contains(&id) {
+                let at = (p.data.path.clone(), p.data.text.chars().count());
+                match local {
+                    "commentRangeStart" => {
+                        self.range_start.entry(id.clone()).or_insert(at);
+                    }
+                    "commentRangeEnd" => {
+                        self.range_end.entry(id.clone()).or_insert(at);
+                    }
+                    _ => {
+                        self.ref_anchor.entry(id.clone()).or_insert(at.0);
+                    }
+                }
+                if local != "commentRangeEnd" && !p.data.comment_ids.contains(&id) {
                     p.data.comment_ids.push(id);
                 }
             }

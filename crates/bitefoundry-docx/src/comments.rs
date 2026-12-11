@@ -1,5 +1,6 @@
-//! Comments (`word/comments.xml` + `word/commentsExtended.xml`) reader and surgical writer
-//! supporting add, reply threading, resolve/reopen, and delete.
+//! Comments (`word/comments.xml` + `word/commentsExtended.xml`, with Word 365's
+//! `word/commentsIds.xml` + `word/commentsExtensible.xml`) reader and surgical writer supporting
+//! add, reply threading, resolve/reopen, and delete.
 
 use crate::edit::{canonical, invalid, scan, splice, Batch};
 use crate::reader::{attr, decode_ref, is_opaque, next, related_part, xml_err, xml_reader, Ns};
@@ -10,7 +11,9 @@ use bitefoundry_opc::{
 };
 use quick_xml::escape::escape;
 use quick_xml::events::{BytesStart, Event};
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::ops::Range;
 
 const W14: &str = r#" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#;
@@ -37,12 +40,27 @@ const EXTENDED: Kind = Kind {
     ct: "commentsExtended+xml",
     root: r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w15"></w15:commentsEx>"#,
 };
+const IDS: Kind = Kind {
+    file: "commentsIds.xml",
+    rel: "http://schemas.microsoft.com/office/2016/09/relationships/commentsIds",
+    ct: "commentsIds+xml",
+    root: r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w16cid:commentsIds xmlns:w16cid="http://schemas.microsoft.com/office/word/2016/wordml/cid"></w16cid:commentsIds>"#,
+};
+const EXTENSIBLE: Kind = Kind {
+    file: "commentsExtensible.xml",
+    rel: "http://schemas.microsoft.com/office/2018/08/relationships/commentsExtensible",
+    ct: "commentsExtensible+xml",
+    root: r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w16cex:commentsExtensible xmlns:w16cex="http://schemas.microsoft.com/office/word/2018/wordml/cex"></w16cex:commentsExtensible>"#,
+};
 
+/// `range_start` / `range_end`: by comment id, the paragraph path and character offset of its
+/// range markers; `ref_anchor`: the paragraph of its reference.
 pub(crate) fn parse_comments_full(
     package: &OpcPackage,
     main_part: &str,
     body_xml: &str,
-    range_anchor: &HashMap<String, String>,
+    range_start: &HashMap<String, (String, usize)>,
+    range_end: &HashMap<String, (String, usize)>,
     ref_anchor: &HashMap<String, String>,
 ) -> Result<Vec<CommentItem>, DocxError> {
     let Some(part) = related_part(package, main_part, "/comments")? else {
@@ -61,9 +79,15 @@ pub(crate) fn parse_comments_full(
                 match e.local_name().as_ref() {
                     "comment" => {
                         let id = attr(e, "id").unwrap_or_default();
-                        let anchor = range_anchor.get(&id).or_else(|| ref_anchor.get(&id));
+                        let (from, to) = (range_start.get(&id), range_end.get(&id));
+                        let anchor = from.map(|a| &a.0).or_else(|| ref_anchor.get(&id));
                         comments.push(CommentItem {
                             anchor_path: anchor.cloned(),
+                            start_char: from.map(|a| a.1),
+                            end_path: to.map(|a| a.0.clone()),
+                            end_char: to.map(|a| a.1),
+                            para_id: None,
+                            durable_id: None,
                             author: attr(e, "author"),
                             date: attr(e, "date"),
                             initials: attr(e, "initials"),
@@ -97,15 +121,18 @@ pub(crate) fn parse_comments_full(
             _ => {}
         }
     }
-    let sibling = match main_part.rsplit_once('/') {
-        Some((dir, _)) => format!("{dir}/{}", EXTENDED.file),
-        None => EXTENDED.file.to_string(),
+    // the part the main part relates to as `kind`, or its sibling of that name
+    let linked = |kind: &Kind| -> Result<Option<String>, DocxError> {
+        let sibling = match main_part.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/{}", kind.file),
+            None => kind.file.to_string(),
+        };
+        let suffix = format!("/{}", kind.file.trim_end_matches(".xml"));
+        let related = related_part(package, main_part, &suffix)?;
+        Ok(related.or_else(|| package.has_part(&sibling).then_some(sibling)))
     };
-    let extended = related_part(package, main_part, "/commentsExtended")?
-        .or_else(|| package.has_part(&sibling).then_some(sibling));
-    if let Some(part) = extended {
-        let owner =
-            |pid: Option<&str>| pids.iter().position(|p| p.is_some() && p.as_deref() == pid);
+    let owner = |pid: Option<&str>| pids.iter().position(|p| p.is_some() && p.as_deref() == pid);
+    if let Some(part) = linked(&EXTENDED)? {
         for ex in elements(&package.read_part_xml_utf8(&part)?, &part, &["commentEx"])? {
             let Some(i) = owner(ex.get("paraId")) else {
                 continue;
@@ -115,9 +142,17 @@ pub(crate) fn parse_comments_full(
             comments[i].parent_id = parent;
         }
     }
+    if let Some(part) = linked(&IDS)? {
+        for entry in elements(&package.read_part_xml_utf8(&part)?, &part, &["commentId"])? {
+            if let Some(i) = owner(entry.get("paraId")) {
+                comments[i].durable_id = entry.get("durableId").map(str::to_string);
+            }
+        }
+    }
     let mut quoted = quoted_text(body_xml, main_part)?;
-    for c in &mut comments {
+    for (c, pid) in comments.iter_mut().zip(pids) {
         c.quoted_text = quoted.remove(&c.id).filter(|q| !q.is_empty());
+        c.para_id = pid;
     }
     Ok(comments)
 }
@@ -198,7 +233,8 @@ struct Visible {
 
 impl Visible {
     /// Opens an element: its WML local name (empty for other namespaces) and the character a
-    /// visible `<w:tab/>` / `<w:br/>` stands for.
+    /// visible `<w:tab/>`, `<w:br/>` or `<w:sym/>` stands for in the reader's paragraph text
+    /// (a page break and a symbol the tables do not know stand for none).
     fn open(&mut self, ns: Ns, e: &BytesStart, empty: bool) -> (String, Option<char>) {
         let raw = e.local_name();
         let local = if ns == Ns::W { raw.as_ref() } else { "" }.to_string();
@@ -206,7 +242,12 @@ impl Visible {
         let shown = parent == "r" && self.hidden.is_empty() && self.opaque.is_none();
         let ch = match local.as_str() {
             "tab" if shown => Some('\t'),
+            "br" if shown && attr(e, "type").as_deref() == Some("page") => None,
             "br" | "cr" if shown => Some('\n'),
+            "sym" if shown => {
+                let (font, code) = (attr(e, "font"), attr(e, "char"));
+                crate::symbols::map_sym(&font.unwrap_or_default(), &code.unwrap_or_default())
+            }
             _ => None,
         };
         if !empty {
@@ -452,14 +493,46 @@ fn para_id(c: &mut Part, x: &mut Part, id: &str) -> Result<String, DocxError> {
     Ok(pid)
 }
 
-/// Appends a new comment by the batch author and returns its id; `parent` makes it a reply.
+/// The first of `candidates`, cut to 31 bits, that is a `w16cid:durableId` (`1..=0x7FFFFFFE`)
+/// outside `used`.
+fn fresh_durable_id_with(used: &[u32], candidates: impl Iterator<Item = u32>) -> String {
+    let mut ids = candidates.map(|n| n & 0x7FFF_FFFF);
+    let id = ids.find(|n| (1..=0x7FFF_FFFE).contains(n) && !used.contains(n));
+    format!("{:08X}", id.unwrap_or(1))
+}
+
+/// Gives the new comment whose last paragraph is `pid` its random durable id in
+/// `commentsIds.xml` and its UTC date in `commentsExtensible.xml`.
+fn add_durable(batch: &mut Batch<'_>, pid: &str) -> Result<(), DocxError> {
+    let (mut ids, mut ext) = (open(batch, &IDS)?, open(batch, &EXTENSIBLE)?);
+    let mut used = elements(&ids.xml, &ids.name, &["commentId"])?;
+    used.extend(elements(&ext.xml, &ext.name, &["commentExtensible"])?);
+    let used = used.iter().filter_map(|e| e.get("durableId"));
+    let used: Vec<u32> = used
+        .filter_map(|v| u32::from_str_radix(v, 16).ok())
+        .collect();
+    let seed = RandomState::new();
+    let did = fresh_durable_id_with(&used, (0u64..).map(|i| seed.hash_one(i) as u32));
+    let entry = format!(r#"<w16cid:commentId w16cid:paraId="{pid}" w16cid:durableId="{did}"/>"#);
+    append(&mut ids.xml, &ids.name, "commentsIds", &entry)?;
+    let entry = format!(
+        r#"<w16cex:commentExtensible w16cex:durableId="{did}" w16cex:dateUtc="{}"/>"#,
+        escape(batch.date.as_str())
+    );
+    append(&mut ext.xml, &ext.name, "commentsExtensible", &entry)?;
+    save(batch, &IDS, ids)?;
+    save(batch, &EXTENSIBLE, ext)
+}
+
+/// Appends a new comment by the batch author and returns its id and the `w14:paraId` of its last
+/// paragraph; `parent` makes it a reply.
 fn new_comment(
     batch: &Batch<'_>,
     (c, x): (&mut Part, &mut Part),
     doc: &str,
     text: &str,
     parent: Option<&str>,
-) -> Result<u64, DocxError> {
+) -> Result<(u64, String), DocxError> {
     const MARKS: [&str; 3] = ["commentRangeStart", "commentRangeEnd", "commentReference"];
     let mut ids = elements(&c.xml, &c.name, &["comment"])?;
     ids.extend(elements(doc, batch.part, &MARKS)?);
@@ -491,7 +564,7 @@ fn new_comment(
     append(&mut c.xml, &c.name, "comments", &comment)?;
     bind_w14(c)?;
     set_ex(x, &pid, parent, Some(false))?;
-    Ok(id)
+    Ok((id, pid))
 }
 
 // ---- anchoring in the main part ----
@@ -682,9 +755,10 @@ pub(crate) fn apply_add_comment(
         ));
     }
     let (mut c, mut x) = (open(batch, &COMMENTS)?, open(batch, &EXTENDED)?);
-    let id = new_comment(batch, (&mut c, &mut x), xml, text, None)?;
+    let (id, pid) = new_comment(batch, (&mut c, &mut x), xml, text, None)?;
     save(batch, &COMMENTS, c)?;
     save(batch, &EXTENDED, x)?;
+    add_durable(batch, &pid)?;
     let from = format!(r#"<w:commentRangeStart w:id="{id}"/>"#);
     let to =
         format!(r#"<w:commentRangeEnd w:id="{id}"/><w:r><w:commentReference w:id="{id}"/></w:r>"#);
@@ -709,9 +783,10 @@ pub(crate) fn apply_reply_comment(
 ) -> Result<String, DocxError> {
     let (mut c, mut x) = (open(batch, &COMMENTS)?, open(batch, &EXTENDED)?);
     let parent_pid = para_id(&mut c, &mut x, parent_id)?;
-    let id = new_comment(batch, (&mut c, &mut x), xml, text, Some(&parent_pid))?;
+    let (id, pid) = new_comment(batch, (&mut c, &mut x), xml, text, Some(&parent_pid))?;
     save(batch, &COMMENTS, c)?;
     save(batch, &EXTENDED, x)?;
+    add_durable(batch, &pid)?;
     let all = elements(
         xml,
         batch.part,
@@ -857,4 +932,23 @@ pub(crate) fn apply_delete_comment(
         edits.push((span, String::new()));
     }
     Ok(splice(xml, edits))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fresh_durable_id_with;
+
+    #[test]
+    fn a_durable_id_skips_candidates_out_of_range_or_in_use() {
+        // 0 and 0x7FFFFFFF are outside the range, 5 is taken, and bit 31 is cut off
+        let candidates = [0, 5, 0x7FFF_FFFF, 0x8000_0005, 0x8000_0009, 7];
+        assert_eq!(
+            fresh_durable_id_with(&[5], candidates.into_iter()),
+            "00000009"
+        );
+        assert_eq!(
+            fresh_durable_id_with(&[], [0x7FFF_FFFE].into_iter()),
+            "7FFFFFFE"
+        );
+    }
 }
