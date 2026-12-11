@@ -6,10 +6,20 @@
 
 | Crate | Version | Status | Purpose | Use When |
 |---|---|---|---|---|
-| `bitefoundry-opc` | `0.4.0` | Shipped | Lossless OPC ZIP packaging: validated open & `OpcPackage::create`, part reads, multi-part patch save via `raw_copy_file`, BOM/paired-tag `.rels` & `[Content_Types].xml` helpers (`add_relationship`, `ensure_content_type_default`/`override`), opt-in full signature-graph stripping (`PackagePatch::strip_signatures`), streaming unpack budget, traversal/duplicate/XXE/signature guards, ordinary-path atomic replace | Any crate or app that reads, creates, or edits `.xlsx` / `.xlsm` / `.docx` / `.pptx` packages |
-| `bitefoundry-xlsx` | `0.4.0` | Shipped | Lossless `.xlsx`/`.xlsm` reader, number/date formatting (`1900` serial-60 + `date1904`), surgical cell editor (SST-safe `inlineStr`, `calcChain` cleanup), optional `ironcalc =0.9.1` recalculation (`calc`), optional `serde`, optional `ratatui 0.30` virtualized `SpreadsheetGrid` (`tui`) | Any crate or app that reads, previews, or edits `.xlsx` / `.xlsm` workbooks |
-| `bitefoundry-docx` | `0.4.0` | Shipped | Lossless `.docx`/`.docm` reader with `styles.xml` inheritance (`docDefaults` + `basedOn`), run highlight/vertAlign, paragraph spacing/indent, table grid/merge metadata, inline images, `DocStats` counting, blank doc creation (`create_blank`), surgical paragraph/table/image batch edits (`apply_edits_*`), paragraph-scoped & global Track Changes (`track_all_changes`, Word-compliant sibling `<w:ins>`), boundary-safe split-run `fill`, optional `serde`, optional `ratatui 0.30` `DocViewer` (`tui`) | Any crate or app that reads, creates, edits, inspects redlines/comments, or fills `.docx` / `.docm` documents |
+| `bitefoundry-opc` | `0.8.5` | Shipped | Lossless OPC ZIP packaging: validated open & `OpcPackage::create`, part reads, multi-part patch save via `raw_copy_file`, BOM/paired-tag `.rels` & `[Content_Types].xml` helpers (`add_relationship`, `ensure_content_type_default`/`override`), opt-in full signature-graph stripping (`PackagePatch::strip_signatures`), streaming unpack budget, traversal/duplicate/XXE/signature guards, ordinary-path atomic replace | Any crate or app that reads, creates, or edits `.xlsx` / `.xlsm` / `.docx` / `.pptx` packages |
+| `bitefoundry-xlsx` | `0.8.5` | Shipped | Lossless `.xlsx`/`.xlsm` reader, number/date formatting (`1900` serial-60 + `date1904`), surgical cell editor (SST-safe `inlineStr`, `calcChain` cleanup), optional `ironcalc =0.9.1` recalculation (`calc`), optional `serde`, optional `ratatui 0.30` virtualized `SpreadsheetGrid` (`tui`) | Any crate or app that reads, previews, or edits `.xlsx` / `.xlsm` workbooks |
+| `bitefoundry-docx` | `0.8.5` | Shipped | Lossless `.docx`/`.docm` reading, blank document creation, paragraph/table/image edits, tracked changes, threaded comments, template fill and mail merge. Optional `serde` and `ratatui` `DocViewer` (`tui`). | Read, create, edit, review, fill or sanitize Word documents |
 | `bitefoundry-pptx` | — | Planned (Phase 3) | Slide/shape outline, lossless `set --text`, narrow PNG `render` | Not shipped — do not depend on it yet |
+
+## Word document operations
+
+- **Tracked changes.** Edits to paragraph text retain tracking in revised paragraphs. Use `track_all_changes` to track paragraph edits throughout the body.
+  List body revisions and accept or reject them by ID or in bulk. Review covers insertions and deletions (`w:ins`, `w:del`), named `w:moveFrom` / `w:moveTo` pairs, property revisions such as `w:rPrChange` and `w:pPrChange`, and row insertions and deletions under `w:trPr`.
+  Bulk review counts unsupported revisions that remain, including `w:cellIns`, `w:cellDel`, `w:cellMerge` and `w:numberingChange`.
+- **Comments.** Anchor a comment to a whole paragraph or to a character range within or across runs and paragraphs. Read the quoted text from the document body. `commentsExtended.xml` records reply threads and their resolved or reopened state. Deleting a comment removes its replies, anchors and matching entries in `commentsIds.xml` and `commentsExtensible.xml` when present.
+- **Document structure.** Read inherited styles, table grids and merges, inline images and document statistics. Edit section headers and footers, footnotes and endnotes, and text watermarks. Deleting a table row or column reclaims media it leaves unreferenced.
+- **Content and fields.** Work with inline and block-level SDT content controls, insert or replace OMML equations, edit text box text, and read DrawingML chart summaries. Inspect fields, insert a TOC field or update its cached entries, fill placeholders across split runs, and merge records into the body, headers and footers.
+- **Protection and cleanup.** Edits respect document protection. By default, `sanitize` removes comments and document properties and accepts revisions in the body, headers, footers, footnotes and endnotes. If unsupported revisions remain during acceptance, sanitization fails before saving.
 
 ## `bitefoundry-opc` Public API
 
@@ -27,7 +37,7 @@
 - **Edited XML is spliced, not re-serialized** — `.rels` and `[Content_Types].xml` removals cut only the matching element's byte span.
 - **Hostile packages are rejected on open** — unsafe entry paths (`..`, absolute, backslash, drive prefix, NUL, empty), duplicate entries, and archives whose streamed uncompressed size exceeds the budget.
 - **No DTDs** — any `<!DOCTYPE>` in a read or written XML part fails with `DtdForbidden`.
-- **Signed packages are never written** — saves fail with `DigitallySigned` and the original file is left unchanged.
+- **Signed packages** — saves fail with `DigitallySigned` unless the caller explicitly requests signature stripping.
 - **Atomic replace on ordinary paths** — `save_patched` writes a sibling temp file and renames it over the target (also on OneDrive / reparse-point folders); on failure the original stays intact and the temp file is removed.
 
 ## Workspace Boundaries
@@ -43,4 +53,4 @@ Each format crate must build with `default-features = false` without pulling `bi
 
 ## Real Office Verification
 
-`scripts/verify-office-reopen.ps1 -XlsxPath <out.xlsx> -DocxPath <out.docx> -PptxPath <out.pptx>` runs `officecli validate` (+ `officecli close`) and reopens each file read-only in Excel / Word / PowerPoint (`Office16` COM). It fails when Office cannot open a file cleanly.
+`scripts/verify-office-reopen.ps1` takes one or more of `-XlsxPath`, `-DocxPath` and `-PptxPath`. It reopens each file read-only in Excel, Word or PowerPoint via COM and fails on open errors or mismatched Word expectations (counts, bookmarks, table dimensions or cell text). When `officecli` is on PATH, it also runs `officecli validate` and `officecli close` and checks the validation report. Use `-RequireOfficeCli` to require that check.
