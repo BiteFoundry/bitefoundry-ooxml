@@ -178,7 +178,7 @@ pub(crate) fn paragraphs(blocks: &[BodyBlock]) -> Vec<&ParagraphData> {
         match block {
             BodyBlock::Paragraph(p) => out.push(p),
             BodyBlock::Table(t) => {
-                for cell in t.rows.iter().flat_map(|r| &r.cells) {
+                for cell in t.rows.iter().filter(|r| !r.deleted).flat_map(|r| &r.cells) {
                     out.extend(paragraphs(&cell.blocks));
                 }
             }
@@ -329,7 +329,7 @@ impl Export<'_> {
     /// nested table is flattened to the paragraphs of its cells.
     fn table(&mut self, t: &TableData) -> Option<String> {
         let mut rows = Vec::new();
-        for row in &t.rows {
+        for row in t.rows.iter().filter(|r| !r.deleted) {
             let mut cells = vec![String::new(); usize::from(row.grid_before)];
             for cell in &row.cells {
                 let mut parts = Vec::new();
@@ -351,7 +351,7 @@ impl Export<'_> {
         }
         let width = rows.iter().map(Vec::len).max().filter(|w| *w > 0)?;
         let mut aligns = vec!["---"; width];
-        let first = &t.rows[0];
+        let first = t.rows.iter().find(|r| !r.deleted)?;
         let mut col = usize::from(first.grid_before);
         for cell in &first.cells {
             let align = paragraphs(&cell.blocks).first().map(|p| p.align);
