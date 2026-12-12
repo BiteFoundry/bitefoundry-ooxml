@@ -1,4 +1,4 @@
-//! Surgical paragraph edits on the main part. Each edit re-scans the part as the previous edit
+//! Surgical paragraph edits on the main part and individual stories. Each edit re-scans the part as the previous edit
 //! left it, so paths always mean "the document right before this edit". A paragraph is rebuilt
 //! from its units in place: anchors, deletions, fields and other containers are copied raw where
 //! they stand, and only the text runs the edit touches are rewritten. A paragraph that already
@@ -21,7 +21,7 @@ use crate::DocxDocument;
 use bitefoundry_opc::{
     add_external_relationship, add_relationship, ensure_content_type_default,
     ensure_content_type_override, parse_relationships, rels_path_for, resolve_rel_target,
-    strip_utf8_bom, xml_escape_text, ContentTypeUpdate, OpcPackage, PackagePatch,
+    strip_utf8_bom, xml_escape_text, ContentTypeUpdate, OpcPackage, PackagePatch, Relationship,
 };
 use quick_xml::escape::escape;
 use quick_xml::events::{BytesStart, Event};
@@ -80,7 +80,13 @@ fn build_patch(
     let (_, bom) = strip_utf8_bom(source.as_bytes());
     let mut xml = source[bom..].to_string();
     let mut batch = Batch {
-        part,
+        main: part,
+        part: part.to_owned(),
+        root: EditRoot::Body,
+        base_offset: 0,
+        protection: crate::protection::active(doc.protection(), opts)
+            .filter(|_| protected)
+            .map(|p| p.kind),
         bom,
         styles: load_styles(&doc.package, part)?,
         author: opts.author.clone(),
@@ -92,7 +98,7 @@ fn build_patch(
         package: &doc.package,
         patch: PackagePatch::default(),
         main_dirty: false,
-        next_docpr: None,
+        next_docpr: max_docpr(&xml, part)?.saturating_add(1),
         list_groups: HashMap::new(),
         detached: Vec::new(),
     };
@@ -135,8 +141,43 @@ pub(crate) fn check_chars(text: &str) -> Result<(), DocxError> {
     }
 }
 
+fn is_story_edit_allowed(edit: &DocEdit) -> bool {
+    matches!(
+        edit,
+        DocEdit::SetParagraph { .. }
+            | DocEdit::SetParagraphProps { .. }
+            | DocEdit::SetParagraphStyle { .. }
+            | DocEdit::SetParagraphList { .. }
+            | DocEdit::InsertParagraphAfter { .. }
+            | DocEdit::DeleteParagraph { .. }
+            | DocEdit::InsertTable { .. }
+            | DocEdit::DeleteTable { .. }
+            | DocEdit::TableAddRow { .. }
+            | DocEdit::TableDeleteRow { .. }
+            | DocEdit::TableAddCol { .. }
+            | DocEdit::TableDeleteCol { .. }
+            | DocEdit::TableStyleCell { .. }
+            | DocEdit::TableMergeCells { .. }
+            | DocEdit::TableSplitCell { .. }
+            | DocEdit::SetTableLayout { .. }
+            | DocEdit::SetTableRowProps { .. }
+            | DocEdit::SetTableProps { .. }
+            | DocEdit::InsertImage { .. }
+            | DocEdit::DeleteImage { .. }
+            | DocEdit::ResizeImage { .. }
+    )
+}
+
 fn validate(edit: &DocEdit) -> Result<(), DocxError> {
     let (runs, level) = match edit {
+        DocEdit::EditHeaderFooter { edits, .. } | DocEdit::EditNoteStory { edits, .. } => {
+            return edits.iter().try_for_each(|nested| {
+                if !is_story_edit_allowed(nested) {
+                    return invalid("this edit is not supported inside a story".into());
+                }
+                validate(nested)
+            });
+        }
         DocEdit::SetParagraph { runs, spacing, .. } => {
             check_line_rule(spacing.as_ref())?;
             (runs, None)
@@ -541,6 +582,70 @@ fn max_id(xml: &str, part: &str) -> Result<u64, DocxError> {
 
 // ---- scanning ----
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EditRoot {
+    #[default]
+    Body,
+    Header,
+    Footer,
+    Footnote,
+    Endnote,
+}
+
+impl EditRoot {
+    fn names(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Body => ("body", "/body", "document"),
+            Self::Header => ("hdr", "/hdr", "hdr"),
+            Self::Footer => ("ftr", "/ftr", "ftr"),
+            Self::Footnote => ("footnote", "/footnote", "footnotes"),
+            Self::Endnote => ("endnote", "/endnote", "endnotes"),
+        }
+    }
+    pub(crate) fn container(self) -> &'static str {
+        self.names().0
+    }
+    pub(crate) fn prefix(self) -> &'static str {
+        self.names().1
+    }
+    pub(crate) fn tracker(self) -> Tracker {
+        Tracker::for_root(self.container(), self.prefix())
+    }
+    pub(crate) fn validate(self, ns: Ns, e: &BytesStart, part: &str) -> Result<(), DocxError> {
+        let expected = self.names().2;
+        let bound = e
+            .attributes()
+            .flatten()
+            .any(|a| a.key.as_ref() == "xmlns:w" && a.value.as_ref() == crate::reader::WML_NS);
+        if ns != Ns::W || e.local_name().as_ref() != expected || !bound {
+            return Err(xml_err(
+                part,
+                format!(
+                    "edits need a <w:{expected}> root element with w bound to WordprocessingML"
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct Insertion {
+    span: Range<usize>,
+    wrap_open: String,
+    wrap_close: String,
+    created_path: String,
+    ends_cell: bool,
+}
+
+impl Insertion {
+    fn splice(self, xml: &str, block: String) -> String {
+        splice(
+            xml,
+            vec![(self.span, self.wrap_open + &block + &self.wrap_close)],
+        )
+    }
+}
+
 /// A paragraph or table that has a semantic path.
 pub(crate) struct Block {
     pub(crate) path: String,
@@ -558,8 +663,8 @@ impl Block {
 
 pub(crate) struct Scan {
     pub(crate) blocks: Vec<Block>,
-    /// end of the `<w:body>` start tag
-    pub(crate) body: Option<usize>,
+    /// End of the container start tag, and its qualified name if self-closing.
+    container: Option<(usize, Option<String>)>,
     pub(crate) para: Option<Para>,
 }
 
@@ -618,6 +723,7 @@ pub(crate) struct Para {
     pub(crate) empty: bool,
     pub(crate) ppr: Option<Range<usize>>,
     in_ppr: bool,
+    note_mark: Option<(String, Range<usize>)>,
     /// direct children of `<w:pPr>`: WML local name and span
     pub(crate) kids: Vec<(String, Range<usize>)>,
     pub(crate) style: Option<String>,
@@ -791,6 +897,9 @@ impl Para {
                 self.text = Some(depth);
             }
             if let Some(run) = unit.run.as_mut() {
+                if parent == "r" && matches!(local, "footnoteRef" | "endnoteRef") {
+                    self.note_mark = Some((local.into(), run.rpr.clone()));
+                }
                 match (depth - unit_depth, local) {
                     (1, "rPr") => (run.rpr, self.child) = (span.clone(), 1),
                     (1, "t" | "lastRenderedPageBreak") => self.child = 0,
@@ -1007,19 +1116,25 @@ impl Para {
 }
 
 /// Indexes every paragraph and table of `xml`, and splits the paragraph at `target` into units.
-pub(crate) fn scan(xml: &str, part: &str, target: Option<&str>) -> Result<Scan, DocxError> {
-    scan_with_links(xml, part, target, false, HashMap::new())
+pub(crate) fn scan(
+    xml: &str,
+    part: &str,
+    root: EditRoot,
+    target: Option<&str>,
+) -> Result<Scan, DocxError> {
+    scan_with_links(xml, part, root, target, false, HashMap::new())
 }
 
 fn scan_with_links(
     xml: &str,
     part: &str,
+    root: EditRoot,
     target: Option<&str>,
     edit_hyperlinks: bool,
     link_rels: HashMap<String, String>,
 ) -> Result<Scan, DocxError> {
     let mut reader = xml_reader(xml);
-    let (mut tracker, mut fld, mut open) = (Tracker::default(), 0usize, Vec::new());
+    let (mut tracker, mut fld, mut open) = (root.tracker(), 0usize, Vec::new());
     let (mut blocks, mut body, mut para, mut done) = (Vec::<Block>::new(), None, None, None);
     let mut link_rels = Some(link_rels);
     loop {
@@ -1031,13 +1146,13 @@ fn scan_with_links(
                 let empty = matches!(event, Event::Empty(_));
                 let local = e.local_name();
                 let local = local.as_ref();
-                if tracker.depth == 0 && e.name().as_ref() != "w:document" {
-                    return Err(xml_err(part, "edits need a <w:document> root element"));
+                if tracker.depth == 0 {
+                    root.validate(ns, e, part)?;
                 }
                 track_fld(ns, local, e, &mut fld);
                 let mark = tracker.open(ns, local);
-                if (ns, local, body) == (Ns::W, "body", None) {
-                    body = Some(span.end);
+                if ns == Ns::W && local == root.container() && body.is_none() {
+                    body = Some((span.end, empty.then(|| e.name().as_ref().to_string())));
                 }
                 let is_para = matches!(mark, Mark::Para(_));
                 if let Mark::Para(path) | Mark::Table(path) = mark {
@@ -1100,7 +1215,7 @@ fn scan_with_links(
     }
     Ok(Scan {
         blocks,
-        body,
+        container: body,
         para: done,
     })
 }
@@ -1108,7 +1223,12 @@ fn scan_with_links(
 // ---- applying ----
 
 pub(crate) struct Batch<'a> {
-    pub(crate) part: &'a str,
+    pub(crate) main: &'a str,
+    pub(crate) part: String,
+    pub(crate) root: EditRoot,
+    /// Wrapping byte displacement of the note window, excluding the active part BOM.
+    pub(crate) base_offset: usize,
+    pub(crate) protection: Option<crate::ProtectionKind>,
     pub(crate) bom: usize,
     pub(crate) styles: Styles,
     pub(crate) author: String,
@@ -1123,7 +1243,7 @@ pub(crate) struct Batch<'a> {
     /// single staging authority for all non-main parts (rels, content types, media, comments, numbering)
     pub(crate) patch: PackagePatch,
     pub(crate) main_dirty: bool,
-    next_docpr: Option<u64>,
+    next_docpr: u64,
     /// Batch-local mapping from negative synthetic group IDs (`ListSpec.num_id < 0`) to freshly allocated `w:numId`.
     pub(crate) list_groups: HashMap<i32, i32>,
     /// Relationship ids this batch took out of the XML; `orphan_gc` reclaims them at the end.
@@ -1917,8 +2037,8 @@ impl Emit<'_, '_> {
 
 impl Batch<'_> {
     /// Directory prefix of the main part (e.g. `"word/"`).
-    pub(crate) fn part_dir(&self) -> String {
-        match self.part.rsplit_once('/') {
+    pub(crate) fn main_dir(&self) -> String {
+        match self.main.rsplit_once('/') {
             Some((dir, _)) => format!("{dir}/"),
             None => String::new(),
         }
@@ -1958,6 +2078,21 @@ impl Batch<'_> {
         }
     }
 
+    /// Internal main-part relationships, including additions by preceding edits.
+    pub(crate) fn main_rels(&self) -> Result<Vec<Relationship>, DocxError> {
+        let name = rels_path_for(self.main);
+        let Some(bytes) = self.read_part_pending(&name)? else {
+            return Ok(Vec::new());
+        };
+        let mut rels = parse_relationships(&name, &bytes)?;
+        rels.retain(|r| {
+            !r.target_mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("External"))
+        });
+        Ok(rels)
+    }
+
     /// Loads (or creates and wires up) the document's `word/settings.xml` part through the batch's
     /// single staging authority, preserving any existing UTF-8 BOM.
     pub(crate) fn ensure_settings_part(&mut self) -> Result<StagedXml, DocxError> {
@@ -1967,22 +2102,12 @@ impl Batch<'_> {
             "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml";
         const EMPTY_SETTINGS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"></w:settings>"#;
 
-        let rels_part = rels_path_for(self.part);
-        let rels = match self.read_part_pending(&rels_part)? {
-            Some(bytes) => parse_relationships(&rels_part, &bytes)?,
-            None => Vec::new(),
-        };
-        let existing_rel = rels.iter().find(|r| {
-            let external = r
-                .target_mode
-                .as_deref()
-                .is_some_and(|m| m.eq_ignore_ascii_case("External"));
-            !external && r.rel_type.ends_with("/settings")
-        });
+        let rels = self.main_rels()?;
+        let existing_rel = rels.iter().find(|r| r.rel_type.ends_with("/settings"));
         let (part, target) = match existing_rel {
-            Some(r) => (resolve_rel_target(self.part, &r.target)?, r.target.clone()),
+            Some(r) => (resolve_rel_target(self.main, &r.target)?, r.target.clone()),
             None => (
-                format!("{}settings.xml", self.part_dir()),
+                format!("{}settings.xml", self.main_dir()),
                 "settings.xml".to_string(),
             ),
         };
@@ -1994,20 +2119,37 @@ impl Batch<'_> {
             }
             None => (Vec::new(), EMPTY_SETTINGS.to_string()),
         };
-        self.ensure_rel(SETTINGS_REL, &target, false)?;
+        self.ensure_main_rel(SETTINGS_REL, &target, false)?;
         let part_name = format!("/{}", part.trim_start_matches('/'));
         self.ensure_override(&part_name, SETTINGS_CT)?;
         Ok(StagedXml { part, bom, xml })
     }
 
     /// Allocates a fresh `rIdN` on the main part's `.rels` for `(rel_type, target, external)`.
+    pub(crate) fn add_main_rel(
+        &mut self,
+        rel_type: &str,
+        target: &str,
+        external: bool,
+    ) -> Result<String, DocxError> {
+        self.add_rel_on(self.main, rel_type, target, external)
+    }
     pub(crate) fn add_rel(
         &mut self,
         rel_type: &str,
         target: &str,
         external: bool,
     ) -> Result<String, DocxError> {
-        let rels_part = rels_path_for(self.part);
+        self.add_rel_on(&self.part.clone(), rel_type, target, external)
+    }
+    fn add_rel_on(
+        &mut self,
+        source: &str,
+        rel_type: &str,
+        target: &str,
+        external: bool,
+    ) -> Result<String, DocxError> {
+        let rels_part = rels_path_for(source);
         let (rels, fresh) = match self.read_part_pending(&rels_part)? {
             Some(b) => (b, false),
             None => (EMPTY_RELS.as_bytes().to_vec(), true),
@@ -2029,13 +2171,30 @@ impl Batch<'_> {
 
     /// Ensures a relationship on the main part's `.rels` exists (reusing an equivalent existing
     /// relationship of the same type/target/mode), allocating the next free `rIdN` otherwise.
+    pub(crate) fn ensure_main_rel(
+        &mut self,
+        rel_type: &str,
+        target: &str,
+        external: bool,
+    ) -> Result<String, DocxError> {
+        self.ensure_rel_on(self.main, rel_type, target, external)
+    }
     pub(crate) fn ensure_rel(
         &mut self,
         rel_type: &str,
         target: &str,
         external: bool,
     ) -> Result<String, DocxError> {
-        let rels_part = rels_path_for(self.part);
+        self.ensure_rel_on(&self.part.clone(), rel_type, target, external)
+    }
+    fn ensure_rel_on(
+        &mut self,
+        source: &str,
+        rel_type: &str,
+        target: &str,
+        external: bool,
+    ) -> Result<String, DocxError> {
+        let rels_part = rels_path_for(source);
         if let Some(rels) = self.read_part_pending(&rels_part)? {
             let used = parse_relationships(&rels_part, &rels)?;
             if let Some(existing) = used.iter().find(|r| {
@@ -2048,7 +2207,7 @@ impl Batch<'_> {
                 return Ok(existing.id.clone());
             }
         }
-        self.add_rel(rel_type, target, external)
+        self.add_rel_on(source, rel_type, target, external)
     }
 
     pub(crate) fn ensure_override(
@@ -2106,7 +2265,7 @@ impl Batch<'_> {
     }
 
     fn pending_link_rels(&self) -> Result<HashMap<String, String>, DocxError> {
-        let rels_part = rels_path_for(self.part);
+        let rels_part = rels_path_for(&self.part);
         let Some(bytes) = self.read_part_pending(&rels_part)? else {
             return Ok(HashMap::new());
         };
@@ -2192,17 +2351,91 @@ impl Batch<'_> {
         format!("{}/>", tag.trim_end_matches('>'))
     }
 
+    pub(crate) fn byte_offset(&self, at: usize) -> usize {
+        (at + self.bom).wrapping_add(self.base_offset)
+    }
+
     fn crossing(&self, path: &str, token: String, at: usize, boundary: &str) -> DocxError {
         DocxError::TokenCrossesBoundary {
             token,
             path: path.to_string(),
-            byte_offset: at + self.bom,
+            byte_offset: self.byte_offset(at),
             boundary: boundary.to_string(),
         }
     }
 
+    pub(crate) fn alloc_docpr_id(&mut self) -> Result<u64, DocxError> {
+        let id = self.next_docpr;
+        if id > 2_147_483_646 {
+            return invalid("no wp:docPr id is left in this document".into());
+        }
+        self.next_docpr += 1;
+        Ok(id)
+    }
+
+    /// Scan the complete part, including sibling notes outside the editing window.
+    pub(crate) fn sync_ids(&mut self, xml: &str, part: &str) -> Result<(), DocxError> {
+        self.next_id = self.next_id.max(max_id(xml, part)? + 1);
+        self.next_docpr = self.next_docpr.max(max_docpr(xml, part)?.saturating_add(1));
+        Ok(())
+    }
+
+    pub(crate) fn apply_story(
+        &mut self,
+        part: &str,
+        root: EditRoot,
+        bom: usize,
+        base_offset: usize,
+        xml: String,
+        edits: &[DocEdit],
+    ) -> Result<String, DocxError> {
+        let old = (
+            std::mem::replace(&mut self.part, part.to_string()),
+            self.root,
+            self.bom,
+            self.base_offset,
+        );
+        (self.root, self.bom, self.base_offset) = (root, bom, base_offset);
+        let result = edits
+            .iter()
+            .try_fold(xml, |xml, edit| self.apply(&xml, edit));
+        (self.part, self.root, self.bom, self.base_offset) = old;
+        result
+    }
+
     fn apply(&mut self, xml: &str, edit: &DocEdit) -> Result<String, DocxError> {
         match edit {
+            DocEdit::EditHeaderFooter { edits, .. } | DocEdit::EditNoteStory { edits, .. }
+                if edits.is_empty() =>
+            {
+                Ok(xml.to_string())
+            }
+            DocEdit::EditHeaderFooter {
+                section_index,
+                kind,
+                slot,
+                edits,
+            } => {
+                let (main, mut story) = crate::headers_footers::ensure_exclusive_story_part(
+                    self,
+                    xml,
+                    *section_index,
+                    *kind,
+                    *slot,
+                )?;
+                let root = match kind {
+                    crate::HeaderFooterKind::Header => EditRoot::Header,
+                    crate::HeaderFooterKind::Footer => EditRoot::Footer,
+                };
+                self.sync_ids(&story.xml, &story.part)?;
+                story.xml =
+                    self.apply_story(&story.part, root, story.bom.len(), 0, story.xml, edits)?;
+                story.save(self);
+                Ok(main)
+            }
+            DocEdit::EditNoteStory { kind, id, edits } => {
+                crate::notes::apply_edit_story(self, xml, *kind, *id, edits)
+            }
             DocEdit::SetParagraph {
                 path,
                 runs,
@@ -2219,10 +2452,16 @@ impl Batch<'_> {
                 } else {
                     HashMap::new()
                 };
-                let found =
-                    scan_with_links(xml, self.part, Some(&path), *edit_hyperlinks, link_rels)?;
+                let found = scan_with_links(
+                    xml,
+                    &self.part,
+                    self.root,
+                    Some(&path),
+                    *edit_hyperlinks,
+                    link_rels,
+                )?;
                 let span = found.blocks[found.index(&path)?].span.clone();
-                crate::sdt::guard_block_edit(xml, self.part, &path, &span)?;
+                crate::sdt::guard_block_edit(xml, &self.part, self.root, &path, &span)?;
                 let para = found.para.ok_or(DocxError::TargetNotFound(path.clone()))?;
                 let sets = build_ppr_sets(
                     align.as_ref(),
@@ -2249,8 +2488,9 @@ impl Batch<'_> {
                 shading,
             } => {
                 let path = canonical(path)?;
-                let found = scan(xml, self.part, Some(&path))?;
+                let found = scan(xml, &self.part, self.root, Some(&path))?;
                 let span = found.blocks[found.index(&path)?].span.clone();
+                crate::sdt::guard_block_edit(xml, &self.part, self.root, &path, &span)?;
                 let para = found.para.ok_or(DocxError::TargetNotFound(path.clone()))?;
                 let mut sets = build_ppr_sets(
                     align.as_ref(),
@@ -2290,12 +2530,8 @@ impl Batch<'_> {
                 list,
             } => {
                 self.check_char_styles(runs)?;
-                let found = scan(xml, self.part, None)?;
-                let (at, created, _) = self.insertion(&found, after_path, true)?;
-                // a paragraph right after one inside a block control lands inside that control
-                if let Some(after) = found.blocks.iter().find(|b| b.span.end == at) {
-                    crate::sdt::guard_block_edit(xml, self.part, &after.path, &after.span)?;
-                }
+                let found = scan(xml, &self.part, self.root, None)?;
+                let insert = self.insertion(xml, &found, after_path, true)?;
                 let mut ppr = String::new();
                 if let Some(n) = heading_level {
                     ppr.push_str(&format!(r#"<w:pStyle w:val="Heading{n}"/>"#));
@@ -2328,8 +2564,9 @@ impl Batch<'_> {
                         body.push_str(&piece);
                     }
                 }
+                let created = insert.created_path.clone();
                 self.outcome.created_paths.push(created.clone());
-                let mut out = splice(xml, vec![(at..at, format!("<w:p>{ppr}{body}</w:p>"))]);
+                let mut out = insert.splice(xml, format!("<w:p>{ppr}{body}</w:p>"));
                 if let Some(id) = style_id {
                     out = crate::styles_edit::set_paragraph_style(self, &out, &created, id)?;
                 }
@@ -2340,12 +2577,13 @@ impl Batch<'_> {
             }
             DocEdit::DeleteParagraph { path } => {
                 let path = canonical(path)?;
-                let found = scan(xml, self.part, Some(&path))?;
+                let found = scan(xml, &self.part, self.root, Some(&path))?;
                 let i = found.index(&path)?;
                 let (block, missing) = (&found.blocks[i], DocxError::TargetNotFound(path.clone()));
                 let para = found.para.as_ref().ok_or(missing)?;
                 // a block control left without a block would no longer show or take text
-                let sole = crate::sdt::guard_block_edit(xml, self.part, &path, &block.span)?;
+                let sole =
+                    crate::sdt::guard_block_edit(xml, &self.part, self.root, &path, &block.span)?;
                 if self.track_all {
                     // The paragraph stays: its mark and its editable text become deletions, and
                     // text that cannot be rewritten (hyperlinks, fields) is kept as it is.
@@ -2402,22 +2640,43 @@ impl Batch<'_> {
                     }
                 };
                 // a cell has to end with a paragraph, also when a table comes right before
-                let cell_tail = parent != "/body" && last && before.is_some_and(|b| !b.para);
+                let cell_tail =
+                    parent != self.root.prefix() && last && before.is_some_and(|b| !b.para);
                 let filler = (prev.is_none() && next.is_none()) || cell_tail || sole;
+                // Move only the note mark and its formatting, even in a mixed text run.
+                let mut mark = String::new();
+                if let Some((name, rpr)) = &para.note_mark {
+                    if name.strip_suffix("Ref") == Some(self.root.container()) {
+                        mark = format!("<w:r>{}<w:{name}/></w:r>", &xml[rpr.clone()]);
+                    }
+                }
                 let mut edits = vec![(block.span.clone(), String::new())];
                 if filler {
-                    edits[0].1 = match ends.len() + starts.len() {
+                    edits[0].1 = match ends.len() + starts.len() + mark.len() {
                         0 => "<w:p/>".to_string(),
-                        _ => format!("<w:p>{ends}{starts}</w:p>"),
+                        _ => format!("<w:p>{mark}{ends}{starts}</w:p>"),
                     };
                 }
                 let only = |cond: bool, s: &str| if cond { s.to_string() } else { String::new() };
                 let to_prev = format!("{ends}{}", only(next.is_none(), &starts));
-                let to_next = format!("{}{starts}", only(prev.is_none(), &ends));
+                let to_next = format!("{mark}{}{starts}", only(prev.is_none(), &ends));
                 for (target, at_start, markers) in [(prev, false, to_prev), (next, true, to_next)] {
-                    if let Some(target) = target.filter(|_| !filler && !markers.is_empty()) {
-                        let host = scan(xml, self.part, Some(&target.path))?.para;
-                        edits.extend(host.map(|h| h.inject(xml, at_start, &markers)));
+                    if let Some(target) = target.filter(|_| {
+                        !filler && (!markers.is_empty() || (next.is_none() && !mark.is_empty()))
+                    }) {
+                        let host = scan(xml, &self.part, self.root, Some(&target.path))?.para;
+                        if let Some(h) = host {
+                            if !at_start && next.is_none() && !mark.is_empty() {
+                                if h.empty {
+                                    edits.push(h.inject(xml, true, &format!("{mark}{markers}")));
+                                    continue;
+                                }
+                                edits.push(h.inject(xml, true, &mark));
+                            }
+                            if !markers.is_empty() {
+                                edits.push(h.inject(xml, at_start, &markers));
+                            }
+                        }
                     }
                 }
                 crate::orphan_gc::record_span(self, xml, &block.span)?;
@@ -2426,7 +2685,7 @@ impl Batch<'_> {
                 let (Some(host), Some(sect)) = (host, sect) else {
                     return Ok(out);
                 };
-                let found = scan(&out, self.part, Some(&host))?;
+                let found = scan(&out, &self.part, self.root, Some(&host))?;
                 let span = found.blocks[found.index(&host)?].span.clone();
                 let p = found.para.ok_or(DocxError::TargetNotFound(host))?;
                 if p.kids.iter().any(|k| k.0 == "sectPr") {
@@ -2449,8 +2708,8 @@ impl Batch<'_> {
                 rows,
                 cols,
             } => {
-                let found = scan(xml, self.part, None)?;
-                let (at, created, ends_cell) = self.insertion(&found, after_path, false)?;
+                let found = scan(xml, &self.part, self.root, None)?;
+                let insert = self.insertion(xml, &found, after_path, false)?;
                 let widths = widths(PAGE_DXA, *cols);
                 let cell = |w: &u32| cell_xml(&format!("<w:tcPr>{}</w:tcPr>", tcw(*w)), "", None);
                 let cells: String = widths.iter().map(cell).collect();
@@ -2463,13 +2722,13 @@ impl Batch<'_> {
                     .map(edge)
                     .collect();
                 // a cell has to end with a paragraph
-                let tail = if ends_cell { "<w:p/>" } else { "" };
+                let tail = if insert.ends_cell { "<w:p/>" } else { "" };
                 let table = format!(
                     r#"<w:tbl><w:tblPr><w:tblW w:w="{PAGE_DXA}" w:type="dxa"/><w:tblBorders>{borders}</w:tblBorders></w:tblPr>{}{rows}</w:tbl>{tail}"#,
                     grid_xml(&widths)
                 );
-                self.outcome.created_paths.push(created);
-                Ok(splice(xml, vec![(at..at, table)]))
+                self.outcome.created_paths.push(insert.created_path.clone());
+                Ok(insert.splice(xml, table))
             }
             DocEdit::TableAddRow {
                 table_path,
@@ -2477,7 +2736,7 @@ impl Batch<'_> {
                 cells,
             } => {
                 let path = canonical(table_path)?;
-                let table = scan_table(xml, self.part, &path)?;
+                let table = scan_table(xml, &self.part, self.root, &path)?;
                 let count = table.rows.len();
                 let at_row = at_row.unwrap_or(count + 1);
                 if count == 0 || !(1..=count + 1).contains(&at_row) {
@@ -2529,7 +2788,7 @@ impl Batch<'_> {
             }
             DocEdit::TableDeleteRow { table_path, row } => {
                 let path = canonical(table_path)?;
-                let table = scan_table(xml, self.part, &path)?;
+                let table = scan_table(xml, &self.part, self.root, &path)?;
                 let count = table.rows.len();
                 if !(1..=count).contains(row) {
                     return invalid(format!("{path}: row {row} is not 1..={count}"));
@@ -2542,7 +2801,7 @@ impl Batch<'_> {
                 let mut edits = vec![(gone.span.clone(), String::new())];
                 // a vertical merge that started in this row now starts in the next one
                 let rows = [gone.span.start];
-                let heirs = crate::table_ops::promote_vmerge(xml, self.part, table.start, &rows)?;
+                let heirs = crate::table_ops::promote_vmerge(xml, &self.part, table.start, &rows)?;
                 edits.extend(heirs);
                 Ok(splice(xml, edits))
             }
@@ -2563,32 +2822,26 @@ impl Batch<'_> {
                 let ext = extension.trim_start_matches('.').to_ascii_lowercase();
                 let (w_px, h_px, mime) = image_size(image_bytes, &ext)?;
                 let (cx, cy) = image_extent(w_px, h_px, *width_emu, *height_emu)?;
-                let found = scan(xml, self.part, None)?;
-                let (at, created, _) = self.insertion(&found, after_path, true)?;
-                let id = match self.next_docpr {
-                    Some(id) => id,
-                    None => max_docpr(xml, self.part)?.saturating_add(1),
-                };
-                if id > 2_147_483_646 {
-                    return invalid("no wp:docPr id is left in this document".into());
-                }
-                self.next_docpr = Some(id + 1);
+                let found = scan(xml, &self.part, self.root, None)?;
+                let insert = self.insertion(xml, &found, after_path, true)?;
+                let id = self.alloc_docpr_id()?;
                 let (n, rel_id) = self.add_media(image_bytes, &ext, mime)?;
                 let default = format!("image{n}");
                 let name = escape(alt_name.as_deref().unwrap_or(&default));
                 let picture = format!(
                     r#"<w:p><w:r><w:drawing><wp:inline xmlns:wp="{DML}/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="{id}" name="{name}" descr="{name}"/><a:graphic xmlns:a="{DML}/main"><a:graphicData uri="{DML}/picture"><pic:pic xmlns:pic="{DML}/picture"><pic:nvPicPr><pic:cNvPr id="0" name="{name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip xmlns:r="{REL}" r:embed="{rel_id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#
                 );
-                self.outcome.created_paths.push(created);
-                Ok(splice(xml, vec![(at..at, picture)]))
+                self.outcome.created_paths.push(insert.created_path.clone());
+                Ok(insert.splice(xml, picture))
             }
             DocEdit::DeleteImage {
                 path,
                 drawing_index,
             } => {
                 let path = canonical(path)?;
-                let found = scan(xml, self.part, Some(&path))?;
-                found.index(&path)?;
+                let found = scan(xml, &self.part, self.root, Some(&path))?;
+                let block = &found.blocks[found.index(&path)?];
+                crate::sdt::guard_block_edit(xml, &self.part, self.root, &path, &block.span)?;
                 let para = found.para.ok_or(DocxError::TargetNotFound(path.clone()))?;
                 match para.drawings.get(*drawing_index) {
                     Some(drawing) => {
@@ -2660,11 +2913,11 @@ impl Batch<'_> {
                     _ => crate::revisions::apply_reject_all_revisions(self, xml),
                 }?;
                 // content that went with a resolved revision may have been an image's last use
-                let after = crate::orphan_gc::collect_rel_ids(&out, self.part)?;
-                let before = crate::orphan_gc::collect_rel_ids(xml, self.part)?;
+                let after = crate::orphan_gc::collect_rel_ids(&out, self.main)?;
+                let before = crate::orphan_gc::collect_rel_ids(xml, self.main)?;
                 for rel_id in before.difference(&after) {
                     self.detached.push(crate::orphan_gc::DetachedCandidate {
-                        source_part: self.part.to_string(),
+                        source_part: self.main.to_string(),
                         rel_id: rel_id.clone(),
                     });
                 }
@@ -2715,8 +2968,9 @@ impl Batch<'_> {
                 height_emu,
             } => {
                 let path = canonical(path)?;
-                let found = scan(xml, self.part, Some(&path))?;
-                found.index(&path)?;
+                let found = scan(xml, &self.part, self.root, Some(&path))?;
+                let block = &found.blocks[found.index(&path)?];
+                crate::sdt::guard_block_edit(xml, &self.part, self.root, &path, &block.span)?;
                 let para = found.para.ok_or(DocxError::TargetNotFound(path.clone()))?;
                 let Some(drawing) = para.drawings.get(*drawing_index) else {
                     return invalid(format!(
@@ -2725,7 +2979,7 @@ impl Batch<'_> {
                     ));
                 };
                 let patched =
-                    resize_drawing_xml(&xml[drawing.clone()], self.part, *width_emu, *height_emu)?;
+                    resize_drawing_xml(&xml[drawing.clone()], &self.part, *width_emu, *height_emu)?;
                 Ok(splice(xml, vec![(drawing.clone(), patched)]))
             }
             DocEdit::SetPageSetup {
@@ -2817,11 +3071,11 @@ impl Batch<'_> {
                 use_hyperlinks,
             } => {
                 let levels = (*min_level, *max_level);
-                let field = crate::toc::field_paragraph(self.part, xml, levels, *use_hyperlinks)?;
-                let found = scan(xml, self.part, None)?;
-                let (at, created, _) = self.insertion(&found, after_path, true)?;
-                self.outcome.created_paths.push(created);
-                Ok(splice(xml, vec![(at..at, field)]))
+                let field = crate::toc::field_paragraph(self.main, xml, levels, *use_hyperlinks)?;
+                let found = scan(xml, &self.part, self.root, None)?;
+                let insert = self.insertion(xml, &found, after_path, true)?;
+                self.outcome.created_paths.push(insert.created_path.clone());
+                Ok(insert.splice(xml, field))
             }
             DocEdit::InsertSdt {
                 after_path,
@@ -2834,7 +3088,7 @@ impl Batch<'_> {
                 lock,
                 value,
             } => {
-                let id = crate::sdt::next_id(xml, self.part)?;
+                let id = crate::sdt::next_id(xml, self.main)?;
                 // SetSdtValue refuses a content-locked control: the lock goes in after the value
                 let early = match value {
                     Some(_) => SdtLock::Unlocked,
@@ -2844,24 +3098,30 @@ impl Batch<'_> {
                     (alias.as_deref(), tag.as_deref(), placeholder.as_deref());
                 let sdt =
                     crate::sdt::control_xml(id, kind, alias, tag, prompt, early, value.is_none());
-                let found = scan(xml, self.part, None)?;
+                let found = scan(xml, &self.part, self.root, None)?;
                 let edits = match in_paragraph {
                     Some(path) => {
                         let block = &found.blocks[found.index(&canonical(path)?)?];
                         if !block.para {
                             return invalid(format!("{path} is not a paragraph"));
                         }
-                        crate::comments::splice_at_char(
+                        crate::comments::splice_at_char_outside_fields(
                             xml,
-                            self.part,
+                            self.main,
+                            &block.path,
                             &block.span,
+                            block.fld.0,
                             *at_char,
                             &sdt,
+                            self.byte_offset(0),
                         )?
                     }
                     None => {
-                        let (at, _, _) = self.insertion(&found, after_path, true)?;
-                        vec![(at..at, format!("<w:p>{sdt}</w:p>"))]
+                        let insert = self.insertion(xml, &found, after_path, true)?;
+                        vec![(
+                            insert.span,
+                            format!("{}<w:p>{sdt}</w:p>{}", insert.wrap_open, insert.wrap_close),
+                        )]
                     }
                 };
                 let mut out = splice(xml, edits);
@@ -2871,7 +3131,7 @@ impl Batch<'_> {
                     let locked = format!("{id_tag}{}", crate::sdt::lock_xml(*lock));
                     out = out.replacen(&id_tag, &locked, 1);
                 }
-                let controls = crate::sdt::controls(&out, self.part)?;
+                let controls = crate::sdt::controls(&out, self.main)?;
                 let made = controls.into_iter().find(|c| c.id == Some(id.to_string()));
                 self.outcome.created_paths.extend(made.map(|c| c.target));
                 Ok(out)
@@ -2883,17 +3143,33 @@ impl Batch<'_> {
     /// path it gets, and whether it becomes the last block of a table cell.
     fn insertion(
         &self,
+        xml: &str,
         found: &Scan,
         after_path: &Option<String>,
         para: bool,
-    ) -> Result<(usize, String, bool), DocxError> {
+    ) -> Result<Insertion, DocxError> {
         let kind = if para { "p" } else { "tbl" };
         let Some(path) = after_path else {
-            let body = found.body.ok_or(DocxError::TargetNotFound("/body".into()));
-            return Ok((body?, format!("/body/{kind}[1]"), false));
+            let root = self.root.prefix();
+            let (at, tag) = found
+                .container
+                .as_ref()
+                .ok_or_else(|| DocxError::TargetNotFound(root.into()))?;
+            let (span, wrap_open, wrap_close) = match tag {
+                Some(tag) => (at - 2..*at, ">".into(), format!("</{tag}>")),
+                None => (*at..*at, String::new(), String::new()),
+            };
+            return Ok(Insertion {
+                span,
+                wrap_open,
+                wrap_close,
+                created_path: format!("{root}/{kind}[1]"),
+                ends_cell: false,
+            });
         };
         let i = found.index(&canonical(path)?)?;
         let after = &found.blocks[i];
+        crate::sdt::guard_block_edit(xml, &self.part, self.root, &after.path, &after.span)?;
         if after.fld.1 > 0 {
             let at = after.span.end;
             return Err(self.crossing(&after.path, String::new(), at, "<w:fldChar>"));
@@ -2903,18 +3179,23 @@ impl Batch<'_> {
         let earlier = found.blocks[..=i].iter().filter(sibling).count();
         let follows = |b: &Block| b.parent() == parent && b.span.start >= after.span.end;
         let last = !found.blocks[i + 1..].iter().any(follows);
-        Ok((
-            after.span.end,
-            format!("{parent}/{kind}[{}]", earlier + 1),
-            last && parent != "/body",
-        ))
+        Ok(Insertion {
+            span: after.span.end..after.span.end,
+            wrap_open: String::new(),
+            wrap_close: String::new(),
+            created_path: format!("{parent}/{kind}[{}]", earlier + 1),
+            ends_cell: last && parent != self.root.prefix(),
+        })
     }
 
     /// Cuts the table at `path` out; a body or cell it leaves without a paragraph gets an empty one.
     pub(crate) fn remove_table(&mut self, xml: &str, path: &str) -> Result<String, DocxError> {
-        let found = scan(xml, self.part, None)?;
+        let found = scan(xml, &self.part, self.root, None)?;
         let i = found.index(path)?;
+        let block = &found.blocks[i];
+        let sole = crate::sdt::guard_block_edit(xml, &self.part, self.root, path, &block.span)?;
         let filler = match found.siblings(i) {
+            _ if sole => "<w:p/>",
             (None, None) => "<w:p/>",
             _ => "",
         };
@@ -2931,13 +3212,18 @@ impl Batch<'_> {
         ext: &str,
         mime: &str,
     ) -> Result<(usize, String), DocxError> {
-        let dir = self.part_dir();
+        let dir = self.main_dir();
         let media = |n: usize| format!("{dir}media/image{n}.{ext}");
         let n = (1..)
             .find(|n| !self.has_part_pending(&media(*n)))
             .unwrap_or_default();
         let part = media(n);
-        let target = format!("media/image{n}.{ext}");
+        let target =
+            if self.part.rsplit_once('/').map(|x| x.0) == self.main.rsplit_once('/').map(|x| x.0) {
+                format!("media/image{n}.{ext}")
+            } else {
+                format!("/{part}")
+            };
         let rel_id = self.add_rel(&format!("{REL}/image"), &target, false)?;
         self.ensure_default_ct(ext, mime, Some(&part))?;
         self.stage_part(part, bytes.to_vec());
@@ -3309,8 +3595,8 @@ impl Table {
 }
 
 /// Reads the table at `path`: its own rows, cells and their properties, never a nested table's.
-fn scan_table(xml: &str, part: &str, path: &str) -> Result<Table, DocxError> {
-    let (mut reader, mut tracker) = (xml_reader(xml), Tracker::default());
+fn scan_table(xml: &str, part: &str, root: EditRoot, path: &str) -> Result<Table, DocxError> {
+    let (mut reader, mut tracker) = (xml_reader(xml), root.tracker());
     let (mut table, mut done) = (None::<(Table, usize)>, None);
     let mut names: Vec<String> = Vec::new();
     loop {
@@ -3321,12 +3607,18 @@ fn scan_table(xml: &str, part: &str, path: &str) -> Result<Table, DocxError> {
             Event::Start(e) | Event::Empty(e) => {
                 let local = e.local_name();
                 let name = if ns == Ns::W { local.as_ref() } else { "" };
+                if tracker.depth == 0 {
+                    root.validate(ns, e, part)?;
+                }
                 let mark = tracker.open(ns, local.as_ref());
                 if let Some((table, _)) = table.as_mut() {
                     let at: Vec<&str> = names.iter().map(String::as_str).collect();
                     table.start(&at, name, e, span.clone());
                     names.push(name.to_string());
                 } else if matches!(mark, Mark::Table(found) if found == path) {
+                    if root != EditRoot::Body {
+                        crate::sdt::guard_block_edit(xml, part, root, path, &span)?;
+                    }
                     table = Some((
                         Table {
                             start: span.start,

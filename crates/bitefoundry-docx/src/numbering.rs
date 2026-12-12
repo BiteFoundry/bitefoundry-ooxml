@@ -339,8 +339,11 @@ fn new_list(
     of: Option<i32>,
     restart: Option<(u8, i32)>,
 ) -> Result<i32, DocxError> {
-    let part = related_part(batch.package, batch.part, "/numbering")?
-        .unwrap_or_else(|| format!("{}numbering.xml", batch.part_dir()));
+    let rels = batch.main_rels()?;
+    let part = match rels.iter().find(|r| r.rel_type.ends_with("/numbering")) {
+        Some(r) => bitefoundry_opc::resolve_rel_target(batch.main, &r.target)?,
+        None => format!("{}numbering.xml", batch.main_dir()),
+    };
     let xml = match batch.read_part_pending(&part)? {
         Some(bytes) => {
             let raw = String::from_utf8(bytes).map_err(|e| xml_err(&part, e))?;
@@ -355,7 +358,7 @@ fn new_list(
             }
         }
         None => {
-            batch.ensure_rel(NUMBERING_REL, "numbering.xml", false)?;
+            batch.ensure_main_rel(NUMBERING_REL, "numbering.xml", false)?;
             batch.ensure_override(&format!("/{part}"), NUMBERING_TYPE)?;
             format!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering xmlns:w="{WML}"></w:numbering>"#
@@ -404,8 +407,9 @@ pub(crate) fn apply_set_list(
     list: Option<&ListSpec>,
 ) -> Result<String, DocxError> {
     let path = canonical(path)?;
-    let found = scan(xml, batch.part, Some(&path))?;
+    let found = scan(xml, &batch.part, batch.root, Some(&path))?;
     let span = found.blocks[found.index(&path)?].span.clone();
+    crate::sdt::guard_block_edit(xml, &batch.part, batch.root, &path, &span)?;
     let para = found.para.ok_or(DocxError::TargetNotFound(path))?;
     let num_pr = match list {
         Some(spec) if spec.level > 8 => {

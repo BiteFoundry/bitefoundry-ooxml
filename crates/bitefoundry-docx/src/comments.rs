@@ -5,10 +5,7 @@
 use crate::edit::{canonical, invalid, replace_xml_attr, scan, splice, Batch};
 use crate::reader::{attr, decode_ref, is_opaque, next, related_part, xml_err, xml_reader, Ns};
 use crate::types::{CommentItem, DocxError};
-use bitefoundry_opc::{
-    parse_relationships, rels_path_for, resolve_rel_target, strip_utf8_bom, xml_escape_text,
-    OpcPackage,
-};
+use bitefoundry_opc::{resolve_rel_target, strip_utf8_bom, xml_escape_text, OpcPackage};
 use quick_xml::escape::escape;
 use quick_xml::events::{BytesStart, Event};
 use std::collections::hash_map::RandomState;
@@ -332,22 +329,12 @@ struct Part {
 
 /// The part the main part relates to as `file` (or its sibling of that name), empty when absent.
 fn load(batch: &Batch<'_>, file: &str) -> Result<Part, DocxError> {
-    let rels_part = rels_path_for(batch.part);
-    let rels = match batch.read_part_pending(&rels_part)? {
-        Some(bytes) => parse_relationships(&rels_part, &bytes)?,
-        None => Vec::new(),
-    };
+    let rels = batch.main_rels()?;
     let suffix = format!("/{}", file.trim_end_matches(".xml"));
-    let external = |mode: &Option<String>| {
-        mode.as_deref()
-            .is_some_and(|m| m.eq_ignore_ascii_case("External"))
-    };
-    let rel = rels
-        .iter()
-        .find(|r| r.rel_type.ends_with(&suffix) && !external(&r.target_mode));
+    let rel = rels.iter().find(|r| r.rel_type.ends_with(&suffix));
     let name = match rel {
-        Some(r) => resolve_rel_target(batch.part, &r.target)?,
-        None => format!("{}{file}", batch.part_dir()),
+        Some(r) => resolve_rel_target(batch.main, &r.target)?,
+        None => format!("{}{file}", batch.main_dir()),
     };
     let bytes = batch.read_part_pending(&name)?;
     let text = |b: &Vec<u8>| String::from_utf8(strip_utf8_bom(b).0.to_vec());
@@ -372,7 +359,7 @@ fn open(batch: &Batch<'_>, kind: &Kind) -> Result<Part, DocxError> {
 /// Stages `part` with its relationship and content type.
 fn save(batch: &mut Batch<'_>, kind: &Kind, part: Part) -> Result<(), DocxError> {
     if !part.related {
-        batch.ensure_rel(kind.rel, kind.file, false)?;
+        batch.ensure_main_rel(kind.rel, kind.file, false)?;
     }
     batch.ensure_override(&part.name, &format!("{WML_TYPE}.{}", kind.ct))?;
     batch.stage_part(part.name, part.xml.into_bytes());
@@ -623,7 +610,7 @@ fn new_comment(
 ) -> Result<(u64, String), DocxError> {
     const MARKS: [&str; 3] = ["commentRangeStart", "commentRangeEnd", "commentReference"];
     let mut ids = elements(&c.xml, &c.name, &["comment"])?;
-    ids.extend(elements(doc, batch.part, &MARKS)?);
+    ids.extend(elements(doc, batch.main, &MARKS)?);
     let ids = ids.iter().filter_map(|e| e.get("id")?.parse::<u64>().ok());
     let id = ids.max().map_or(0, |max| max + 1);
     let pid = fresh_para_id(c, x)?;
@@ -663,12 +650,43 @@ struct RunAt {
     first: usize,
 }
 
+/// Only outer fields have legal insertion points. Missing edges are in other paragraphs.
+struct Field {
+    first: Option<usize>,
+    last: Option<usize>,
+    start: usize,
+    end: usize,
+    start_run: Option<usize>,
+    end_run: Option<usize>,
+    boundary: &'static str,
+}
+
+struct ParaChars {
+    chars: Vec<Ch>,
+    runs: Vec<RunAt>,
+    fields: Vec<Field>,
+}
+
 /// The characters and runs of the paragraph at `span`.
 fn para_chars(
     xml: &str,
     part: &str,
     span: &Range<usize>,
-) -> Result<(Vec<Ch>, Vec<RunAt>), DocxError> {
+    initial_fld_depth: usize,
+) -> Result<ParaChars, DocxError> {
+    let mut depth = initial_fld_depth;
+    let mut fields = Vec::new();
+    if depth > 0 {
+        fields.push(Field {
+            first: None,
+            last: None,
+            start: span.start,
+            end: 0,
+            start_run: None,
+            end_run: None,
+            boundary: "<w:fldChar>",
+        });
+    }
     let (mut reader, mut seen) = (xml_reader(xml), Visible::default());
     let (mut chars, mut runs, mut open) = (Vec::new(), Vec::<RunAt>::new(), Vec::<usize>::new());
     // start tag of the open visible `<w:t>`, and whether its first character is still to come
@@ -681,7 +699,61 @@ fn para_chars(
             continue;
         }
         if start >= span.end {
-            return Ok((chars, runs));
+            return Ok(ParaChars {
+                chars,
+                runs,
+                fields,
+            });
+        }
+        let before = depth;
+        let mut simple = false;
+        match &event {
+            Event::Start(e) | Event::Empty(e) if ns == Ns::W => {
+                let name = e.local_name();
+                simple = name.as_ref() == "fldSimple";
+                if simple && matches!(event, Event::Start(_)) {
+                    depth += 1;
+                } else {
+                    crate::fill::track_fld(ns, name.as_ref(), e, &mut depth);
+                }
+            }
+            Event::End(e) if ns == Ns::W && e.local_name().as_ref() == "fldSimple" => {
+                simple = true;
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+        let edge_run = if simple { None } else { open.last().copied() };
+        if before == 0 && depth > 0 {
+            fields.push(Field {
+                first: Some(chars.len()),
+                last: None,
+                start,
+                end: 0,
+                start_run: edge_run,
+                end_run: None,
+                boundary: if simple {
+                    "<w:fldSimple>"
+                } else {
+                    "<w:fldChar>"
+                },
+            });
+        } else if before > 0 && depth == 0 {
+            if let Some(field) = fields.last_mut() {
+                field.last = Some(chars.len());
+                field.end = end;
+                field.end_run = edge_run;
+            }
+        } else if depth == 0
+            && matches!(&event, Event::End(e) if ns == Ns::W && e.local_name().as_ref() == "fldChar")
+        {
+            // The end delimiter may be written as a pair of tags with content.
+            if let Some(field) = fields
+                .last_mut()
+                .filter(|f| f.end_run == edge_run && f.last.is_some())
+            {
+                field.end = end;
+            }
         }
         let run = open.last().copied().unwrap_or(0);
         // one character per item: its byte offset in this text node, when the node can be cut
@@ -749,10 +821,46 @@ fn para_chars(
 fn place(
     xml: &str,
     span: &Range<usize>,
-    (chars, runs): &(Vec<Ch>, Vec<RunAt>),
+    para: &ParaChars,
+    path: &str,
+    offset: usize,
     at: usize,
     markers: &str,
 ) -> Result<Vec<(Range<usize>, String)>, DocxError> {
+    let ParaChars {
+        chars,
+        runs,
+        fields,
+    } = para;
+    for f in fields {
+        if f.first.is_some_and(|n| at < n) || f.last.is_some_and(|n| at > n) {
+            continue;
+        }
+        let first = f.first == Some(at);
+        if !first && f.last != Some(at) {
+            return Err(DocxError::TokenCrossesBoundary {
+                token: String::new(),
+                path: path.into(),
+                byte_offset: offset.wrapping_add(f.start),
+                boundary: f.boundary.into(),
+            });
+        }
+        let (mut cut, idx) = if first {
+            (f.start, f.start_run)
+        } else {
+            (f.end, f.end_run)
+        };
+        if let Some(i) = idx {
+            let r = &runs[i];
+            // A delimiter can share its run with text outside the field.
+            if (first && r.first < at) || (!first && chars.get(at).is_some_and(|c| c.run == i)) {
+                let props = &xml[r.rpr.clone()];
+                return Ok(vec![(cut..cut, format!("</w:r>{markers}<w:r>{props}"))]);
+            }
+            cut = if first { r.span.start } else { r.span.end };
+        }
+        return Ok(vec![(cut..cut, markers.into())]);
+    }
     let Some(ch) = chars.get(at) else {
         let raw = &xml[span.clone()];
         return Ok(vec![match raw.strip_suffix("/>") {
@@ -786,22 +894,26 @@ fn place(
 
 /// Splices `markers` right before Unicode scalar offset `at` (`None` = paragraph end) inside the
 /// paragraph at `span`, cutting an enclosing `<w:r>` / `<w:t>` cleanly when `at` falls inside it.
-pub(crate) fn splice_at_char(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn splice_at_char_outside_fields(
     xml: &str,
     part: &str,
+    path: &str,
     span: &Range<usize>,
+    initial_fld_depth: usize,
     at: Option<usize>,
     markers: &str,
+    offset: usize,
 ) -> Result<Vec<(Range<usize>, String)>, DocxError> {
-    let para = para_chars(xml, part, span)?;
-    let idx = at.unwrap_or(para.0.len());
-    if idx > para.0.len() {
+    let para = para_chars(xml, part, span, initial_fld_depth)?;
+    let idx = at.unwrap_or(para.chars.len());
+    if idx > para.chars.len() {
         return invalid(format!(
             "character offset {idx} is outside paragraph text (len {})",
-            para.0.len()
+            para.chars.len()
         ));
     }
-    place(xml, span, &para, idx, markers)
+    place(xml, span, &para, path, offset, idx, markers)
 }
 
 pub(crate) fn apply_add_comment(
@@ -813,7 +925,7 @@ pub(crate) fn apply_add_comment(
     end_char: Option<usize>,
     text: &str,
 ) -> Result<String, DocxError> {
-    let scanned = scan(xml, batch.part, None)?;
+    let scanned = scan(xml, batch.main, batch.root, None)?;
     let block = |path: &str| {
         let i = scanned.index(&canonical(path)?)?;
         if scanned.blocks[i].para {
@@ -823,15 +935,7 @@ pub(crate) fn apply_add_comment(
         }
     };
     let (si, ei) = (block(start_path)?, block(end_path.unwrap_or(start_path))?);
-    let (s_span, e_span) = (&scanned.blocks[si].span, &scanned.blocks[ei].span);
-    let s_para = para_chars(xml, batch.part, s_span)?;
-    let e_para = para_chars(xml, batch.part, e_span)?;
-    let (s, e) = (start_char.unwrap_or(0), end_char.unwrap_or(e_para.0.len()));
-    if s > s_para.0.len() || e > e_para.0.len() || (si, s) > (ei, e) {
-        return invalid(format!(
-            "comment range {s}..{e} is reversed or outside the paragraph text"
-        ));
-    }
+    let (start, end) = (&scanned.blocks[si], &scanned.blocks[ei]);
     let (mut c, mut x) = (open(batch, &COMMENTS)?, open(batch, &EXTENDED)?);
     let (id, pid) = new_comment(batch, (&mut c, &mut x), xml, text, None)?;
     save(batch, &COMMENTS, c)?;
@@ -840,17 +944,77 @@ pub(crate) fn apply_add_comment(
     let from = format!(r#"<w:commentRangeStart w:id="{id}"/>"#);
     let to =
         format!(r#"<w:commentRangeEnd w:id="{id}"/><w:r><w:commentReference w:id="{id}"/></w:r>"#);
-    if (si, s) == (ei, e) {
-        return Ok(splice(xml, place(xml, s_span, &s_para, s, &(from + &to))?));
+    let edits = splice_range_outside_fields(
+        xml,
+        batch.main,
+        &start.path,
+        &start.span,
+        start.fld.0,
+        &end.path,
+        &end.span,
+        end.fld.0,
+        start_char,
+        end_char,
+        &from,
+        &to,
+        batch.byte_offset(0),
+    )?;
+    Ok(splice(xml, edits))
+}
+
+/// Place a pair of markers, combining coincident cuts and shared text attributes.
+/// The offset is the BOM plus the active story's wrapper adjustment.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn splice_range_outside_fields(
+    xml: &str,
+    part: &str,
+    start_path: &str,
+    s_span: &Range<usize>,
+    start_fld_depth: usize,
+    end_path: &str,
+    e_span: &Range<usize>,
+    end_fld_depth: usize,
+    start_char: Option<usize>,
+    end_char: Option<usize>,
+    from: &str,
+    to: &str,
+    offset: usize,
+) -> Result<Vec<(Range<usize>, String)>, DocxError> {
+    let s_para = para_chars(xml, part, s_span, start_fld_depth)?;
+    let other;
+    let e_para = if s_span == e_span {
+        &s_para
+    } else {
+        other = para_chars(xml, part, e_span, end_fld_depth)?;
+        &other
+    };
+    let (s, e) = (
+        start_char.unwrap_or(0),
+        end_char.unwrap_or(e_para.chars.len()),
+    );
+    if s > s_para.chars.len() || e > e_para.chars.len() || (s_span.start, s) > (e_span.start, e) {
+        return invalid(format!(
+            "comment range {s}..{e} is reversed or outside the paragraph text"
+        ));
     }
-    let mut edits = place(xml, s_span, &s_para, s, &from)?;
-    // both cuts of one `<w:t>` ask for the same `xml:space`
-    for more in place(xml, e_span, &e_para, e, &to)? {
+    if s_span == e_span && s == e {
+        return place(
+            xml,
+            s_span,
+            &s_para,
+            start_path,
+            offset,
+            s,
+            &format!("{from}{to}"),
+        );
+    }
+    let mut edits = place(xml, s_span, &s_para, start_path, offset, s, from)?;
+    for more in place(xml, e_span, e_para, end_path, offset, e, to)? {
         if !edits.contains(&more) {
             edits.push(more);
         }
     }
-    Ok(splice(xml, edits))
+    Ok(edits)
 }
 
 pub(crate) fn apply_reply_comment(
@@ -867,7 +1031,7 @@ pub(crate) fn apply_reply_comment(
     add_durable(batch, &pid)?;
     let all = elements(
         xml,
-        batch.part,
+        batch.main,
         &["commentRangeEnd", "commentReference", "r"],
     )?;
     let of_parent = |name: &str| {
@@ -978,7 +1142,7 @@ pub(crate) fn apply_delete_comment(
     }
     let marks = elements(
         xml,
-        batch.part,
+        batch.main,
         &[
             "commentRangeStart",
             "commentRangeEnd",

@@ -11,7 +11,48 @@ pub struct TableCellStep {
     pub col: usize,
 }
 
-/// Parsed semantic address inside `<w:body>` (all indices 1-based over direct same-kind children).
+/// A header, footer or individual note addressed by a story edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum StoryRoot {
+    Header,
+    Footer,
+    Footnote,
+    Endnote,
+}
+
+impl StoryRoot {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Header => "/hdr",
+            Self::Footer => "/ftr",
+            Self::Footnote => "/footnote",
+            Self::Endnote => "/endnote",
+        }
+    }
+}
+
+/// A location relative to one story. All indices are one-based.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum StoryTarget {
+    Root,
+    Paragraph(usize),
+    Table {
+        prefix: Vec<TableCellStep>,
+        table: usize,
+    },
+    Cell {
+        steps: Vec<TableCellStep>,
+    },
+    CellParagraph {
+        steps: Vec<TableCellStep>,
+        paragraph: usize,
+    },
+}
+
+/// Semantic address inside the body or one story (all indices one-based).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum DocTarget {
@@ -31,6 +72,10 @@ pub enum DocTarget {
         steps: Vec<TableCellStep>,
         paragraph: usize,
     },
+    Story {
+        root: StoryRoot,
+        target: StoryTarget,
+    },
 }
 
 fn parse_indexed(seg: &str, name: &str) -> Option<usize> {
@@ -43,16 +88,10 @@ fn parse_indexed(seg: &str, name: &str) -> Option<usize> {
     (idx >= 1).then_some(idx)
 }
 
-impl DocTarget {
-    /// Parses `/body`, `/body/p[N]`, `/body/tbl[T]`, `/body/tbl[T]/tr[R]/tc[C]`,
-    /// `/body/tbl[T]/tr[R]/tc[C]/p[P]`, and nested `tbl/tr/tc` chains.
-    pub fn parse(input: &str) -> Result<Self, DocxError> {
-        let trimmed = input.trim();
-        let rest = trimmed
-            .strip_prefix("/body")
-            .ok_or_else(|| DocxError::InvalidPath(input.to_string()))?;
+impl StoryTarget {
+    fn parse(rest: &str, input: &str) -> Result<Self, DocxError> {
         if rest.is_empty() {
-            return Ok(Self::Body);
+            return Ok(Self::Root);
         }
         let segs: Vec<&str> = rest
             .strip_prefix('/')
@@ -115,24 +154,78 @@ impl DocTarget {
         }
         Err(DocxError::InvalidPath(input.to_string()))
     }
+}
+
+impl DocTarget {
+    /// Parses a body or story path, including nested table cells.
+    pub fn parse(input: &str) -> Result<Self, DocxError> {
+        let trimmed = input.trim();
+        for root in [
+            StoryRoot::Header,
+            StoryRoot::Footer,
+            StoryRoot::Footnote,
+            StoryRoot::Endnote,
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(root.prefix()) {
+                return Ok(Self::Story {
+                    root,
+                    target: StoryTarget::parse(rest, input)?,
+                });
+            }
+        }
+        let rest = trimmed
+            .strip_prefix("/body")
+            .ok_or_else(|| DocxError::InvalidPath(input.into()))?;
+        Ok(match StoryTarget::parse(rest, input)? {
+            StoryTarget::Root => Self::Body,
+            StoryTarget::Paragraph(p) => Self::Paragraph(p),
+            StoryTarget::Table { prefix, table } => Self::Table { prefix, table },
+            StoryTarget::Cell { steps } => Self::Cell { steps },
+            StoryTarget::CellParagraph { steps, paragraph } => {
+                Self::CellParagraph { steps, paragraph }
+            }
+        })
+    }
 
     /// Formats back to canonical semantic path string.
     pub fn to_path_string(&self) -> String {
-        fn fmt_steps(steps: &[TableCellStep]) -> String {
-            let mut out = String::from("/body");
+        let root = match self {
+            Self::Story { root, .. } => root.prefix(),
+            _ => "/body",
+        };
+        let fmt_steps = |steps: &[TableCellStep]| {
+            let mut out = root.to_string();
             for s in steps {
                 out.push_str(&format!("/tbl[{}]/tr[{}]/tc[{}]", s.table, s.row, s.col));
             }
             out
-        }
+        };
         match self {
-            Self::Body => "/body".to_string(),
-            Self::Paragraph(p) => format!("/body/p[{p}]"),
-            Self::Table { prefix, table } => format!("{}/tbl[{table}]", fmt_steps(prefix)),
-            Self::Cell { steps } => fmt_steps(steps),
-            Self::CellParagraph { steps, paragraph } => {
-                format!("{}/p[{paragraph}]", fmt_steps(steps))
-            }
+            Self::Body
+            | Self::Story {
+                target: StoryTarget::Root,
+                ..
+            } => root.into(),
+            Self::Paragraph(p)
+            | Self::Story {
+                target: StoryTarget::Paragraph(p),
+                ..
+            } => format!("{root}/p[{p}]"),
+            Self::Table { prefix, table }
+            | Self::Story {
+                target: StoryTarget::Table { prefix, table },
+                ..
+            } => format!("{}/tbl[{table}]", fmt_steps(prefix)),
+            Self::Cell { steps }
+            | Self::Story {
+                target: StoryTarget::Cell { steps },
+                ..
+            } => fmt_steps(steps),
+            Self::CellParagraph { steps, paragraph }
+            | Self::Story {
+                target: StoryTarget::CellParagraph { steps, paragraph },
+                ..
+            } => format!("{}/p[{paragraph}]", fmt_steps(steps)),
         }
     }
 }
@@ -1963,6 +2056,19 @@ pub struct DocDefaults {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(tag = "op", rename_all = "snake_case"))]
 pub enum DocEdit {
+    /// Edit one slot in isolation. An omitted section selects the final section.
+    EditHeaderFooter {
+        section_index: Option<usize>,
+        kind: HeaderFooterKind,
+        slot: HeaderFooterSlot,
+        edits: Vec<DocEdit>,
+    },
+    /// Edit an existing user note using note-relative paths.
+    EditNoteStory {
+        kind: NoteKind,
+        id: i32,
+        edits: Vec<DocEdit>,
+    },
     SetParagraph {
         path: String,
         runs: Vec<StyledRunInput>,

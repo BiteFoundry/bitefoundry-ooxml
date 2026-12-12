@@ -9,13 +9,15 @@
 
 use crate::edit::{check_chars, invalid, splice, Batch, REL};
 use crate::fields::esc_attr;
-use crate::page_setup::{children, find_section_spans, on};
+use crate::headers_footers::{
+    effective, even_and_odd, new_story_part, read_staged_xml, resolved_main_rels, sections,
+    set_story_reference, Sect,
+};
+use crate::page_setup::children;
 use crate::reader::{attr, hex_color, next, xml_err, xml_reader};
 use crate::types::{DocxError, SectionSetup, WatermarkAction, WatermarkSpec};
-use bitefoundry_opc::{
-    parse_relationships, rels_path_for, resolve_rel_target, strip_utf8_bom, OpcPackage,
-    Relationship,
-};
+use crate::HeaderFooterKind::Header;
+use bitefoundry_opc::OpcPackage;
 use quick_xml::events::{BytesStart, Event};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -24,7 +26,6 @@ const MARK_ID: &str = "PowerPlusWaterMarkObject";
 const WML: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const VML: &str = "urn:schemas-microsoft-com:vml";
 const OFFICE: &str = "urn:schemas-microsoft-com:office:office";
-const HEADER_CT: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml";
 /// The WordArt "plain text" shape type (136) every Word text watermark refers to.
 const SHAPETYPE: &str = r##"<v:shapetype id="_x0000_t136" coordsize="21600,21600" o:spt="136" adj="10800" path="m@7,l@8,m@5,21600l@6,21600e"><v:formulas><v:f eqn="sum #0 0 10800"/><v:f eqn="prod #0 2 1"/><v:f eqn="sum 21600 0 @1"/><v:f eqn="sum 0 0 @2"/><v:f eqn="sum 21600 0 @3"/><v:f eqn="if @0 @3 0"/><v:f eqn="if @0 21600 @1"/><v:f eqn="if @0 0 @2"/><v:f eqn="if @0 @4 21600"/><v:f eqn="mid @5 @6"/><v:f eqn="mid @8 @5"/><v:f eqn="mid @7 @8"/><v:f eqn="mid @6 @7"/><v:f eqn="sum @6 0 @5"/></v:formulas><v:path textpathok="t" o:connecttype="custom" o:connectlocs="@9,0;@10,10800;@11,21600;@12,10800" o:connectangles="270,180,90,0"/><v:textpath on="t" fitshape="t"/><v:handles><v:h position="#0,bottomRight" xrange="6629,14971"/></v:handles><o:lock v:ext="edit" text="t" shapetype="t"/></v:shapetype>"##;
 
@@ -287,157 +288,6 @@ fn fresh_header(inner: &str) -> String {
     )
 }
 
-/// The header references and first-page switch of one section's `<w:sectPr>`.
-#[derive(Default)]
-struct Sect {
-    /// `(w:type, r:id)` of each `<w:headerReference>`
-    refs: Vec<(String, String)>,
-    title_pg: bool,
-}
-
-impl Sect {
-    /// The header slots that show on this section's pages.
-    fn slots(&self, even: bool) -> Vec<&'static str> {
-        let more = [(self.title_pg, "first"), (even, "even")];
-        let more = more.into_iter().filter(|m| m.0).map(|m| m.1);
-        ["default"].into_iter().chain(more).collect()
-    }
-}
-
-fn sections(xml: &str, part: &str) -> Result<Vec<Sect>, DocxError> {
-    let mut sects = Vec::new();
-    for span in find_section_spans(xml, part)? {
-        let mut sect = Sect::default();
-        let kids = match span.raw(xml) {
-            Some(raw) => children(raw, part)?,
-            None => Vec::new(),
-        };
-        for k in kids {
-            match k.name.as_str() {
-                "headerReference" => {
-                    let slot = k.attr("type").unwrap_or("default").to_string();
-                    sect.refs
-                        .push((slot, k.attr("id").unwrap_or_default().to_string()));
-                }
-                "titlePg" => sect.title_pg = on(k.attr("val")),
-                _ => {}
-            }
-        }
-        sects.push(sect);
-    }
-    Ok(sects)
-}
-
-/// The relationship id of the header section i shows in slot: its own, or the one of the
-/// nearest earlier section that has one.
-fn effective<'s>(sects: &'s [Sect], i: usize, slot: &str) -> Option<&'s str> {
-    let own = |s: &'s Sect| s.refs.iter().find(|r| r.0 == slot).map(|r| r.1.as_str());
-    sects[..=i].iter().rev().find_map(own)
-}
-
-fn main_rels(batch: &Batch<'_>) -> Result<Vec<Relationship>, DocxError> {
-    let rels_part = rels_path_for(batch.part);
-    let rels = match batch.read_part_pending(&rels_part)? {
-        Some(bytes) => parse_relationships(&rels_part, &bytes)?,
-        None => Vec::new(),
-    };
-    let internal = |r: &Relationship| {
-        !(r.target_mode.as_deref()).is_some_and(|m| m.eq_ignore_ascii_case("External"))
-    };
-    Ok(rels.into_iter().filter(internal).collect())
-}
-
-/// A part as the batch has it: its BOM and its text.
-fn read_xml(batch: &Batch<'_>, part: &str) -> Result<(Vec<u8>, String), DocxError> {
-    let bytes = batch
-        .read_part_pending(part)?
-        .ok_or_else(|| DocxError::TargetNotFound(part.to_string()))?;
-    let (body, bom) = strip_utf8_bom(&bytes);
-    let xml = String::from_utf8(body.to_vec()).map_err(|e| xml_err(part, e))?;
-    Ok((bytes[..bom].to_vec(), xml))
-}
-
-/// Whether the settings part turns `<w:evenAndOddHeaders>` on.
-fn even_and_odd(batch: &Batch<'_>, rels: &[Relationship]) -> Result<bool, DocxError> {
-    let Some(rel) = rels.iter().find(|r| r.rel_type.ends_with("/settings")) else {
-        return Ok(false);
-    };
-    let part = resolve_rel_target(batch.part, &rel.target)?;
-    if !batch.has_part_pending(&part) {
-        return Ok(false);
-    }
-    let kids = children(&read_xml(batch, &part)?.1, &part)?;
-    let even = kids.iter().find(|k| k.name == "evenAndOddHeaders");
-    Ok(even.is_some_and(|k| on(k.attr("val"))))
-}
-
-/// Adds a header part holding xml next to like (which it then shares the relationships of)
-/// or next to the main part, and returns its relationship id and path.
-fn new_header(
-    batch: &mut Batch<'_>,
-    like: Option<&str>,
-    xml: String,
-) -> Result<(String, String), DocxError> {
-    let dir = match like.map(|p| p.rsplit_once('/')) {
-        Some(Some((dir, _))) => format!("{dir}/"),
-        Some(None) => String::new(),
-        None => batch.part_dir(),
-    };
-    let free = |n: &usize| !batch.has_part_pending(&format!("{dir}header{n}.xml"));
-    let file = format!("header{}.xml", (1..).find(free).unwrap_or_default());
-    let path = format!("{dir}{file}");
-    if let Some(rels) = like.map(rels_path_for) {
-        if let Some(bytes) = batch.read_part_pending(&rels)? {
-            batch.stage_part(rels_path_for(&path), bytes);
-        }
-    }
-    batch.stage_part(path.clone(), xml.into_bytes());
-    let target = match dir == batch.part_dir() {
-        true => file,
-        false => format!("/{path}"),
-    };
-    let rel_id = batch.add_rel(&format!("{REL}/header"), &target, false)?;
-    batch.ensure_override(&format!("/{path}"), HEADER_CT)?;
-    Ok((rel_id, path))
-}
-
-/// Points slot of section i at the header rel_id, replacing the reference it has.
-fn set_reference(
-    xml: &str,
-    part: &str,
-    i: usize,
-    slot: &str,
-    rel_id: &str,
-) -> Result<String, DocxError> {
-    let spans = find_section_spans(xml, part)?;
-    let span = (spans.get(i)).ok_or_else(|| xml_err(part, format!("no section {i}")))?;
-    let new = format!(r#"<w:headerReference w:type="{slot}" r:id="{rel_id}"/>"#);
-    let sect_pr = match span.raw(xml) {
-        None => format!("<w:sectPr>{new}</w:sectPr>"),
-        Some(raw) if raw.ends_with("/>") => {
-            format!("{}>{new}</w:sectPr>", raw.trim_end_matches("/>"))
-        }
-        Some(raw) => {
-            let kids = children(raw, part)?;
-            let same = |k: &&crate::page_setup::Kid| {
-                k.name == "headerReference" && k.attr("type").unwrap_or("default") == slot
-            };
-            let range = match kids.iter().find(same) {
-                Some(kid) => kid.range.clone(),
-                // header and footer references come first, in any order
-                None => {
-                    let end = raw.rfind("</").unwrap_or(raw.len());
-                    let at = kids.first().map_or(end, |k| k.range.start);
-                    at..at
-                }
-            };
-            splice(raw, vec![(range, new)])
-        }
-    };
-    let xml = splice(xml, vec![(span.range(), sect_pr)]);
-    root_with_ns(&xml, part, &[("r", REL)])
-}
-
 /// Sets or clears the text watermark of section section_index, or of every section.
 pub(crate) fn apply_set_watermark(
     batch: &mut Batch<'_>,
@@ -445,14 +295,14 @@ pub(crate) fn apply_set_watermark(
     section_index: Option<usize>,
     action: &WatermarkAction,
 ) -> Result<String, DocxError> {
-    let part = batch.part;
+    let part = batch.main;
     let count = sections(xml, part)?.len();
     if let Some(i) = section_index.filter(|i| *i >= count) {
         return invalid(format!(
             "section {i} does not exist (the document has {count})"
         ));
     }
-    let even = even_and_odd(batch, &main_rels(batch)?)?;
+    let even = even_and_odd(batch)?;
     let targets = match section_index {
         Some(i) => i..i + 1,
         None => 0..count,
@@ -464,35 +314,38 @@ pub(crate) fn apply_set_watermark(
     for i in targets {
         for slot in sections(&xml, part)?[i].slots(even) {
             let sects = sections(&xml, part)?;
-            let parts: HashMap<String, String> = main_rels(batch)?
-                .into_iter()
-                .filter_map(|r| Some((r.id, resolve_rel_target(part, &r.target).ok()?)))
-                .collect();
-            let shown = effective(&sects, i, slot)
+            let parts = resolved_main_rels(batch)?;
+            let shown = effective(&sects, i, Header, slot)
                 .filter(|id| parts.get(*id).is_some_and(|p| batch.has_part_pending(p)));
             let rel_id = match shown.and_then(|id| parts.get(id)) {
                 Some(source) if patched.contains(source) => continue,
                 Some(source) => {
-                    let (bom, old) = read_xml(batch, source)?;
-                    let Some(new) = splice_header(&old, source, action)? else {
+                    let old = read_staged_xml(batch, source)?;
+                    let Some(new) = splice_header(&old.xml, source, action)? else {
                         continue;
                     };
                     // another section shows this part, in a slot of its own or by inheriting it
                     let elsewhere = |(k, s): (usize, &Sect)| {
-                        let own = s.refs.iter().map(|r| r.1.as_str());
+                        let own = s
+                            .refs
+                            .iter()
+                            .filter(|r| r.0 == Header)
+                            .map(|r| r.2.as_str());
                         let inherited = s.slots(even).into_iter();
-                        let inherited = inherited.filter_map(|slot| effective(&sects, k, slot));
+                        let inherited =
+                            inherited.filter_map(|slot| effective(&sects, k, Header, slot));
                         k != i && own.chain(inherited).any(|id| parts.get(id) == Some(source))
                     };
                     if section_index.is_none() || !sects.iter().enumerate().any(elsewhere) {
-                        batch.stage_part(source.clone(), [bom, new.into_bytes()].concat());
+                        batch.stage_part(source.clone(), [old.bom, new.into_bytes()].concat());
                         patched.insert(source.clone());
                         continue;
                     }
                     match copies.get(source) {
                         Some(copy) => copy.clone(),
                         None => {
-                            let (copy, _) = new_header(batch, Some(source), new)?;
+                            let (copy, _) =
+                                new_story_part(batch, Header, Some(source), &old.bom, &new)?;
                             copies.insert(source.clone(), copy.clone());
                             copy
                         }
@@ -501,7 +354,7 @@ pub(crate) fn apply_set_watermark(
                 None => match action {
                     WatermarkAction::Set(spec) => {
                         let header = fresh_header(&mark_paragraph(spec)?);
-                        let (rel_id, path) = new_header(batch, None, header)?;
+                        let (rel_id, path) = new_story_part(batch, Header, None, &[], &header)?;
                         patched.insert(path);
                         rel_id
                     }
@@ -509,15 +362,15 @@ pub(crate) fn apply_set_watermark(
                 },
             };
             let before = shown.map(str::to_string);
-            xml = set_reference(&xml, part, i, slot, &rel_id)?;
+            xml = set_story_reference(&xml, part, i, Header, slot, &rel_id)?;
             // The next section inherited this slot: it keeps the header it showed, or none.
-            let inherits = |s: &Sect| !s.refs.iter().any(|r| r.0 == slot);
+            let inherits = |s: &Sect| s.own(Header, slot).is_none();
             if section_index.is_some() && sects.get(i + 1).is_some_and(inherits) {
                 let keep = match before {
                     Some(rel_id) => rel_id,
-                    None => new_header(batch, None, fresh_header("<w:p/>"))?.0,
+                    None => new_story_part(batch, Header, None, &[], &fresh_header("<w:p/>"))?.0,
                 };
-                xml = set_reference(&xml, part, i + 1, slot, &keep)?;
+                xml = set_story_reference(&xml, part, i + 1, Header, slot, &keep)?;
             }
         }
     }

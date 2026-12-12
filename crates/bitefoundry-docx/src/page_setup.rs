@@ -410,11 +410,11 @@ pub(crate) fn apply_set_page_setup(
     xml: &str,
     args: SetPageSetupArgs<'_>,
 ) -> Result<String, DocxError> {
-    let spans = find_section_spans(xml, batch.part)?;
+    let spans = find_section_spans(xml, batch.main)?;
     let span = resolve_target_section(&spans, args.section_index)?;
     let raw = span.raw(xml);
     let kids = match raw {
-        Some(raw) => children(raw, batch.part)?,
+        Some(raw) => children(raw, batch.main)?,
         None => Vec::new(),
     };
     let old = |name: &str| kids.iter().find(|k| k.name == name);
@@ -512,11 +512,11 @@ pub(crate) fn apply_set_section_columns(
     section_index: Option<usize>,
     columns: &SectionColumns,
 ) -> Result<String, DocxError> {
-    let spans = find_section_spans(xml, batch.part)?;
+    let spans = find_section_spans(xml, batch.main)?;
     let span = resolve_target_section(&spans, section_index)?;
     let raw = span.raw(xml);
     let kids = match raw {
-        Some(raw) => children(raw, batch.part)?,
+        Some(raw) => children(raw, batch.main)?,
         None => Vec::new(),
     };
     let changes = vec![

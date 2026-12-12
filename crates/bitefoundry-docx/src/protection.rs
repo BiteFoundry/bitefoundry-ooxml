@@ -118,14 +118,14 @@ pub(crate) fn apply_set_protection(
     set_setting(batch, ELEMENT, new)
 }
 
-fn active<'a>(
+pub(crate) fn active<'a>(
     protection: Option<&'a DocumentProtection>,
     opts: &EditOptions,
 ) -> Option<&'a DocumentProtection> {
     protection.filter(|p| p.enforced && !opts.force_unprotect)
 }
 
-fn blocked(kind: ProtectionKind, detail: String) -> DocxError {
+pub(crate) fn blocked(kind: ProtectionKind, detail: String) -> DocxError {
     DocxError::ProtectedDocument { kind, detail }
 }
 
@@ -136,36 +136,16 @@ fn op_name(edit: &DocEdit) -> String {
     name.unwrap_or_default().to_string()
 }
 
-fn is_comment(edit: &DocEdit) -> bool {
-    matches!(
-        edit,
-        DocEdit::AddComment { .. }
-            | DocEdit::ReplyComment { .. }
-            | DocEdit::ResolveComment { .. }
-            | DocEdit::DeleteComment { .. }
-            | DocEdit::EditComment { .. }
-    )
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Comment,
+    Tracked,
+    Other,
 }
 
-/// Edits the engine records as `<w:ins>` / `<w:del>` / `<w:pPrChange>` / `<w:rPrChange>` when
-/// tracking is on.
-fn is_tracked(edit: &DocEdit) -> bool {
-    matches!(
-        edit,
-        DocEdit::SetParagraph { .. }
-            | DocEdit::InsertParagraphAfter { .. }
-            | DocEdit::DeleteParagraph { .. }
-            | DocEdit::SetParagraphProps { .. }
-            | DocEdit::SetParagraphStyle { .. }
-            | DocEdit::SetParagraphList { .. }
-            | DocEdit::TableAddRow { .. }
-            | DocEdit::TableDeleteRow { .. }
-            | DocEdit::DeleteTable { .. }
-    )
-}
-
-/// Whether an edit sets direct formatting, which a formatting restriction forbids.
-fn formats(edit: &DocEdit) -> bool {
+/// Editing restriction and whether direct formatting is affected.
+fn classify(edit: &DocEdit) -> (Access, bool) {
+    use Access::{Comment, Other, Tracked};
     let styled = |runs: &[crate::types::StyledRunInput]| {
         runs.iter().any(|r| {
             r.bold
@@ -188,17 +168,27 @@ fn formats(edit: &DocEdit) -> bool {
         })
     };
     match edit {
+        DocEdit::EditHeaderFooter { edits, .. } | DocEdit::EditNoteStory { edits, .. } => {
+            let mut tracked = !edits.is_empty();
+            let mut formats = false;
+            for nested in edits {
+                let (access, format) = classify(nested);
+                tracked &= access == Tracked;
+                formats |= format;
+            }
+            (if tracked { Tracked } else { Other }, formats)
+        }
         DocEdit::SetParagraphProps { .. }
         | DocEdit::SetParagraphStyle { .. }
-        | DocEdit::SetParagraphList { .. }
-        | DocEdit::TableStyleCell { .. }
+        | DocEdit::SetParagraphList { .. } => (Tracked, true),
+        DocEdit::TableStyleCell { .. }
         | DocEdit::SetTableLayout { .. }
         | DocEdit::SetTableRowProps { .. }
         | DocEdit::SetTableProps { .. }
         | DocEdit::SetPageSetup { .. }
         | DocEdit::SetSectionColumns { .. }
         | DocEdit::UpsertStyle { .. }
-        | DocEdit::SetDocDefaults { .. } => true,
+        | DocEdit::SetDocDefaults { .. } => (Other, true),
         DocEdit::SetParagraph {
             runs,
             align,
@@ -206,25 +196,29 @@ fn formats(edit: &DocEdit) -> bool {
             indent,
             page_break_before,
             ..
-        } => {
+        } => (
+            Tracked,
             styled(runs)
                 || align.is_some()
                 || spacing.is_some()
                 || indent.is_some()
-                || page_break_before.is_some()
-        }
+                || page_break_before.is_some(),
+        ),
         DocEdit::InsertParagraphAfter {
             runs,
             align,
             style_id,
             list,
             ..
-        } => styled(runs) || align.is_some() || style_id.is_some() || list.is_some(),
+        } => (
+            Tracked,
+            styled(runs) || align.is_some() || style_id.is_some() || list.is_some(),
+        ),
         DocEdit::DeleteParagraph { .. }
         | DocEdit::DeleteTable { .. }
-        | DocEdit::InsertTable { .. }
         | DocEdit::TableAddRow { .. }
-        | DocEdit::TableDeleteRow { .. }
+        | DocEdit::TableDeleteRow { .. } => (Tracked, false),
+        DocEdit::InsertTable { .. }
         | DocEdit::TableAddCol { .. }
         | DocEdit::TableDeleteCol { .. }
         | DocEdit::InsertImage { .. }
@@ -234,13 +228,13 @@ fn formats(edit: &DocEdit) -> bool {
         | DocEdit::AcceptRevision { .. }
         | DocEdit::RejectRevision { .. }
         | DocEdit::AcceptAllRevisions
-        | DocEdit::RejectAllRevisions
-        | DocEdit::AddComment { .. }
+        | DocEdit::RejectAllRevisions => (Other, false),
+        DocEdit::AddComment { .. }
         | DocEdit::ReplyComment { .. }
         | DocEdit::ResolveComment { .. }
         | DocEdit::DeleteComment { .. }
-        | DocEdit::EditComment { .. }
-        | DocEdit::SetCoreProperties(_)
+        | DocEdit::EditComment { .. } => (Comment, false),
+        DocEdit::SetCoreProperties(..)
         | DocEdit::SetTrackRevisions { .. }
         | DocEdit::SetDocumentProtection { .. }
         | DocEdit::ResizeImage { .. }
@@ -254,7 +248,7 @@ fn formats(edit: &DocEdit) -> bool {
         | DocEdit::InsertEquation { .. }
         | DocEdit::SetEquation { .. }
         | DocEdit::InsertToc { .. }
-        | DocEdit::InsertSdt { .. } => false,
+        | DocEdit::InsertSdt { .. } => (Other, false),
     }
 }
 
@@ -294,20 +288,20 @@ pub fn check_edits_allowed(
             "only form fields may be filled in, which this edit does not do",
         ),
         ProtectionKind::Comments => (
-            edits.iter().find(|e| !is_comment(e)),
+            edits.iter().find(|e| classify(e).0 != Access::Comment),
             "only comment edits are allowed",
         ),
         ProtectionKind::TrackedChanges => {
-            match edits.iter().find(|e| !is_comment(e) && !is_tracked(e)) {
+            match edits.iter().find(|e| classify(e).0 == Access::Other) {
                 Some(edit) => (Some(edit), "it cannot be recorded as a tracked change"),
                 None => (
-                    edits.iter().find(|e| p.formatting && formats(e)),
+                    edits.iter().find(|e| p.formatting && classify(e).1),
                     "formatting changes are restricted",
                 ),
             }
         }
         ProtectionKind::None if p.formatting => (
-            edits.iter().find(|e| formats(e)),
+            edits.iter().find(|e| classify(e).1),
             "formatting changes are restricted",
         ),
         ProtectionKind::None => (None, ""),

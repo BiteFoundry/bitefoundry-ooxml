@@ -50,7 +50,7 @@ pub(crate) fn record_spans(
         let Some(from) = spans.peek().map(|s| s.start) else {
             return Ok(());
         };
-        match next(&mut reader, batch.part)?.1 {
+        match next(&mut reader, &batch.part)?.1 {
             Event::Start(e) | Event::Empty(e) if start >= from => {
                 for a in e.attributes().flatten() {
                     let ns = reader.resolver().resolve_attribute(a.key).0;
@@ -59,7 +59,7 @@ pub(crate) fn record_spans(
                     }
                     if let Ok(rel_id) = a.normalized_value(XmlVersion::Implicit1_0) {
                         batch.detached.push(DetachedCandidate {
-                            source_part: batch.part.to_string(),
+                            source_part: batch.part.clone(),
                             rel_id: rel_id.into_owned(),
                         });
                     }
@@ -104,7 +104,7 @@ pub(crate) fn reclaim_detached(batch: &mut Batch<'_>, main_xml: &str) -> Result<
     {
         // Stage 1: the id must be gone from the whole source part.
         let staged;
-        let xml = if source_part == batch.part {
+        let xml = if source_part == batch.main {
             main_xml
         } else {
             let Some(bytes) = batch.read_part_pending(&source_part)? else {

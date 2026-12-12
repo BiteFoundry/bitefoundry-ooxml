@@ -670,7 +670,7 @@ pub(crate) fn apply_accept_revision(
     xml: &str,
     id: &str,
 ) -> Result<String, DocxError> {
-    one(xml, batch.part, true, id)
+    one(xml, batch.main, true, id)
 }
 
 pub(crate) fn apply_reject_revision(
@@ -678,14 +678,14 @@ pub(crate) fn apply_reject_revision(
     xml: &str,
     id: &str,
 ) -> Result<String, DocxError> {
-    one(xml, batch.part, false, id)
+    one(xml, batch.main, false, id)
 }
 
 pub(crate) fn apply_accept_all_revisions(
     batch: &mut Batch<'_>,
     xml: &str,
 ) -> Result<String, DocxError> {
-    let (out, skipped) = accept_all_in_xml(xml, batch.part)?;
+    let (out, skipped) = accept_all_in_xml(xml, batch.main)?;
     batch.outcome.skipped_revisions += skipped;
     Ok(out)
 }
@@ -694,7 +694,7 @@ pub(crate) fn apply_reject_all_revisions(
     batch: &mut Batch<'_>,
     xml: &str,
 ) -> Result<String, DocxError> {
-    let (out, _, skipped) = resolve(xml, batch.part, false, None)?;
+    let (out, _, skipped) = resolve(xml, batch.main, false, None)?;
     batch.outcome.skipped_revisions += skipped;
     Ok(out)
 }

@@ -6,14 +6,14 @@
 //! recorded as tracked changes, also when the batch tracks everything else.
 
 use crate::edit::{
-    canonical, grid_xml, invalid, on_off, splice, splice_props_container, widths, Batch,
+    canonical, grid_xml, invalid, on_off, splice, splice_props_container, widths, Batch, EditRoot,
     NOT_CLONED, PAGE_DXA,
 };
-use crate::reader::{attr, hex_color, next, xml_reader, Mark, Ns, Tracker};
+use crate::reader::{attr, hex_color, next, xml_reader, Mark, Ns};
 use crate::types::{
     BorderSpec, CellBorders, CellFormat, CellMargins, CellVAlign, DocEdit, DocTarget, DocxError,
-    ParagraphAlign, PropChange, RowFormat, RowHeight, RowHeightRule, TableCellData, TableData,
-    TableFormat, TableLook, TableRowData, TableWidth, TextDirection, VMerge,
+    ParagraphAlign, PropChange, RowFormat, RowHeight, RowHeightRule, StoryTarget, TableCellData,
+    TableData, TableFormat, TableLook, TableRowData, TableWidth, TextDirection, VMerge,
 };
 use quick_xml::escape::escape;
 use quick_xml::events::{BytesStart, Event};
@@ -571,13 +571,18 @@ impl Grid {
 }
 
 /// Reads the direct rows and cells of the table at `path`.
-fn scan_table(xml: &str, part: &str, path: &str) -> Result<Grid, DocxError> {
+fn scan_table(xml: &str, part: &str, root: EditRoot, path: &str) -> Result<Grid, DocxError> {
     let found = scan_grid(
         xml,
         part,
+        Some(root),
         |mark, _| matches!(mark, Mark::Table(found) if found == path),
     )?;
-    found.ok_or_else(|| DocxError::TargetNotFound(path.to_string()))
+    let grid = found.ok_or_else(|| DocxError::TargetNotFound(path.to_string()))?;
+    if root != EditRoot::Body {
+        crate::sdt::guard_block_edit(xml, part, root, path, &(grid.open_end..grid.open_end))?;
+    }
+    Ok(grid)
 }
 
 /// Reads the direct rows and cells of the first table `wanted` picks by its path mark or by
@@ -585,9 +590,10 @@ fn scan_table(xml: &str, part: &str, path: &str) -> Result<Grid, DocxError> {
 fn scan_grid(
     xml: &str,
     part: &str,
+    root: Option<EditRoot>,
     wanted: impl Fn(&Mark, usize) -> bool,
 ) -> Result<Option<Grid>, DocxError> {
-    let (mut reader, mut tracker) = (xml_reader(xml), Tracker::default());
+    let (mut reader, mut tracker) = (xml_reader(xml), root.unwrap_or_default().tracker());
     let (mut grid, mut base) = (Grid::default(), None::<usize>);
     let mut names: Vec<String> = Vec::new();
     loop {
@@ -598,6 +604,9 @@ fn scan_grid(
             Event::Start(e) | Event::Empty(e) => {
                 let local = e.local_name();
                 let name = if ns == Ns::W { local.as_ref() } else { "" };
+                if let Some(root) = root.filter(|_| tracker.depth == 0) {
+                    root.validate(ns, e, part)?;
+                }
                 let mark = tracker.open(ns, local.as_ref());
                 if base.is_some() {
                     let at: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -637,7 +646,11 @@ fn scan_grid(
 /// The canonical path of a table target.
 pub(crate) fn table_target(path: &str) -> Result<String, DocxError> {
     match DocTarget::parse(path)? {
-        target @ DocTarget::Table { .. } => Ok(target.to_path_string()),
+        target @ (DocTarget::Table { .. }
+        | DocTarget::Story {
+            target: StoryTarget::Table { .. },
+            ..
+        }) => Ok(target.to_path_string()),
         _ => invalid(format!("{path}: not a table path")),
     }
 }
@@ -773,17 +786,21 @@ pub(crate) fn apply_style_cell(
     else {
         return Ok(xml.to_string());
     };
-    let DocTarget::Cell { steps } = DocTarget::parse(cell_path)? else {
+    let target = DocTarget::parse(cell_path)?;
+    let path = target.to_path_string();
+    let steps = match target {
+        DocTarget::Cell { steps }
+        | DocTarget::Story {
+            target: StoryTarget::Cell { steps },
+            ..
+        } => steps,
+        _ => return invalid(format!("{cell_path}: not a table cell path")),
+    };
+    let Some(at) = steps.last() else {
         return invalid(format!("{cell_path}: not a table cell path"));
     };
-    let Some((at, prefix)) = steps.split_last() else {
-        return invalid(format!("{cell_path}: not a table cell path"));
-    };
-    let table = DocTarget::Table {
-        prefix: prefix.to_vec(),
-        table: at.table,
-    };
-    let grid = scan_table(xml, batch.part, &table.to_path_string())?;
+    let table = path.rsplitn(3, '/').last().unwrap_or_default();
+    let grid = scan_table(xml, &batch.part, batch.root, table)?;
     let row = grid.rows.get(at.row - 1);
     let cell = row
         .and_then(|r| r.cells.get(at.col - 1))
@@ -833,7 +850,7 @@ pub(crate) fn apply_table_layout(
     col_widths: Option<&[u32]>,
 ) -> Result<String, DocxError> {
     let path = table_target(table_path)?;
-    let grid = scan_table(xml, batch.part, &path)?;
+    let grid = scan_table(xml, &batch.part, batch.root, &path)?;
     let sum = |widths: &[u32]| widths.iter().map(|w| u64::from(*w)).sum::<u64>();
     let mut tblw = width.map(|w| match w {
         TableWidth::Dxa(w) => (u64::from(w), "dxa"),
@@ -881,7 +898,7 @@ pub(crate) fn apply_row_props(
     height: Option<&PropChange<RowHeight>>,
 ) -> Result<String, DocxError> {
     let path = table_target(table_path)?;
-    let grid = scan_table(xml, batch.part, &path)?;
+    let grid = scan_table(xml, &batch.part, batch.root, &path)?;
     let Some(tr) = row.checked_sub(1).and_then(|r| grid.rows.get(r)) else {
         let rows = grid.rows.len();
         return invalid(format!("{path}: no row {row}, the table has {rows}"));
@@ -926,7 +943,7 @@ pub(crate) fn apply_table_props(
         return Ok(xml.to_string());
     };
     let path = table_target(table_path)?;
-    let grid = scan_table(xml, batch.part, &path)?;
+    let grid = scan_table(xml, &batch.part, batch.root, &path)?;
     let resolved_style = match tbl_style.as_ref() {
         Some(PropChange::Set(id)) => Some(PropChange::Set(
             crate::styles_edit::ensure_built_in_table_style(batch, id)?,
@@ -993,7 +1010,7 @@ pub(crate) fn table_format(
     part: &str,
     table_path: &str,
 ) -> Result<TableFormat, DocxError> {
-    Ok(scan_table(xml, part, &table_target(table_path)?)?.format)
+    Ok(scan_table(xml, part, EditRoot::Body, &table_target(table_path)?)?.format)
 }
 
 pub(crate) fn apply_add_col(
@@ -1003,7 +1020,7 @@ pub(crate) fn apply_add_col(
     at_col: Option<usize>,
 ) -> Result<String, DocxError> {
     let path = canonical(table_path)?;
-    let grid = scan_table(xml, batch.part, &path)?;
+    let grid = scan_table(xml, &batch.part, batch.root, &path)?;
     let count = grid.columns(&path)?;
     let at_col = at_col.unwrap_or(count + 1);
     if !(1..=count + 1).contains(&at_col) {
@@ -1051,7 +1068,7 @@ pub(crate) fn apply_delete_col(
     col: usize,
 ) -> Result<String, DocxError> {
     let path = canonical(table_path)?;
-    let grid = scan_table(xml, batch.part, &path)?;
+    let grid = scan_table(xml, &batch.part, batch.root, &path)?;
     let count = grid.columns(&path)?;
     if !(1..=count).contains(&col) {
         return invalid(format!("{path}: column {col} is not 1..={count}"));
@@ -1119,7 +1136,7 @@ pub(crate) fn apply_delete_rows_tracked(
     row: Option<usize>,
 ) -> Result<String, DocxError> {
     let path = table_target(table_path)?;
-    let grid = scan_table(xml, batch.part, &path)?;
+    let grid = scan_table(xml, &batch.part, batch.root, &path)?;
     let count = grid.rows.len();
     let rows = match row {
         Some(row) if !(1..=count).contains(&row) => {
@@ -1142,7 +1159,7 @@ pub(crate) fn promote_vmerge(
     table: usize,
     gone: &[usize],
 ) -> Result<Vec<(Range<usize>, String)>, DocxError> {
-    let grid = scan_grid(xml, part, |_, at| at == table)?.unwrap_or_default();
+    let grid = scan_grid(xml, part, None, |_, at| at == table)?.unwrap_or_default();
     // grid columns of the merges whose start went with the rows right above
     let (mut edits, mut heads) = (Vec::new(), Vec::<usize>::new());
     for row in &grid.rows {
@@ -1184,7 +1201,7 @@ pub(crate) fn apply_merge_cells(
             "{path}: {range} is not a 1-based range of two or more cells"
         ));
     }
-    let grid = scan_table(xml, batch.part, &path)?;
+    let grid = scan_table(xml, &batch.part, batch.root, &path)?;
     // 0-based half-open: rows `r0..end_row`, columns `c0..end_col`
     let (r0, c0) = (start_row - 1, start_col - 1);
     let (rows, cols) = (end_row - r0, end_col - c0);
@@ -1253,7 +1270,7 @@ pub(crate) fn apply_split_cell(
     col: usize,
 ) -> Result<String, DocxError> {
     let path = table_target(table_path)?;
-    let grid = scan_table(xml, batch.part, &path)?;
+    let grid = scan_table(xml, &batch.part, batch.root, &path)?;
     let (r, c) = (row.wrapping_sub(1), col.wrapping_sub(1));
     let covers = |f: &CellFootprint| {
         (f.row_start..f.row_start + f.row_span).contains(&r)

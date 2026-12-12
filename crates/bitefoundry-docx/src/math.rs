@@ -1165,7 +1165,7 @@ pub(crate) fn apply_insert_equation(
     display: bool,
 ) -> Result<String, DocxError> {
     let omml = latex_to_omml(latex, display)?;
-    let found = scan(xml, batch.part, None)?;
+    let found = scan(xml, batch.main, batch.root, None)?;
     let block = &found.blocks[found.index(&canonical(path)?)?];
     if !block.para {
         return invalid(format!(
@@ -1185,7 +1185,7 @@ pub(crate) fn apply_insert_equation(
             (block.span.clone(), format!("{open}>{omml}</{name}>"))
         }
     };
-    with_math_namespace(&splice(xml, vec![edit]), batch.part)
+    with_math_namespace(&splice(xml, vec![edit]), batch.main)
 }
 
 /// Replaces the equation at target (`/body/p[2]/math[1]`) with latex; an `<m:oMathPara>`
@@ -1198,9 +1198,9 @@ pub(crate) fn apply_set_equation(
 ) -> Result<String, DocxError> {
     let omml = latex_to_omml(latex, false)?;
     let wanted = target.trim();
-    let found = scan_equations(xml, batch.part)?;
+    let found = scan_equations(xml, batch.main)?;
     let Some((_, range)) = found.into_iter().find(|e| e.0.target == wanted) else {
         return Err(DocxError::TargetNotFound(format!("equation {wanted}")));
     };
-    with_math_namespace(&splice(xml, vec![(range, omml)]), batch.part)
+    with_math_namespace(&splice(xml, vec![(range, omml)]), batch.main)
 }
