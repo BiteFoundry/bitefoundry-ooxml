@@ -1,11 +1,16 @@
 //! Section break, page setup (`<w:sectPr>`), and `word/settings.xml` `evenAndOddHeaders` reader
 //! and surgical writer.
 
-use crate::edit::{invalid, splice_props_container, Batch};
-use crate::reader::{next, related_part, xml_err, xml_reader, Mark, Ns, Tracker};
+use crate::edit::{canonical, invalid, scan, splice, splice_ppr, splice_props_container, Batch};
+use crate::headers_footers::{self, SETTINGS_ORDER};
+use crate::reader::{
+    hex_color, next, parse_border, related_part, xml_err, xml_reader, Mark, Ns, Tracker,
+};
 use crate::types::{
-    ColumnSpec, DocxError, HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot, PageMargins,
-    PropChange, SectionBreakType, SectionColumns, SectionSetup,
+    BorderSpec, ColumnSpec, DocxError, HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot,
+    LineNumberRestart, LineNumbering, PageBorderDisplay, PageBorderOffset, PageBorderZOrder,
+    PageBorders, PageMargins, PageVerticalAlign, PropChange, SectionBreakType, SectionColumns,
+    SectionSetup,
 };
 use bitefoundry_opc::{strip_utf8_bom, OpcPackage};
 use quick_xml::escape::escape;
@@ -66,6 +71,7 @@ pub(crate) struct SetPageSetupArgs<'a> {
 /// One section of the main part: where its `<w:sectPr>` is, or where the final one would go.
 pub(crate) struct SectionSpan {
     pub sect_pr: Option<Range<usize>>,
+    end_para_path: Option<String>,
     pub body_close: usize,
     pub index: usize,
 }
@@ -85,6 +91,7 @@ impl SectionSpan {
 /// A direct child element of some root: local name, byte range, and `(qualified name, raw value)`
 /// attributes in source order.
 pub(crate) struct Kid {
+    ns: Ns,
     pub(crate) name: String,
     pub(crate) range: Range<usize>,
     attrs: Vec<(String, String)>,
@@ -112,12 +119,13 @@ pub(crate) fn children(xml: &str, part: &str) -> Result<Vec<Kid>, DocxError> {
     let (mut depth, mut kids) = (0usize, Vec::<Kid>::new());
     loop {
         let start = reader.buffer_position() as usize;
-        let (_, event) = next(&mut reader, part)?;
+        let (ns, event) = next(&mut reader, part)?;
         let end = reader.buffer_position() as usize;
         match event {
             Event::Start(e) | Event::Empty(e) if depth == 1 => {
                 let attrs = e.attributes().flatten();
                 kids.push(Kid {
+                    ns,
                     name: e.local_name().as_ref().to_string(),
                     range: start..end,
                     attrs: attrs
@@ -210,13 +218,17 @@ pub(crate) fn find_section_spans(xml: &str, part: &str) -> Result<Vec<SectionSpa
     let breaks = found
         .into_iter()
         .filter(|f| f.1.is_some())
-        .map(|f| Some(f.0));
-    let span = |(index, sect_pr)| SectionSpan {
-        sect_pr,
-        body_close,
-        index,
-    };
-    Ok(breaks.chain([last]).enumerate().map(span).collect())
+        .map(|(r, path)| (Some(r), path));
+    Ok(breaks
+        .chain([(last, None)])
+        .enumerate()
+        .map(|(index, (sect_pr, end_para_path))| SectionSpan {
+            sect_pr,
+            end_para_path,
+            body_close,
+            index,
+        })
+        .collect())
 }
 
 /// Section `section_index`, or the final section for `None`.
@@ -290,6 +302,29 @@ fn parse_sect_pr(
                 m.header_twips = num(&k, "header").unwrap_or(m.header_twips);
                 m.footer_twips = num(&k, "footer").unwrap_or(m.footer_twips);
                 m.gutter_twips = num(&k, "gutter").unwrap_or(m.gutter_twips);
+            }
+            "pgBorders" => s.page_borders = Some(parse_page_borders(&k, raw, part)?),
+            "vAlign" => {
+                s.vertical_align = match k.attr("val") {
+                    Some("top") => Some(PageVerticalAlign::Top),
+                    Some("center") => Some(PageVerticalAlign::Center),
+                    Some("both") => Some(PageVerticalAlign::Both),
+                    Some("bottom") => Some(PageVerticalAlign::Bottom),
+                    _ => None,
+                }
+            }
+            "lnNumType" => {
+                s.line_numbering = Some(LineNumbering {
+                    count_by: num(&k, "countBy"),
+                    start: num::<u16>(&k, "start").and_then(|v| v.checked_add(1)),
+                    distance_twips: num(&k, "distance"),
+                    restart: match k.attr("restart") {
+                        Some("newPage") => Some(LineNumberRestart::NewPage),
+                        Some("newSection") => Some(LineNumberRestart::NewSection),
+                        Some("continuous") => Some(LineNumberRestart::Continuous),
+                        _ => None,
+                    },
+                })
             }
             "titlePg" => s.different_first_page = on(k.attr("val")),
             "cols" => {
@@ -539,4 +574,468 @@ pub(crate) fn apply_set_section_columns(
     }
     let sect_pr = splice_props_container(raw, "w:sectPr", SECT_ORDER, &[("cols", cols)]);
     Ok(crate::edit::splice(xml, vec![(span.range(), sect_pr)]))
+}
+
+pub(crate) fn insert_break(
+    batch: &Batch<'_>,
+    xml: &str,
+    after_path: &str,
+    break_type: SectionBreakType,
+) -> Result<String, DocxError> {
+    let part = batch.main;
+    let path = canonical(after_path)?;
+    let found = scan(xml, part, batch.root, Some(&path))?;
+    let block = &found.blocks[found.index(&path)?];
+    let para = found
+        .para
+        .ok_or_else(|| DocxError::TargetNotFound(path.clone()))?;
+    crate::sdt::guard_block_edit(xml, part, batch.root, &path, &block.span)?;
+    let spans = find_section_spans(xml, part)?;
+    let span = spans
+        .iter()
+        .find(|s| s.range().start >= block.span.start)
+        .ok_or_else(|| xml_err(part, "no section covers the paragraph"))?;
+    if span.range().start < block.span.end {
+        return invalid(format!("{path} already ends a section"));
+    }
+
+    let raw = span.raw(xml);
+    let original = raw.unwrap_or("<w:sectPr/>");
+    let kids = children(original, part)?;
+    let copy = splice(
+        original,
+        kids.iter()
+            .filter(|k| {
+                k.name == "sectPrChange"
+                    && (k.ns == Ns::W || original[k.range.clone()].starts_with("<w:"))
+            })
+            .map(|k| (k.range.clone(), String::new()))
+            .collect(),
+    );
+    let val = match break_type {
+        SectionBreakType::NextPage => "nextPage",
+        SectionBreakType::Continuous => "continuous",
+        SectionBreakType::OddPage => "oddPage",
+        SectionBreakType::EvenPage => "evenPage",
+        SectionBreakType::NextColumn => "nextColumn",
+    };
+    let old = kids
+        .iter()
+        .find(|k| k.name == "type")
+        .map(|k| &original[k.range.clone()]);
+    let typ = patch_element(old, "type", &[("val", Some(val.into()))])?;
+    let following = splice_props_container(raw, "w:sectPr", SECT_ORDER, &[("type", typ)]);
+    // Patch the later span first so the paragraph's original byte offsets still apply.
+    let xml = splice(xml, vec![(span.range(), following)]);
+    Ok(splice_ppr(
+        &xml,
+        &para,
+        block.span.clone(),
+        &[("sectPr", copy)],
+    ))
+}
+
+pub(crate) fn delete_break(
+    batch: &mut Batch<'_>,
+    xml: &str,
+    i: usize,
+) -> Result<String, DocxError> {
+    let part = batch.main;
+    let spans = find_section_spans(xml, part)?;
+    let a = resolve_target_section(&spans, Some(i))?;
+    let Some(path) = &a.end_para_path else {
+        return invalid("cannot delete the final section".into());
+    };
+    crate::sdt::guard_block_edit(xml, part, batch.root, path, &a.range())?;
+    let sects = headers_footers::sections(xml, part)?;
+    let mut out = xml.to_string();
+    // Only A's own slots can change B's inheritance, including inactive first/even slots.
+    for (kind, slot, id) in &sects[i].refs {
+        let earlier = sects[..i].iter().rev().find_map(|s| s.own(*kind, slot));
+        if sects[i + 1].own(*kind, slot).is_none() && earlier != Some(id.as_str()) {
+            out = headers_footers::set_story_reference(&out, part, i + 1, *kind, slot, id)?;
+        }
+        batch.detached.push(crate::orphan_gc::DetachedCandidate {
+            source_part: part.to_string(),
+            rel_id: id.clone(),
+        });
+    }
+    // set_story_reference may also have added a namespace to the document root.
+    let found = scan(&out, part, batch.root, Some(path))?;
+    let para = found
+        .para
+        .ok_or_else(|| DocxError::TargetNotFound(path.clone()))?;
+    let ppr = para
+        .ppr
+        .ok_or_else(|| xml_err(part, "missing paragraph properties"))?;
+    let sect = para
+        .kids
+        .iter()
+        .find(|k| k.0 == "sectPr")
+        .ok_or_else(|| xml_err(part, "missing section properties"))?
+        .1
+        .clone();
+    let before = out[ppr.start..sect.start].trim_end();
+    let after = out[sect.end..ppr.end].trim_start();
+    let bare = before
+        .strip_suffix('>')
+        .is_some_and(|s| s.trim_end() == "<w:pPr")
+        && after == "</w:pPr>";
+    out.replace_range(if bare { ppr } else { sect }, "");
+    Ok(out)
+}
+
+/// Patch only the named WML attributes, retaining children (notably background VML).
+fn patch_element(
+    raw: Option<&str>,
+    name: &str,
+    changes: &[(&str, Option<String>)],
+) -> Result<String, DocxError> {
+    let mut out = String::new();
+    let mut tail = "/>";
+    if let Some(raw) = raw {
+        let mut reader = xml_reader(raw);
+        if let Event::Start(e) | Event::Empty(e) = next(&mut reader, name)?.1 {
+            out.push('<');
+            out.push_str(e.name().as_ref());
+            for a in e.attributes().flatten() {
+                let key = a.key.as_ref();
+                if !changes
+                    .iter()
+                    .any(|(local, _)| key.strip_prefix("w:") == Some(*local))
+                {
+                    let value = a.value.replace('"', "&quot;");
+                    out.push_str(&format!(r#" {key}="{value}""#));
+                }
+            }
+            let end = reader.buffer_position() as usize;
+            tail = &raw[end - 1 - usize::from(raw.ends_with("/>"))..];
+        }
+    } else {
+        out = format!("<w:{name}");
+    }
+    for (key, value) in changes {
+        if let Some(v) = value {
+            out.push_str(&format!(r#" w:{key}="{v}""#));
+        }
+    }
+    out.push_str(tail);
+    Ok(out)
+}
+
+fn parse_page_borders(k: &Kid, raw: &str, part: &str) -> Result<PageBorders, DocxError> {
+    let mut borders = PageBorders {
+        offset_from: match k.attr("offsetFrom") {
+            Some("page") => PageBorderOffset::Page,
+            _ => PageBorderOffset::Text,
+        },
+        display: match k.attr("display") {
+            Some("firstPage") => PageBorderDisplay::FirstPage,
+            Some("notFirstPage") => PageBorderDisplay::NotFirstPage,
+            _ => PageBorderDisplay::AllPages,
+        },
+        z_order: match k.attr("zOrder") {
+            Some("back") => PageBorderZOrder::Back,
+            _ => PageBorderZOrder::Front,
+        },
+        ..Default::default()
+    };
+    let raw = &raw[k.range.clone()];
+    let mut spaces = Vec::new();
+    for side in children(raw, part)? {
+        let edge = match side.name.as_str() {
+            "top" => &mut borders.top,
+            "left" => &mut borders.left,
+            "bottom" => &mut borders.bottom,
+            "right" => &mut borders.right,
+            _ => continue,
+        };
+        spaces.push(num::<u8>(&side, "space"));
+        let mut reader = xml_reader(&raw[side.range]);
+        if let Event::Start(e) | Event::Empty(e) = next(&mut reader, part)?.1 {
+            *edge = parse_border(&e);
+        }
+    }
+    if let Some(first) = spaces.first().filter(|v| spaces.iter().all(|s| s == *v)) {
+        borders.space_pt = *first;
+    }
+    Ok(borders)
+}
+
+impl PageBorders {
+    fn sides(&self) -> [(&'static str, Option<&BorderSpec>); 4] {
+        [
+            ("top", self.top.as_ref()),
+            ("left", self.left.as_ref()),
+            ("bottom", self.bottom.as_ref()),
+            ("right", self.right.as_ref()),
+        ]
+    }
+}
+
+fn border_color(s: &str) -> Option<String> {
+    if s.eq_ignore_ascii_case("auto") {
+        Some("auto".into())
+    } else {
+        hex_color(s)
+    }
+}
+
+pub(crate) fn validate_decorations(
+    borders: &PropChange<PageBorders>,
+    background: &PropChange<String>,
+    numbering: &PropChange<LineNumbering>,
+) -> Result<(), DocxError> {
+    if let PropChange::Set(b) = borders {
+        if b.space_pt.is_some_and(|v| v > 31) {
+            return invalid("page border spacing must be 0..=31 points".into());
+        }
+        for (name, edge) in b.sides() {
+            if let Some(edge) = edge {
+                crate::para_box::validate_border_style(name, &edge.style)?;
+                if edge
+                    .color
+                    .as_ref()
+                    .is_some_and(|c| border_color(c).is_none())
+                {
+                    return invalid(format!("{name} border color must be 6 hex digits or auto"));
+                }
+            }
+        }
+    }
+    if let PropChange::Set(color) = background {
+        if hex_color(color).is_none() {
+            return invalid("page background must be 6 hex digits".into());
+        }
+    }
+    if let PropChange::Set(n) = numbering {
+        if n.count_by.is_some_and(|v| !(1..=100).contains(&v)) {
+            return invalid("line count_by must be 1..=100".into());
+        }
+        if n.start.is_some_and(|v| !(1..=32768).contains(&v)) {
+            return invalid("line start must be 1..=32768".into());
+        }
+    }
+    Ok(())
+}
+
+fn border_xml(raw: Option<&str>, b: &PageBorders, part: &str) -> Result<String, DocxError> {
+    let offset = match b.offset_from {
+        PageBorderOffset::Page => "page",
+        PageBorderOffset::Text => "text",
+    };
+    let display = match b.display {
+        PageBorderDisplay::AllPages => "allPages",
+        PageBorderDisplay::FirstPage => "firstPage",
+        PageBorderDisplay::NotFirstPage => "notFirstPage",
+    };
+    let z = match b.z_order {
+        PageBorderZOrder::Front => "front",
+        PageBorderZOrder::Back => "back",
+    };
+    let borders = patch_element(
+        raw,
+        "pgBorders",
+        &[
+            ("offsetFrom", Some(offset.into())),
+            ("display", Some(display.into())),
+            ("zOrder", Some(z.into())),
+        ],
+    )?;
+    let kids = children(&borders, part)?;
+    let mut sets = Vec::new();
+    let attributes_only = b.sides().iter().all(|(_, side)| side.is_none());
+    for (name, side) in b.sides() {
+        let old = kids
+            .iter()
+            .find(|k| k.name == name)
+            .map(|k| &borders[k.range.clone()]);
+        let mut changes = Vec::new();
+        if let Some(spec) = side {
+            changes.push(("val", Some(spec.style.clone())));
+            changes.push(("sz", spec.size_eighths_pt.map(|s| s.to_string())));
+            changes.push(("color", spec.color.as_deref().and_then(border_color)));
+        } else if !attributes_only || old.is_none() {
+            sets.push((name, String::new()));
+            continue;
+        }
+        if let Some(space) = b.space_pt {
+            changes.push(("space", Some(space.to_string())));
+        }
+        sets.push((name, patch_element(old, name, &changes)?));
+    }
+    Ok(splice_props_container(
+        Some(&borders),
+        "w:pgBorders",
+        &["top", "left", "bottom", "right"],
+        &sets,
+    ))
+}
+
+pub(crate) fn set_decorations(
+    batch: &mut Batch<'_>,
+    xml: &str,
+    section_index: Option<usize>,
+    borders: &PropChange<PageBorders>,
+    background: &PropChange<String>,
+    align: &PropChange<PageVerticalAlign>,
+    numbering: &PropChange<LineNumbering>,
+) -> Result<String, DocxError> {
+    let part = batch.main;
+    let mut edits = Vec::new();
+    let root = children(xml, part)?;
+    let body = root
+        .iter()
+        .find(|k| k.ns == Ns::W && k.name == "body")
+        .ok_or_else(|| xml_err(part, "missing body"))?;
+    if section_index.is_some() || !borders.is_keep() || !align.is_keep() || !numbering.is_keep() {
+        let empty = xml[body.range.clone()].ends_with("/>");
+        let (range, raw) = if empty {
+            if section_index.unwrap_or(0) != 0 {
+                return invalid("an empty body has only section 0".into());
+            }
+            (body.range.end - 2..body.range.end, None)
+        } else {
+            let spans = find_section_spans(xml, part)?;
+            let span = resolve_target_section(&spans, section_index)?;
+            (span.range(), span.raw(xml))
+        };
+        let source = raw.unwrap_or("<w:sectPr/>");
+        let kids = children(source, part)?;
+        let old = |name: &str| {
+            kids.iter()
+                .find(|k| k.name == name)
+                .map(|k| &source[k.range.clone()])
+        };
+        let mut sets = Vec::new();
+        match borders {
+            PropChange::Set(b) => sets.push(("pgBorders", border_xml(old("pgBorders"), b, part)?)),
+            PropChange::Clear => sets.push(("pgBorders", String::new())),
+            PropChange::Keep => {}
+        }
+        match align {
+            PropChange::Set(v) => {
+                let val = match v {
+                    PageVerticalAlign::Top => "top",
+                    PageVerticalAlign::Center => "center",
+                    PageVerticalAlign::Both => "both",
+                    PageVerticalAlign::Bottom => "bottom",
+                };
+                sets.push((
+                    "vAlign",
+                    patch_element(old("vAlign"), "vAlign", &[("val", Some(val.into()))])?,
+                ));
+            }
+            PropChange::Clear => sets.push(("vAlign", String::new())),
+            PropChange::Keep => {}
+        }
+        match numbering {
+            PropChange::Set(n) => {
+                let restart = n.restart.map(|r| match r {
+                    LineNumberRestart::NewPage => "newPage",
+                    LineNumberRestart::NewSection => "newSection",
+                    LineNumberRestart::Continuous => "continuous",
+                });
+                let changes = [
+                    ("countBy", n.count_by.map(|v| v.to_string())),
+                    ("start", n.start.map(|v| (v - 1).to_string())),
+                    ("distance", n.distance_twips.map(|v| v.to_string())),
+                    ("restart", restart.map(str::to_string)),
+                ];
+                sets.push((
+                    "lnNumType",
+                    patch_element(old("lnNumType"), "lnNumType", &changes)?,
+                ));
+            }
+            PropChange::Clear => sets.push(("lnNumType", String::new())),
+            PropChange::Keep => {}
+        }
+        sets.retain(|(name, change)| !change.is_empty() || old(name).is_some());
+        if !sets.is_empty() {
+            let sect = splice_props_container(raw, "w:sectPr", SECT_ORDER, &sets);
+            let sect = if empty {
+                format!(">{sect}</w:body>")
+            } else {
+                sect
+            };
+            edits.push((range, sect));
+        }
+    }
+    if !background.is_keep() {
+        let bg = root
+            .iter()
+            .find(|k| k.ns == Ns::W && k.name == "background");
+        if let PropChange::Set(color) = background {
+            let at = body.range.start;
+            let range = bg.map_or(at..at, |k| k.range.clone());
+            let new = patch_element(
+                bg.map(|k| &xml[k.range.clone()]),
+                "background",
+                &[
+                    ("color", hex_color(color)),
+                    ("themeColor", None),
+                    ("themeTint", None),
+                    ("themeShade", None),
+                ],
+            )?;
+            edits.push((range, new));
+            display_background(batch, true)?;
+        } else {
+            if let Some(k) = bg {
+                crate::orphan_gc::record_span(batch, xml, &k.range)?;
+                edits.push((k.range.clone(), String::new()));
+            }
+            display_background(batch, false)?;
+        }
+    }
+    Ok(splice(xml, edits))
+}
+
+fn display_background(batch: &mut Batch<'_>, enable: bool) -> Result<(), DocxError> {
+    let mut settings = if enable {
+        batch.ensure_settings_part()?
+    } else {
+        let rels = batch.main_rels()?;
+        let part = match rels.iter().find(|r| r.rel_type.ends_with("/settings")) {
+            Some(rel) => bitefoundry_opc::resolve_rel_target(batch.main, &rel.target)?,
+            None => format!("{}settings.xml", batch.main_dir()),
+        };
+        if !batch.has_part_pending(&part) {
+            return Ok(());
+        }
+        headers_footers::read_staged_xml(batch, &part)?
+    };
+    let tag = "displayBackgroundShape";
+    let kids = children(&settings.xml, &settings.part)?;
+    let old = kids.iter().find(|k| k.name == tag);
+    if let Some(k) = old {
+        if enable && on(k.attr("val")) {
+            return Ok(());
+        }
+    } else if !enable {
+        return Ok(());
+    }
+    let new = if enable {
+        patch_element(
+            old.map(|k| &settings.xml[k.range.clone()]),
+            tag,
+            &[("val", None)],
+        )?
+    } else {
+        String::new()
+    };
+    if let Some(at) = settings.xml.trim_end().strip_suffix("/>").map(str::len) {
+        settings
+            .xml
+            .replace_range(at..at + 2, &format!(">{new}</w:settings>"));
+    } else {
+        settings.xml = splice_props_container(
+            Some(&settings.xml),
+            "w:settings",
+            SETTINGS_ORDER,
+            &[(tag, new)],
+        );
+    }
+    settings.save(batch);
+    Ok(())
 }

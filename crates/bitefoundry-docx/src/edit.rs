@@ -142,35 +142,69 @@ pub(crate) fn check_chars(text: &str) -> Result<(), DocxError> {
 }
 
 fn is_story_edit_allowed(edit: &DocEdit) -> bool {
-    matches!(
-        edit,
+    match edit {
         DocEdit::SetParagraph { .. }
-            | DocEdit::SetParagraphProps { .. }
-            | DocEdit::SetParagraphStyle { .. }
-            | DocEdit::SetParagraphList { .. }
-            | DocEdit::InsertParagraphAfter { .. }
-            | DocEdit::DeleteParagraph { .. }
-            | DocEdit::InsertTable { .. }
-            | DocEdit::DeleteTable { .. }
-            | DocEdit::TableAddRow { .. }
-            | DocEdit::TableDeleteRow { .. }
-            | DocEdit::TableAddCol { .. }
-            | DocEdit::TableDeleteCol { .. }
-            | DocEdit::TableStyleCell { .. }
-            | DocEdit::TableMergeCells { .. }
-            | DocEdit::TableSplitCell { .. }
-            | DocEdit::SetTableLayout { .. }
-            | DocEdit::SetTableRowProps { .. }
-            | DocEdit::SetTableProps { .. }
-            | DocEdit::InsertImage { .. }
-            | DocEdit::InsertInlineImage { .. }
-            | DocEdit::ReplaceImage { .. }
-            | DocEdit::DeleteImage { .. }
-            | DocEdit::ResizeImage { .. }
-            | DocEdit::AddBookmark { .. }
-            | DocEdit::DeleteBookmark { .. }
-            | DocEdit::InsertField { .. }
-    )
+        | DocEdit::SetParagraphProps { .. }
+        | DocEdit::SetParagraphStyle { .. }
+        | DocEdit::SetParagraphList { .. }
+        | DocEdit::InsertParagraphAfter { .. }
+        | DocEdit::DeleteParagraph { .. }
+        | DocEdit::InsertTable { .. }
+        | DocEdit::DeleteTable { .. }
+        | DocEdit::TableAddRow { .. }
+        | DocEdit::TableDeleteRow { .. }
+        | DocEdit::TableAddCol { .. }
+        | DocEdit::TableDeleteCol { .. }
+        | DocEdit::TableStyleCell { .. }
+        | DocEdit::TableMergeCells { .. }
+        | DocEdit::TableSplitCell { .. }
+        | DocEdit::SetTableLayout { .. }
+        | DocEdit::SetTableRowProps { .. }
+        | DocEdit::SetTableProps { .. }
+        | DocEdit::InsertImage { .. }
+        | DocEdit::InsertInlineImage { .. }
+        | DocEdit::ReplaceImage { .. }
+        | DocEdit::DeleteImage { .. }
+        | DocEdit::ResizeImage { .. }
+        | DocEdit::AddBookmark { .. }
+        | DocEdit::DeleteBookmark { .. }
+        | DocEdit::InsertField { .. } => true,
+        DocEdit::EditHeaderFooter { .. }
+        | DocEdit::EditNoteStory { .. }
+        | DocEdit::AcceptRevision { .. }
+        | DocEdit::RejectRevision { .. }
+        | DocEdit::AcceptAllRevisions
+        | DocEdit::RejectAllRevisions
+        | DocEdit::AddComment { .. }
+        | DocEdit::ReplyComment { .. }
+        | DocEdit::ResolveComment { .. }
+        | DocEdit::DeleteComment { .. }
+        | DocEdit::EditComment { .. }
+        | DocEdit::SetCoreProperties(..)
+        | DocEdit::SetTrackRevisions { .. }
+        | DocEdit::SetDocumentProtection { .. }
+        | DocEdit::InsertSectionBreak { .. }
+        | DocEdit::DeleteSectionBreak { .. }
+        | DocEdit::SetPageDecorations { .. }
+        | DocEdit::SetPageSetup { .. }
+        | DocEdit::SetHeaderFooter { .. }
+        | DocEdit::AddNote { .. }
+        | DocEdit::EditNote { .. }
+        | DocEdit::DeleteNote { .. }
+        | DocEdit::SetSdtValue { .. }
+        | DocEdit::SetWatermark { .. }
+        | DocEdit::SetSectionColumns { .. }
+        | DocEdit::SetTextboxText { .. }
+        | DocEdit::InsertTextbox { .. }
+        | DocEdit::DeleteTextbox { .. }
+        | DocEdit::InsertEquation { .. }
+        | DocEdit::SetEquation { .. }
+        | DocEdit::DeleteEquation { .. }
+        | DocEdit::InsertToc { .. }
+        | DocEdit::InsertSdt { .. }
+        | DocEdit::UpsertStyle { .. }
+        | DocEdit::SetDocDefaults { .. } => false,
+    }
 }
 
 fn validate(edit: &DocEdit) -> Result<(), DocxError> {
@@ -349,6 +383,25 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
                 ));
             }
             return Ok(());
+        }
+        DocEdit::InsertSectionBreak { after_path, .. } => {
+            if !matches!(DocTarget::parse(after_path)?, DocTarget::Paragraph(_)) {
+                return invalid("a section break needs a top-level /body/p[N]".into());
+            }
+            return Ok(());
+        }
+        DocEdit::DeleteSectionBreak { .. } => return Ok(()),
+        DocEdit::SetPageDecorations {
+            page_borders,
+            page_background,
+            line_numbering,
+            ..
+        } => {
+            return crate::page_setup::validate_decorations(
+                page_borders,
+                page_background,
+                line_numbering,
+            );
         }
         DocEdit::SetPageSetup {
             width_twips,
@@ -3143,6 +3196,28 @@ impl Batch<'_> {
                     resize_drawing_xml(&xml[drawing.clone()], &self.part, *width_emu, *height_emu)?;
                 Ok(splice(xml, vec![(drawing.clone(), patched)]))
             }
+            DocEdit::InsertSectionBreak {
+                after_path,
+                break_type,
+            } => crate::page_setup::insert_break(self, xml, after_path, *break_type),
+            DocEdit::DeleteSectionBreak { section_index } => {
+                crate::page_setup::delete_break(self, xml, *section_index)
+            }
+            DocEdit::SetPageDecorations {
+                section_index,
+                page_borders,
+                page_background,
+                vertical_align,
+                line_numbering,
+            } => crate::page_setup::set_decorations(
+                self,
+                xml,
+                *section_index,
+                page_borders,
+                page_background,
+                vertical_align,
+                line_numbering,
+            ),
             DocEdit::SetPageSetup {
                 section_index,
                 width_twips,

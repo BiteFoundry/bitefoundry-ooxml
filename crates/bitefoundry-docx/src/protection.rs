@@ -185,6 +185,7 @@ fn classify(edit: &DocEdit) -> (Access, bool) {
         | DocEdit::SetTableLayout { .. }
         | DocEdit::SetTableRowProps { .. }
         | DocEdit::SetTableProps { .. }
+        | DocEdit::SetPageDecorations { .. }
         | DocEdit::SetPageSetup { .. }
         | DocEdit::SetSectionColumns { .. }
         | DocEdit::UpsertStyle { .. }
@@ -221,6 +222,8 @@ fn classify(edit: &DocEdit) -> (Access, bool) {
         DocEdit::AddBookmark { .. }
         | DocEdit::DeleteBookmark { .. }
         | DocEdit::InsertField { .. }
+        | DocEdit::InsertSectionBreak { .. }
+        | DocEdit::DeleteSectionBreak { .. }
         | DocEdit::InsertTable { .. }
         | DocEdit::TableAddCol { .. }
         | DocEdit::TableDeleteCol { .. }

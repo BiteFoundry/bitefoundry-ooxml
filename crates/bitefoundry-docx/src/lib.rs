@@ -58,15 +58,16 @@ pub use types::{
     DiffKind, DocDefaults, DocDiff, DocEdit, DocOutline, DocStats, DocTarget, DocumentProtection,
     DocxError, EditOptions, EditOutcome, FillChange, FillOutcome, FloatingAnchor, FloatingWrap,
     GetContent, HeaderFooterAction, HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot,
-    HeadingItem, InlineSegment, ListKind, ListMarker, ListSpec, MathEquation, MathNode, NoteItem,
-    NoteKind, PageFieldKind, PageMargins, PageNumberStyle, ParagraphAlign, ParagraphBorders,
-    ParagraphData, ParagraphIndent, ParagraphSpacing, PropChange, ProtectionKind, RevisionItem,
-    RevisionKind, RowFormat, RowHeight, RowHeightRule, SdtControl, SdtInsertKind, SdtKind, SdtLock,
-    SdtOption, SdtValue, SectionBreakType, SectionColumns, SectionSetup, StoryRoot, StoryTarget,
-    StyleParaProps, StyleSummary, StyledRunInput, SymbolItem, TabAlign, TabLeader, TabStop,
-    TableCellData, TableCellResolvedStyle, TableCellStep, TableData, TableFormat, TableLook,
-    TableRowData, TableWidth, TextDirection, TextboxBranch, TextboxItem, VMerge, VertAlign,
-    WatermarkAction, WatermarkSpec, WrapSide,
+    HeadingItem, InlineSegment, LineNumberRestart, LineNumbering, ListKind, ListMarker, ListSpec,
+    MathEquation, MathNode, NoteItem, NoteKind, PageBorderDisplay, PageBorderOffset,
+    PageBorderZOrder, PageBorders, PageFieldKind, PageMargins, PageNumberStyle, PageVerticalAlign,
+    ParagraphAlign, ParagraphBorders, ParagraphData, ParagraphIndent, ParagraphSpacing, PropChange,
+    ProtectionKind, RevisionItem, RevisionKind, RowFormat, RowHeight, RowHeightRule, SdtControl,
+    SdtInsertKind, SdtKind, SdtLock, SdtOption, SdtValue, SectionBreakType, SectionColumns,
+    SectionSetup, StoryRoot, StoryTarget, StyleParaProps, StyleSummary, StyledRunInput, SymbolItem,
+    TabAlign, TabLeader, TabStop, TableCellData, TableCellResolvedStyle, TableCellStep, TableData,
+    TableFormat, TableLook, TableRowData, TableWidth, TextDirection, TextboxBranch, TextboxItem,
+    VMerge, VertAlign, WatermarkAction, WatermarkSpec, WrapSide,
 };
 
 use bitefoundry_opc::OpcPackage;
@@ -82,6 +83,7 @@ pub struct DocxDocument {
     pub(crate) blocks: Vec<BodyBlock>,
     pub(crate) revisions: Vec<RevisionItem>,
     pub(crate) comments: Vec<CommentItem>,
+    pub(crate) page_background: Option<String>,
     pub(crate) sections: Vec<SectionSetup>,
     pub(crate) even_and_odd_headers: bool,
     pub(crate) default_tab_stop: u32,
@@ -191,6 +193,11 @@ impl DocxDocument {
     /// Document sections in document order (always at least one section).
     pub fn sections(&self) -> &[SectionSetup] {
         &self.sections
+    }
+
+    /// The document's explicit page background color, excluding automatic color.
+    pub fn page_background(&self) -> Option<&str> {
+        self.page_background.as_deref()
     }
 
     /// Effective page setup of the final document section.
