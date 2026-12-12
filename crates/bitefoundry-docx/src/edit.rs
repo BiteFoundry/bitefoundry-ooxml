@@ -163,6 +163,8 @@ fn is_story_edit_allowed(edit: &DocEdit) -> bool {
             | DocEdit::SetTableRowProps { .. }
             | DocEdit::SetTableProps { .. }
             | DocEdit::InsertImage { .. }
+            | DocEdit::InsertInlineImage { .. }
+            | DocEdit::ReplaceImage { .. }
             | DocEdit::DeleteImage { .. }
             | DocEdit::ResizeImage { .. }
             | DocEdit::AddBookmark { .. }
@@ -289,7 +291,9 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
             }
             return Ok(());
         }
-        DocEdit::InsertImage { alt_name, .. } => {
+        DocEdit::InsertImage { alt_name, .. }
+        | DocEdit::InsertInlineImage { alt_name, .. }
+        | DocEdit::ReplaceImage { alt_name, .. } => {
             return check_chars(alt_name.as_deref().unwrap_or(""));
         }
         DocEdit::AddBookmark { name, .. } => {
@@ -373,6 +377,36 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
             }
             return Ok(());
         }
+        DocEdit::InsertTextbox {
+            width_emu,
+            height_emu,
+            x_emu,
+            y_emu,
+            paragraphs,
+            wrap,
+            fill_color,
+            border_color,
+            ..
+        } => {
+            if ![width_emu, height_emu]
+                .into_iter()
+                .all(|n| (1..=27_273_042_316_900).contains(n))
+            {
+                return invalid("text box dimensions must be 1..=27273042316900 EMU".into());
+            }
+            if i32::try_from(*x_emu).is_err() || i32::try_from(*y_emu).is_err() {
+                return invalid("text box offsets must fit a signed 32-bit EMU value".into());
+            }
+            if let crate::FloatingWrap::Other(name) = wrap {
+                return invalid(format!("unsupported text box wrap {name:?}"));
+            }
+            for color in [fill_color, border_color].into_iter().flatten() {
+                if hex_color(color).is_none() {
+                    return invalid(format!("text box color {color:?} is not 6 hex digits"));
+                }
+            }
+            return paragraphs.iter().try_for_each(|p| check_chars(p));
+        }
         DocEdit::SetTextboxText { paragraphs, .. } => {
             return paragraphs.iter().try_for_each(|p| check_chars(p));
         }
@@ -447,6 +481,8 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
         | DocEdit::TableAddCol { .. }
         | DocEdit::TableDeleteCol { .. }
         | DocEdit::DeleteImage { .. }
+        | DocEdit::DeleteTextbox { .. }
+        | DocEdit::DeleteEquation { .. }
         | DocEdit::TableStyleCell { .. }
         | DocEdit::TableMergeCells { .. }
         | DocEdit::TableSplitCell { .. }
@@ -684,6 +720,23 @@ pub(crate) struct Block {
 }
 
 impl Block {
+    /// Append to a paragraph, expanding an empty tag when needed.
+    pub(crate) fn append(&self, xml: &str, content: String) -> (Range<usize>, String) {
+        let raw = &xml[self.span.clone()];
+        match raw.rfind("</") {
+            Some(close) => {
+                let at = self.span.start + close;
+                (at..at, content)
+            }
+            // <w:p/>
+            None => {
+                let open = raw.trim_end_matches("/>").trim_end();
+                let name = open[1..].split_whitespace().next().unwrap_or("w:p");
+                (self.span.clone(), format!("{open}>{content}</{name}>"))
+            }
+        }
+    }
+
     pub(crate) fn parent(&self) -> &str {
         self.path.rsplit_once('/').map_or("", |(parent, _)| parent)
     }
@@ -2847,20 +2900,71 @@ impl Batch<'_> {
                 height_emu,
                 alt_name,
             } => {
-                let ext = extension.trim_start_matches('.').to_ascii_lowercase();
-                let (w_px, h_px, mime) = image_size(image_bytes, &ext)?;
-                let (cx, cy) = image_extent(w_px, h_px, *width_emu, *height_emu)?;
                 let found = scan(xml, &self.part, self.root, None)?;
                 let insert = self.insertion(xml, &found, after_path, true)?;
-                let id = self.alloc_docpr_id()?;
-                let (n, rel_id) = self.add_media(image_bytes, &ext, mime)?;
-                let default = format!("image{n}");
-                let name = escape(alt_name.as_deref().unwrap_or(&default));
-                let picture = format!(
-                    r#"<w:p><w:r><w:drawing><wp:inline xmlns:wp="{DML}/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="{id}" name="{name}" descr="{name}"/><a:graphic xmlns:a="{DML}/main"><a:graphicData uri="{DML}/picture"><pic:pic xmlns:pic="{DML}/picture"><pic:nvPicPr><pic:cNvPr id="0" name="{name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip xmlns:r="{REL}" r:embed="{rel_id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#
-                );
+                let run = self.image_run(
+                    image_bytes,
+                    extension,
+                    *width_emu,
+                    *height_emu,
+                    alt_name.as_deref(),
+                )?;
                 self.outcome.created_paths.push(insert.created_path.clone());
-                Ok(insert.splice(xml, picture))
+                Ok(insert.splice(xml, format!("<w:p>{run}</w:p>")))
+            }
+            DocEdit::InsertInlineImage {
+                path,
+                at_char,
+                image_bytes,
+                extension,
+                width_emu,
+                height_emu,
+                alt_name,
+            } => {
+                let found = scan(xml, &self.part, self.root, None)?;
+                let block = &found.blocks[found.index(&canonical(path)?)?];
+                if !block.para {
+                    return invalid(format!("{path} is not a paragraph"));
+                }
+                crate::sdt::guard_block_edit(xml, &self.part, self.root, &block.path, &block.span)?;
+                let run = self.image_run(
+                    image_bytes,
+                    extension,
+                    *width_emu,
+                    *height_emu,
+                    alt_name.as_deref(),
+                )?;
+                let edits = crate::comments::splice_at_char_outside_fields(
+                    xml,
+                    &self.part,
+                    &block.path,
+                    &block.span,
+                    block.fld.0,
+                    *at_char,
+                    &run,
+                    self.byte_offset(0),
+                )?;
+                Ok(splice(xml, edits))
+            }
+            DocEdit::ReplaceImage {
+                path,
+                drawing_index,
+                image_bytes,
+                extension,
+                alt_name,
+            } => {
+                let path = canonical(path)?;
+                let found = scan(xml, &self.part, self.root, Some(&path))?;
+                let block = &found.blocks[found.index(&path)?];
+                crate::sdt::guard_block_edit(xml, &self.part, self.root, &path, &block.span)?;
+                let para = found.para.ok_or(DocxError::TargetNotFound(path.clone()))?;
+                let Some(drawing) = para.drawings.get(*drawing_index) else {
+                    return invalid(format!(
+                        "{path}: drawing {drawing_index} of {} does not exist",
+                        para.drawings.len()
+                    ));
+                };
+                self.replace_image(xml, drawing, image_bytes, extension, alt_name.as_deref())
             }
             DocEdit::DeleteImage {
                 path,
@@ -3110,6 +3214,13 @@ impl Batch<'_> {
                 section_index,
                 columns,
             } => crate::page_setup::apply_set_section_columns(self, xml, *section_index, columns),
+            DocEdit::InsertTextbox { .. } => crate::floating::apply_insert_textbox(self, xml, edit),
+            DocEdit::DeleteTextbox { target } => {
+                crate::floating::apply_delete_textbox(self, xml, target)
+            }
+            DocEdit::DeleteEquation { target } => {
+                crate::math::apply_delete_equation(self, xml, target)
+            }
             DocEdit::SetTextboxText { target, paragraphs } => {
                 crate::floating::apply_set_textbox_text(self, xml, target, paragraphs)
             }
@@ -3259,6 +3370,94 @@ impl Batch<'_> {
         let span = found.blocks[i].span.clone();
         crate::orphan_gc::record_span(self, xml, &span)?;
         Ok(splice(xml, vec![(span, filler.to_string())]))
+    }
+
+    fn image_run(
+        &mut self,
+        bytes: &[u8],
+        extension: &str,
+        width: Option<u64>,
+        height: Option<u64>,
+        alt_name: Option<&str>,
+    ) -> Result<String, DocxError> {
+        let ext = extension.trim_start_matches('.').to_ascii_lowercase();
+        let (w, h, mime) = image_size(bytes, &ext)?;
+        let (cx, cy) = image_extent(w, h, width, height)?;
+        let id = self.alloc_docpr_id()?;
+        let (n, rel_id) = self.add_media(bytes, &ext, mime)?;
+        let default = format!("image{n}");
+        let drawing = inline_drawing_xml(id, &rel_id, cx, cy, alt_name.unwrap_or(&default));
+        Ok(format!("<w:r>{drawing}</w:r>"))
+    }
+
+    fn replace_image(
+        &mut self,
+        xml: &str,
+        drawing: &Range<usize>,
+        bytes: &[u8],
+        extension: &str,
+        alt_name: Option<&str>,
+    ) -> Result<String, DocxError> {
+        use quick_xml::name::{Namespace, ResolveResult::Bound};
+
+        // Read from the story root to inherit all namespace bindings at the drawing.
+        // Raw attribute values from this slice reader borrow their exact bytes from xml.
+        let mut reader = xml_reader(xml);
+        let mut edits = Vec::new();
+        let mut alt = alt_name.map(escape);
+        while (reader.buffer_position() as usize) < drawing.end {
+            let start = reader.buffer_position() as usize;
+            let (ns, event) = reader
+                .read_resolved_event()
+                .map_err(|e| xml_err(&self.part, e))?;
+            let (Event::Start(e) | Event::Empty(e)) = event else {
+                continue;
+            };
+            if start < drawing.start {
+                continue;
+            }
+            let local = e.local_name();
+            let Bound(Namespace(uri)) = ns else { continue };
+            if uri == WP && local.as_ref() == "docPr" {
+                if let Some(name) = alt.take() {
+                    let mut missing = String::new();
+                    for key in ["name", "descr"] {
+                        if let Some(a) = e.attributes().flatten().find(|a| a.key.as_ref() == key) {
+                            edits.push((
+                                xml.substr_range(&a.value).unwrap().into(),
+                                name.to_string(),
+                            ));
+                        } else {
+                            missing.push_str(&format!(r#" {key}="{name}""#));
+                        }
+                    }
+                    if !missing.is_empty() {
+                        let at = start + 1 + e.name().as_ref().len();
+                        edits.push((at..at, missing));
+                    }
+                }
+            } else if uri == DRAWING_MAIN && local.as_ref() == "blip" {
+                for a in e.attributes().flatten() {
+                    let (ns, key) = reader.resolver().resolve_attribute(a.key);
+                    if ns != Bound(Namespace(REL)) || key.as_ref() != "embed" {
+                        continue;
+                    }
+                    let old = a
+                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        .map_err(|e| xml_err(&self.part, e))?;
+                    let ext = extension.trim_start_matches('.').to_ascii_lowercase();
+                    let (_, _, mime) = image_size(bytes, &ext)?;
+                    self.detached.push(crate::orphan_gc::DetachedCandidate {
+                        source_part: self.part.clone(),
+                        rel_id: old.into_owned(),
+                    });
+                    let (_, rel_id) = self.add_media(bytes, &ext, mime)?;
+                    edits.push((xml.substr_range(&a.value).unwrap().into(), rel_id));
+                    return Ok(splice(xml, edits));
+                }
+            }
+        }
+        invalid("drawing contains no embedded image".into())
     }
 
     /// Queues the image part with its relationship and content type; returns the `N` of
@@ -3746,6 +3945,16 @@ const RELS_TYPE: &str = "application/vnd.openxmlformats-package.relationships+xm
 const EMPTY_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#;
 pub(crate) const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const DML: &str = "http://schemas.openxmlformats.org/drawingml/2006";
+pub(crate) const WP: &str =
+    "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
+pub(crate) const DRAWING_MAIN: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+
+fn inline_drawing_xml(id: u64, rel_id: &str, cx: u64, cy: u64, name: &str) -> String {
+    let name = escape(name);
+    format!(
+        r#"<w:drawing><wp:inline xmlns:wp="{WP}" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="{id}" name="{name}" descr="{name}"/><a:graphic xmlns:a="{DRAWING_MAIN}"><a:graphicData uri="{DML}/picture"><pic:pic xmlns:pic="{DML}/picture"><pic:nvPicPr><pic:cNvPr id="0" name="{name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip xmlns:r="{REL}" r:embed="{rel_id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>"#
+    )
+}
 
 /// A BOM-preserving staged XML part (e.g. `word/settings.xml`) edited through [`Batch`].
 pub(crate) struct StagedXml {
@@ -3924,6 +4133,12 @@ fn image_size(bytes: &[u8], ext: &str) -> Result<(u32, u32, &'static str), DocxE
     let le32 = |i: usize| at(i..i + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     let wrong = || bad("the bytes are not in this format");
     let (width, height, mime) = match ext {
+        "gif" => {
+            if !matches!(at(0..6)?, b"GIF87a" | b"GIF89a") {
+                return Err(wrong());
+            }
+            (le16(6)?, le16(8)?, "image/gif")
+        }
         "png" => {
             if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
                 return Err(wrong());
@@ -4002,7 +4217,7 @@ fn image_size(bytes: &[u8], ext: &str) -> Result<(u32, u32, &'static str), DocxE
         }
         _ => {
             return Err(DocxError::InvalidImage(format!(
-                "extension {ext:?} is not png, jpg, jpeg, bmp or webp"
+                "extension {ext:?} is not png, jpg, jpeg, gif, bmp or webp"
             )))
         }
     };
