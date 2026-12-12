@@ -1611,6 +1611,15 @@ pub struct ChartSeries {
     pub values: Vec<String>,
 }
 
+/// Data for one existing series in plot order. An omitted name preserves the current one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ChartSeriesInput {
+    pub name: Option<String>,
+    /// Cached values (Y coordinates for scatter charts). Empty strings leave gaps.
+    pub values: Vec<String>,
+}
+
 /// Footnote vs endnote kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -2809,13 +2818,50 @@ pub enum DocEdit {
         y_emu: i64,
         #[cfg_attr(feature = "serde", serde(default))]
         wrap: FloatingWrap,
-        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
         fill_color: Option<String>,
-        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
         border_color: Option<String>,
     },
     /// Removes the addressed text box, including its paired VML shape if present.
     DeleteTextbox {
+        target: String,
+    },
+    /// Updates the chart at [`ChartSummary::target`]. Categories and series replace the
+    /// displayed caches, keeping formulas and the number of series. Word's Edit Data can
+    /// refresh these from the original workbook unless you also supply a matching XLSX.
+    /// `embedded_xlsx_bytes` replaces the entire embedded workbook independently of the caches.
+    UpdateChart {
+        target: String,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        title: Option<String>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        categories: Option<Vec<String>>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        series: Option<Vec<ChartSeriesInput>>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        embedded_xlsx_bytes: Option<Vec<u8>>,
+    },
+    /// Removes the drawing at [`ChartSummary::target`] and its unshared chart parts.
+    DeleteChart {
         target: String,
     },
     /// Adds an equation, written in the LaTeX subset of [`crate::math`], at the end of the

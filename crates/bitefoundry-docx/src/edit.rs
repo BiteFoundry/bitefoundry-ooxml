@@ -197,6 +197,8 @@ fn is_story_edit_allowed(edit: &DocEdit) -> bool {
         | DocEdit::SetTextboxText { .. }
         | DocEdit::InsertTextbox { .. }
         | DocEdit::DeleteTextbox { .. }
+        | DocEdit::UpdateChart { .. }
+        | DocEdit::DeleteChart { .. }
         | DocEdit::InsertEquation { .. }
         | DocEdit::SetEquation { .. }
         | DocEdit::DeleteEquation { .. }
@@ -463,6 +465,23 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
         DocEdit::SetTextboxText { paragraphs, .. } => {
             return paragraphs.iter().try_for_each(|p| check_chars(p));
         }
+        DocEdit::UpdateChart {
+            title,
+            categories,
+            series,
+            ..
+        } => {
+            let data = series
+                .iter()
+                .flatten()
+                .flat_map(|s| s.name.iter().chain(&s.values));
+            return title
+                .iter()
+                .chain(categories.iter().flatten())
+                .chain(data)
+                .try_for_each(|v| check_chars(v));
+        }
+        DocEdit::DeleteChart { .. } => return Ok(()),
         DocEdit::InsertEquation { latex, .. } | DocEdit::SetEquation { latex, .. } => {
             check_chars(latex)?;
             return crate::math::parse_latex(latex).map(|_| ());
@@ -3299,6 +3318,22 @@ impl Batch<'_> {
             DocEdit::SetTextboxText { target, paragraphs } => {
                 crate::floating::apply_set_textbox_text(self, xml, target, paragraphs)
             }
+            DocEdit::UpdateChart {
+                target,
+                title,
+                categories,
+                series,
+                embedded_xlsx_bytes,
+            } => crate::charts::apply_update_chart(
+                self,
+                xml,
+                target,
+                title.as_deref(),
+                categories.as_deref(),
+                series.as_deref(),
+                embedded_xlsx_bytes.as_deref(),
+            ),
+            DocEdit::DeleteChart { target } => crate::charts::apply_delete_chart(self, xml, target),
             DocEdit::InsertEquation {
                 path,
                 latex,
