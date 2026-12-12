@@ -165,6 +165,9 @@ fn is_story_edit_allowed(edit: &DocEdit) -> bool {
             | DocEdit::InsertImage { .. }
             | DocEdit::DeleteImage { .. }
             | DocEdit::ResizeImage { .. }
+            | DocEdit::AddBookmark { .. }
+            | DocEdit::DeleteBookmark { .. }
+            | DocEdit::InsertField { .. }
     )
 }
 
@@ -288,6 +291,31 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
         }
         DocEdit::InsertImage { alt_name, .. } => {
             return check_chars(alt_name.as_deref().unwrap_or(""));
+        }
+        DocEdit::AddBookmark { name, .. } => {
+            check_chars(name)?;
+            if name.is_empty()
+                || name.chars().count() > 40
+                || name.contains(char::is_whitespace)
+                || name.as_bytes()[0].is_ascii_digit()
+            {
+                return invalid(
+                    "a bookmark name needs 1 to 40 characters, no whitespace and no leading ASCII digit".into(),
+                );
+            }
+            return Ok(());
+        }
+        DocEdit::DeleteBookmark { .. } => return Ok(()),
+        DocEdit::InsertField {
+            instruction,
+            cached_result,
+            ..
+        } => {
+            if instruction.trim().is_empty() {
+                return invalid("a field needs a non-empty instruction".into());
+            }
+            check_chars(instruction)?;
+            return cached_result.iter().try_for_each(|s| check_chars(s));
         }
         DocEdit::AddComment { text, .. }
         | DocEdit::ReplyComment { text, .. }
@@ -2923,6 +2951,35 @@ impl Batch<'_> {
                 }
                 Ok(out)
             }
+            DocEdit::AddBookmark {
+                name,
+                start_path,
+                start_char,
+                end_path,
+                end_char,
+            } => crate::fields::add_bookmark(
+                self,
+                xml,
+                name,
+                start_path,
+                *start_char,
+                end_path.as_deref(),
+                *end_char,
+            ),
+            DocEdit::DeleteBookmark { name } => crate::fields::delete_bookmark(self, xml, name),
+            DocEdit::InsertField {
+                path,
+                at_char,
+                instruction,
+                cached_result,
+            } => crate::fields::insert_field(
+                self,
+                xml,
+                path,
+                *at_char,
+                instruction,
+                cached_result.as_deref(),
+            ),
             DocEdit::AddComment {
                 start_path,
                 start_char,

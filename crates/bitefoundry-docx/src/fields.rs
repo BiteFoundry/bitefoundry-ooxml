@@ -6,9 +6,10 @@
 
 use crate::reader::{attr, decode_ref, next, xml_reader, Mark, Ns, Tracker};
 use crate::types::{DocxError, HeaderFooterKind, SectionSetup};
-use crate::DocxDocument;
-use bitefoundry_opc::{xml_escape_text, OpcPackage};
+use crate::{comments, edit, BookmarkItem, DocxDocument, EditOptions};
+use bitefoundry_opc::{xml_escape_text, OpcPackage, PackagePatch};
 use quick_xml::events::{BytesStart, Event};
+use std::borrow::Cow;
 use std::ops::Range;
 
 /// What a field instruction asks for.
@@ -227,6 +228,10 @@ pub(crate) struct SimpleSpan {
 }
 
 pub(crate) struct RawField {
+    locked: bool,
+    dirty: Option<Range<usize>>,
+    /// Replacing a whole result is safe only for plain runs.
+    plain_result: bool,
     /// byte offset the field starts at
     pub(crate) at: usize,
     pub(crate) kind: FieldKind,
@@ -247,6 +252,13 @@ pub(crate) struct RawField {
 }
 
 impl RawField {
+    pub(crate) fn is_contained(&self, scan: &StoryScan, patched: &[Range<usize>]) -> bool {
+        let span = self.span(scan);
+        patched
+            .iter()
+            .any(|p| p.start <= span.start && span.end <= p.end)
+    }
+
     pub(crate) fn span(&self, scan: &StoryScan) -> Range<usize> {
         match &self.simple {
             Some(s) => s.open.start..s.end,
@@ -255,19 +267,13 @@ impl RawField {
     }
 }
 
-pub(crate) struct Bookmark {
-    pub(crate) name: String,
-    pub(crate) id: String,
-    pub(crate) text: String,
-}
-
 #[derive(Default)]
 pub(crate) struct StoryScan {
     pub(crate) runs: Vec<RunSpan>,
     pub(crate) paras: Vec<ParaScan>,
     /// in document order, an outer field before the fields nested in it
     pub(crate) fields: Vec<RawField>,
-    pub(crate) bookmarks: Vec<Bookmark>,
+    pub(crate) bookmarks: Vec<BookmarkItem>,
 }
 
 #[derive(Clone, Copy)]
@@ -292,6 +298,7 @@ struct OpenField {
     complex: bool,
     in_result: bool,
     last_para: Option<usize>,
+    last_text_run: Option<usize>,
 }
 
 struct Walk<'x> {
@@ -363,6 +370,9 @@ pub(crate) fn scan_story(
         }
     }
     let mut scan = walk.scan;
+    for item in &mut scan.bookmarks {
+        item.text.truncate(item.text.trim_end_matches('\n').len());
+    }
     scan.fields.sort_by_key(|f| f.at);
     Ok(scan)
 }
@@ -382,6 +392,26 @@ impl Walk<'_> {
         let (parent, parent_kind) = self.elems.last().copied().unwrap_or((0, Kind::Other));
         let in_run = matches!(parent_kind, Kind::Run(_));
         let para = self.paras.last().copied();
+        // Check before opening a nested field, while its parent is still on top.
+        // Run properties are copied verbatim by result_edit.
+        if let Some(f) = self
+            .open
+            .last_mut()
+            .filter(|f| f.in_result && self.skip == 0)
+        {
+            match (ns, local) {
+                (Ns::W, "r" | "rPr") => {}
+                (Ns::W, "t" | "tab" | "br" | "cr") if in_run => {
+                    f.last_text_run = self.runs.last().copied();
+                    if f.raw.sep == f.last_text_run {
+                        f.raw.plain_result = false;
+                    }
+                }
+                (Ns::W, "fldChar")
+                    if f.complex && attr(e, "fldCharType").as_deref() == Some("end") => {}
+                _ => f.raw.plain_result = false,
+            }
+        }
         let kind = if self.skip > 0 {
             self.skip += 1;
             Kind::Skip
@@ -450,7 +480,7 @@ impl Walk<'_> {
                     self.mark("<w:fldChar>".to_string(), empty, in_run)
                 }
                 "fldSimple" => {
-                    let mut raw = RawField::new(span.start, para);
+                    let mut raw = RawField::new(self.xml, e, span.start, para);
                     raw.instr = attr(e, "instr").unwrap_or_default();
                     raw.simple = Some(SimpleSpan {
                         open: span.clone(),
@@ -463,6 +493,7 @@ impl Walk<'_> {
                         complex: false,
                         in_result: true,
                         last_para: None,
+                        last_text_run: None,
                     });
                     self.mark("<w:fldSimple>".to_string(), false, in_run);
                     Kind::Simple
@@ -473,7 +504,12 @@ impl Walk<'_> {
                 }
                 "bookmarkStart" => {
                     self.bookmarks.push(self.scan.bookmarks.len());
-                    self.scan.bookmarks.push(Bookmark {
+                    self.scan.bookmarks.push(BookmarkItem {
+                        story: self.part.to_string(),
+                        note_kind: None,
+                        note_id: None,
+                        start_path: para.map(|p| self.scan.paras[p].path.clone()),
+                        end_path: None,
                         name: attr(e, "name").unwrap_or_default(),
                         id: attr(e, "id").unwrap_or_default(),
                         text: String::new(),
@@ -482,8 +518,15 @@ impl Walk<'_> {
                 }
                 "bookmarkEnd" => {
                     let id = attr(e, "id").unwrap_or_default();
-                    let all = &self.scan.bookmarks;
-                    self.bookmarks.retain(|&b| all[b].id != id);
+                    if let Some(i) = self
+                        .bookmarks
+                        .iter()
+                        .position(|&b| self.scan.bookmarks[b].id == id)
+                    {
+                        let b = self.bookmarks.remove(i);
+                        self.scan.bookmarks[b].end_path =
+                            para.map(|p| self.scan.paras[p].path.clone());
+                    }
                     Kind::Other
                 }
                 "tab" | "br" | "cr" if in_run => {
@@ -577,13 +620,14 @@ impl Walk<'_> {
         let para = self.paras.last().copied();
         match attr(e, "fldCharType").as_deref() {
             Some("begin") => {
-                let mut raw = RawField::new(self.scan.runs[run].span.start, para);
+                let mut raw = RawField::new(self.xml, e, self.scan.runs[run].span.start, para);
                 (raw.begin, raw.end) = (run, run);
                 self.open.push(OpenField {
                     raw,
                     complex: true,
                     in_result: false,
                     last_para: None,
+                    last_text_run: None,
                 });
             }
             Some("separate") => {
@@ -596,6 +640,9 @@ impl Walk<'_> {
             Some("end") => {
                 if let Some(f) = self.open.pop_if(|f| f.complex) {
                     let mut raw = f.raw;
+                    if f.last_text_run == Some(run) {
+                        raw.plain_result = false;
+                    }
                     (raw.end, raw.end_para) = (run, para);
                     if raw.result_run == Some(run) {
                         raw.result_run = None;
@@ -675,8 +722,21 @@ impl Walk<'_> {
 }
 
 impl RawField {
-    fn new(at: usize, start_para: Option<usize>) -> Self {
+    fn new(xml: &str, e: &BytesStart, at: usize, start_para: Option<usize>) -> Self {
+        // The slice reader borrows both key and raw value from the original XML.
+        let dirty = e
+            .attributes()
+            .flatten()
+            .find(|a| a.key.as_ref() == "w:dirty")
+            .and_then(|a| {
+                let start = xml.substr_range(a.key.as_ref())?.start;
+                let end = xml.substr_range(&a.value)?.end + 1;
+                Some(xml[..start].trim_end().len()..end)
+            });
         RawField {
+            locked: matches!(attr(e, "fldLock").as_deref(), Some("1" | "true" | "on")),
+            dirty,
+            plain_result: true,
             at,
             kind: FieldKind::Other(String::new()),
             instr: String::new(),
@@ -717,14 +777,15 @@ pub(crate) fn stories(
     out
 }
 
-/// Every field of the main part and of each header and footer part, story by story.
+/// Fields and bookmarks in the main part and each distinct header and footer.
 pub(crate) fn parse_document_fields(
     package: &OpcPackage,
     main_part: &str,
     main_xml: &str,
     sections: &[SectionSetup],
-) -> Result<Vec<FieldItem>, DocxError> {
+) -> Result<(Vec<FieldItem>, Vec<BookmarkItem>), DocxError> {
     let mut items = Vec::new();
+    let mut bookmarks = Vec::new();
     for (part, root, prefix) in stories(package, main_part, sections) {
         let scan = if part == main_part {
             scan_story(&part, main_xml, root, prefix)?
@@ -741,8 +802,297 @@ pub(crate) fn parse_document_fields(
             cached_result: f.result.clone(),
             is_simple: f.simple.is_some(),
         }));
+        bookmarks.extend(scan.bookmarks);
     }
-    Ok(items)
+    Ok((items, bookmarks))
+}
+
+pub(crate) type Edit = (Range<usize>, String);
+
+pub(crate) const SEPARATE: &str = r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+
+/// Replace only the cached result, preserving the first result run's `rPr`
+/// (the instruction run's when there is no result run).
+pub(crate) fn result_edit(
+    xml: &str,
+    scan: &StoryScan,
+    field: &RawField,
+    value: &str,
+) -> Result<Edit, DocxError> {
+    let rpr = |run: Option<usize>| {
+        let range = run.and_then(|r| scan.runs[r].rpr.clone());
+        range.map_or("", |r| &xml[r])
+    };
+    if let Some(simple) = &field.simple {
+        let run = run_xml(rpr(field.result_run), value);
+        if !simple.empty {
+            return Ok((simple.open.end..simple.close_start, run));
+        }
+        let open = xml[simple.open.clone()].trim_end_matches("/>").trim_end();
+        let name = open[1..].split_whitespace().next().unwrap_or("w:fldSimple");
+        return Ok((simple.open.clone(), format!("{open}>{run}</{name}>")));
+    }
+    let (begin, end) = (&scan.runs[field.begin], &scan.runs[field.end]);
+    let run = run_xml(rpr(field.result_run.or(field.instr_run)), value);
+    let unsupported = || {
+        let path = field.start_para.map(|p| scan.paras[p].path.as_str());
+        DocxError::InvalidEdit(format!(
+            "{}: the field {:?} does not keep its begin, separate and end marks in separate sibling runs; nothing written",
+            path.unwrap_or_default(),
+            field.instr.trim()
+        ))
+    };
+    match field.sep.map(|s| &scan.runs[s]) {
+        Some(sep) if sep.parent == end.parent && sep.span.end <= end.span.start => {
+            Ok((sep.span.end..end.span.start, run))
+        }
+        None if begin.span.end <= end.span.start => {
+            let at = end.span.start;
+            Ok((at..at, format!("{SEPARATE}{run}")))
+        }
+        _ => Err(unsupported()),
+    }
+}
+
+// ---- cached results ----
+
+pub(crate) fn update_patch(
+    doc: &DocxDocument,
+    opts: &EditOptions,
+) -> Result<(PackagePatch, usize), DocxError> {
+    crate::protection::check_rewrite_allowed(doc.protection(), opts, "field update")?;
+    let now = opts.timestamp_utc.clone().unwrap_or_else(edit::now_utc);
+    let mut patch = PackagePatch::default();
+    let mut count = 0;
+    let mut bookmarks = Vec::new();
+    for (part, root, prefix) in stories(&doc.package, &doc.main_part, &doc.sections) {
+        let original = doc.package.read_part_xml_utf8(&part)?;
+        let mut xml = Cow::Borrowed(original.as_str());
+        let mut scan = scan_story(&part, &xml, root, prefix)?;
+        let main = part == doc.main_part;
+        if main {
+            let (edits, n) = refresh(&xml, &scan, Some(&now), None)?;
+            if n > 0 {
+                count += n;
+                xml = Cow::Owned(edit::splice(&xml, edits));
+                scan = scan_story(&part, &xml, root, prefix)?;
+            }
+            bookmarks = std::mem::take(&mut scan.bookmarks);
+        }
+        let (edits, n) = refresh(
+            &xml,
+            &scan,
+            (!main).then_some(now.as_str()),
+            Some(&bookmarks),
+        )?;
+        count += n;
+        if n > 0 {
+            xml = Cow::Owned(edit::splice(&xml, edits));
+        }
+        if xml != original {
+            patch.replace(&part, xml.into_owned().into_bytes());
+        }
+    }
+    if opts.strip_signatures && doc.outline.digitally_signed {
+        patch.strip_signatures();
+    }
+    crate::protection::strip_if_forced(doc, opts, &mut patch)?;
+    Ok((patch, count))
+}
+
+fn refresh(
+    xml: &str,
+    scan: &StoryScan,
+    now: Option<&str>,
+    bookmarks: Option<&[BookmarkItem]>,
+) -> Result<(Vec<Edit>, usize), DocxError> {
+    let mut edits = Vec::new();
+    let mut patched = Vec::new();
+    let mut locked_until = 0;
+    for field in &scan.fields {
+        if field.locked {
+            locked_until = locked_until.max(field.span(scan).end);
+        }
+        if field.at < locked_until || !field.plain_result || field.is_contained(scan, &patched) {
+            continue;
+        }
+        let value = match (&field.kind, now, bookmarks) {
+            (FieldKind::Date { format }, Some(now), _) => evaluate_date(format.as_deref(), now)?,
+            (FieldKind::Ref { bookmark, .. }, _, Some(items)) => {
+                let tokens = tokenize(&field.instr);
+                if [r"\p", r"\n", r"\r", r"\w", r"\t"]
+                    .iter()
+                    .any(|s| has_switch(&tokens, s))
+                {
+                    continue;
+                }
+                let Some(item) = items.iter().find(|b| b.name == *bookmark) else {
+                    continue;
+                };
+                item.text.clone()
+            }
+            _ => continue,
+        };
+        // Shared delimiter runs and cross-paragraph results have no single safe splice.
+        let Ok((span, mut result)) = result_edit(xml, scan, field, &value) else {
+            continue;
+        };
+        if let Some(dirty) = &field.dirty {
+            if span.contains(&dirty.start) {
+                // A self-closing fldSimple is expanded by the result splice itself.
+                result.replace_range(dirty.start - span.start..dirty.end - span.start, "");
+            } else {
+                edits.push((dirty.clone(), String::new()));
+            }
+        }
+        edits.push((span, result));
+        patched.push(field.span(scan));
+    }
+    Ok((edits, patched.len()))
+}
+
+// ---- story edits ----
+
+/// Find the named start and its matching end, including explicitly closed markers.
+/// A lone start still reserves its name.
+fn bookmark_markers(xml: &str, part: &str, name: &str) -> Result<Vec<Range<usize>>, DocxError> {
+    let mut reader = xml_reader(xml);
+    let mut markers = Vec::new();
+    let mut id = None;
+    loop {
+        let at = reader.buffer_position() as usize;
+        let (ns, event) = next(&mut reader, part)?;
+        match &event {
+            Event::Start(e) | Event::Empty(e) if ns == Ns::W => {
+                match e.local_name().as_ref() {
+                    "bookmarkStart"
+                        if markers.is_empty() && attr(e, "name").as_deref() == Some(name) =>
+                    {
+                        id = attr(e, "id");
+                    }
+                    "bookmarkEnd" if id.is_some() && attr(e, "id") == id => {}
+                    _ => continue,
+                }
+                if matches!(event, Event::Start(_)) {
+                    reader
+                        .read_to_end(e.name())
+                        .map_err(|err| crate::reader::xml_err(part, err))?;
+                }
+                markers.push(at..reader.buffer_position() as usize);
+                if markers.len() == 2 {
+                    break;
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(markers)
+}
+
+fn paragraph<'s>(
+    batch: &edit::Batch,
+    xml: &str,
+    scan: &'s edit::Scan,
+    path: &str,
+) -> Result<&'s edit::Block, DocxError> {
+    let block = &scan.blocks[scan.index(&edit::canonical(path)?)?];
+    if !block.para {
+        return edit::invalid(format!("{path} is not a paragraph"));
+    }
+    crate::sdt::guard_block_edit(xml, &batch.part, batch.root, path, &block.span)?;
+    Ok(block)
+}
+
+pub(crate) fn add_bookmark(
+    batch: &mut edit::Batch,
+    xml: &str,
+    name: &str,
+    start_path: &str,
+    start_char: Option<usize>,
+    end_path: Option<&str>,
+    end_char: Option<usize>,
+) -> Result<String, DocxError> {
+    if !bookmark_markers(xml, &batch.part, name)?.is_empty() {
+        return edit::invalid(format!("bookmark {name} already exists in this story"));
+    }
+    let scan = edit::scan(xml, &batch.part, batch.root, None)?;
+    let start = paragraph(batch, xml, &scan, start_path)?;
+    let end = match end_path {
+        Some(path) => paragraph(batch, xml, &scan, path)?,
+        None => start,
+    };
+    let id = batch.next_id;
+    batch.next_id += 1;
+    let from = format!(
+        r#"<w:bookmarkStart w:id="{id}" w:name="{}"/>"#,
+        esc_attr(name)
+    );
+    let to = format!(r#"<w:bookmarkEnd w:id="{id}"/>"#);
+    let edits = comments::splice_range_outside_fields(
+        xml,
+        &batch.part,
+        &start.path,
+        &start.span,
+        start.fld.0,
+        &end.path,
+        &end.span,
+        end.fld.0,
+        start_char,
+        end_char,
+        &from,
+        &to,
+        batch.byte_offset(0),
+    )?;
+    Ok(edit::splice(xml, edits))
+}
+
+pub(crate) fn delete_bookmark(
+    batch: &edit::Batch,
+    xml: &str,
+    name: &str,
+) -> Result<String, DocxError> {
+    let markers = bookmark_markers(xml, &batch.part, name)?;
+    if markers.len() != 2 {
+        return Err(DocxError::TargetNotFound(name.into()));
+    }
+    let mut edits = Vec::new();
+    for span in markers {
+        crate::sdt::guard_block_edit(xml, &batch.part, batch.root, name, &span)?;
+        edits.push((span, String::new()));
+    }
+    Ok(edit::splice(xml, edits))
+}
+
+pub(crate) fn insert_field(
+    batch: &edit::Batch,
+    xml: &str,
+    path: &str,
+    at_char: Option<usize>,
+    instruction: &str,
+    cached_result: Option<&str>,
+) -> Result<String, DocxError> {
+    let scan = edit::scan(xml, &batch.part, batch.root, None)?;
+    let para = paragraph(batch, xml, &scan, path)?;
+    let (dirty, result) = match cached_result {
+        Some(value) => ("", run_xml("", value)),
+        None => (r#" w:dirty="true""#, String::new()),
+    };
+    let field = format!(
+        r#"<w:r><w:fldChar w:fldCharType="begin"{dirty}/></w:r><w:r><w:instrText xml:space="preserve">{}</w:instrText></w:r>{SEPARATE}{result}<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        xml_escape_text(instruction)
+    );
+    let edits = comments::splice_at_char_outside_fields(
+        xml,
+        &batch.part,
+        &para.path,
+        &para.span,
+        para.fld.0,
+        at_char,
+        &field,
+        batch.byte_offset(0),
+    )?;
+    Ok(edit::splice(xml, edits))
 }
 
 // ---- generated markup ----

@@ -138,6 +138,7 @@ pub(crate) fn load_notes(
     main_part: &str,
     styles: &Styles,
     blocks: &mut [BodyBlock],
+    bookmarks: &mut Vec<crate::BookmarkItem>,
 ) -> Result<Vec<NoteItem>, DocxError> {
     let mut notes = Vec::new();
     for kind in [NoteKind::Footnote, NoteKind::Endnote] {
@@ -158,6 +159,18 @@ pub(crate) fn load_notes(
             let missing: String = missing.map(|(k, v)| format!(r#" {k}="{v}""#)).collect();
             let (name, rest) = xml[el.span.clone()].split_at(name_end(open));
             let fragment = format!("{name}{missing}{rest}");
+            if fragment.contains("bookmarkStart") {
+                let prefix = match kind {
+                    NoteKind::Footnote => "/footnote",
+                    NoteKind::Endnote => "/endnote",
+                };
+                let scan = crate::fields::scan_story(&part, &fragment, tag, prefix)?;
+                for mut item in scan.bookmarks {
+                    item.note_kind = Some(kind);
+                    item.note_id = Some(id);
+                    bookmarks.push(item);
+                }
+            }
             let blocks = parse_story_blocks(package, &part, &fragment, styles, tag)?;
             let lines = blocks.iter().filter_map(|b| match b {
                 BodyBlock::Paragraph(p) => Some(p.text.as_str()),

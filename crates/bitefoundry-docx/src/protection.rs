@@ -218,7 +218,10 @@ fn classify(edit: &DocEdit) -> (Access, bool) {
         | DocEdit::DeleteTable { .. }
         | DocEdit::TableAddRow { .. }
         | DocEdit::TableDeleteRow { .. } => (Tracked, false),
-        DocEdit::InsertTable { .. }
+        DocEdit::AddBookmark { .. }
+        | DocEdit::DeleteBookmark { .. }
+        | DocEdit::InsertField { .. }
+        | DocEdit::InsertTable { .. }
         | DocEdit::TableAddCol { .. }
         | DocEdit::TableDeleteCol { .. }
         | DocEdit::InsertImage { .. }
