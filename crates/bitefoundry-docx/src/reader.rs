@@ -118,6 +118,7 @@ pub(crate) fn load_document(
         blocks,
         revisions: body.revisions,
         comments,
+        page_background: body.page_background,
         sections,
         even_and_odd_headers,
         default_tab_stop,
@@ -1439,6 +1440,7 @@ fn apply_border_edge(borders: &mut Option<CellBorders>, local: &str, e: &BytesSt
 
 #[derive(Default)]
 struct BodyWalk {
+    page_background: Option<String>,
     tracker: Tracker,
     /// WML local names of open elements (`""` for other namespaces)
     names: Vec<String>,
@@ -1547,6 +1549,25 @@ fn parse_root(
                         part,
                         format!("root element is not a WordprocessingML <w:{xml_root}>"),
                     ));
+                }
+                if xml_root == "document"
+                    && walk.tracker.depth == 1
+                    && (ns, local) == (Ns::W, "background")
+                {
+                    walk.page_background = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| {
+                            let (ns, name) = reader.resolver().resolve_attribute(a.key);
+                            ns == ResolveResult::Bound(Namespace(WML_NS))
+                                && name.as_ref() == "color"
+                        })
+                        .and_then(|a| {
+                            a.normalized_value(XmlVersion::Implicit1_0)
+                                .ok()
+                                .map(|v| v.into_owned())
+                        })
+                        .filter(|c| !c.eq_ignore_ascii_case("auto"));
                 }
                 let mark = walk.tracker.open(ns, local);
                 walk.mark(mark, styles);

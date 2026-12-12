@@ -963,6 +963,88 @@ pub enum SectionBreakType {
     NextColumn,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum PageBorderOffset {
+    Page,
+    #[default]
+    Text,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum PageBorderDisplay {
+    #[default]
+    AllPages,
+    FirstPage,
+    NotFirstPage,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum PageBorderZOrder {
+    #[default]
+    Front,
+    Back,
+}
+
+/// Document page borders. With all sides omitted, only the border attributes and
+/// supplied spacing change. Supplying sides replaces the side set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct PageBorders {
+    pub offset_from: PageBorderOffset,
+    pub display: PageBorderDisplay,
+    pub z_order: PageBorderZOrder,
+    /// Common distance in points (0..=31). None preserves each side's own spacing.
+    pub space_pt: Option<u8>,
+    pub top: Option<BorderSpec>,
+    pub left: Option<BorderSpec>,
+    pub bottom: Option<BorderSpec>,
+    pub right: Option<BorderSpec>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum PageVerticalAlign {
+    Top,
+    Center,
+    Both,
+    Bottom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum LineNumberRestart {
+    NewPage,
+    NewSection,
+    Continuous,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct LineNumbering {
+    /// Number every Nth line (1..=100).
+    pub count_by: Option<u16>,
+    /// First line number (1..=32768), one-based in this API.
+    pub start: Option<u16>,
+    pub distance_twips: Option<u32>,
+    pub restart: Option<LineNumberRestart>,
+}
+
 /// Seven-attribute OOXML page margins (`<w:pgMar>`), in twips (`1 pt = 20 twips`, `1 in = 1440 twips`).
 ///
 /// `top_twips` and `bottom_twips` are signed per ECMA-376 (`ST_SignedTwipsMeasure`).
@@ -1116,6 +1198,21 @@ pub struct SectionSetup {
         serde(default, skip_serializing_if = "SectionColumns::is_default")
     )]
     pub columns: SectionColumns,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub page_borders: Option<PageBorders>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub vertical_align: Option<PageVerticalAlign>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub line_numbering: Option<LineNumbering>,
 }
 
 impl Default for SectionSetup {
@@ -1133,6 +1230,9 @@ impl Default for SectionSetup {
             header_refs: Vec::new(),
             footer_refs: Vec::new(),
             end_para_path: None,
+            page_borders: None,
+            vertical_align: None,
+            line_numbering: None,
             columns: SectionColumns::default(),
         }
     }
@@ -2537,6 +2637,28 @@ pub enum DocEdit {
         drawing_index: usize,
         width_emu: u64,
         height_emu: u64,
+    },
+    /// Split after a body paragraph. The new break type starts the following section.
+    InsertSectionBreak {
+        after_path: String,
+        break_type: SectionBreakType,
+    },
+    /// Merge a non-final section (zero-based) into the following section.
+    DeleteSectionBreak {
+        section_index: usize,
+    },
+    /// Change one section (the final one by default) and/or the document-wide background.
+    SetPageDecorations {
+        #[cfg_attr(feature = "serde", serde(default))]
+        section_index: Option<usize>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        page_borders: PropChange<PageBorders>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        page_background: PropChange<String>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        vertical_align: PropChange<PageVerticalAlign>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        line_numbering: PropChange<LineNumbering>,
     },
     /// Surgically patches page size, margins, title-page, or page numbering on a section.
     SetPageSetup {
