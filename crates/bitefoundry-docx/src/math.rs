@@ -1,5 +1,5 @@
 //! Bounded OMML math: the equations of the body's paragraphs as a small tree ([`MathNode`]), LaTeX
-//! to and from that tree, and the two equation edits. An equation no edit names is never
+//! to and from that tree, and equation edits. An equation no edit names is never
 //! rewritten: its bytes stay as they are.
 //!
 //! The LaTeX subset: letters, digits, operators, Greek letters and common symbols, `\frac`, `^`, `_`,
@@ -1024,17 +1024,26 @@ fn node(el: &El, out: &mut Vec<MathNode>) {
     out.push(made);
 }
 
+struct EquationSpan {
+    equation: MathEquation,
+    range: Range<usize>,
+    sole_display: Option<Range<usize>>,
+}
+
+struct Display {
+    start: usize,
+    depth: usize,
+    equations: usize,
+    has_siblings: bool,
+}
+
 /// Every `<m:oMath>` in a paragraph of the body or of a table cell, in document order, with
 /// the byte range of the element in xml. Like paragraph paths, this leaves out what sits in a
 /// text box, a drawing or `<mc:AlternateContent>`.
-pub(crate) fn scan_equations(
-    xml: &str,
-    part: &str,
-) -> Result<Vec<(MathEquation, Range<usize>)>, DocxError> {
+fn scan_equations(xml: &str, part: &str) -> Result<Vec<EquationSpan>, DocxError> {
     let mut reader = xml_reader(xml);
     let (mut tracker, mut out) = (Tracker::default(), Vec::new());
-    // the open paragraph with the equations seen in it, and the depth of an open <m:oMathPara>
-    let (mut para, mut display): (Option<(String, usize)>, Option<usize>) = (None, None);
+    let (mut para, mut display): (Option<(String, usize)>, Option<Display>) = (None, None);
     loop {
         let start = reader.buffer_position() as usize;
         let (ns, math, event) = next_event(&mut reader, part)?;
@@ -1044,6 +1053,13 @@ pub(crate) fn scan_equations(
                 let local = e.local_name();
                 let local = local.as_ref();
                 let mark = tracker.open(ns, local);
+                if let Some(d) = display.as_mut().filter(|d| tracker.depth == d.depth + 1) {
+                    match (math, local) {
+                        (true, "oMath") => d.equations += 1,
+                        (true, "oMathParaPr") => {}
+                        _ => d.has_siblings = true,
+                    }
+                }
                 if let Mark::Para(path) = mark {
                     para = Some((path, 0));
                     empty
@@ -1052,8 +1068,13 @@ pub(crate) fn scan_equations(
                         .read_to_end(e.name())
                         .map_err(|err| xml_err(part, err))?;
                     true
-                } else if math && local == "oMathPara" && !empty {
-                    display = Some(tracker.depth);
+                } else if math && local == "oMathPara" && !empty && para.is_some() {
+                    display = Some(Display {
+                        start,
+                        depth: tracker.depth,
+                        equations: 0,
+                        has_siblings: false,
+                    });
                     false
                 } else if let (true, "oMath", Some((path, count))) = (math, local, para.as_mut()) {
                     let root = El::new(true, e);
@@ -1071,7 +1092,11 @@ pub(crate) fn scan_equations(
                         latex: nodes_to_latex(&nodes),
                         nodes,
                     };
-                    out.push((equation, start..reader.buffer_position() as usize));
+                    out.push(EquationSpan {
+                        equation,
+                        range: start..reader.buffer_position() as usize,
+                        sole_display: None,
+                    });
                     true
                 } else {
                     empty
@@ -1082,7 +1107,13 @@ pub(crate) fn scan_equations(
             _ => false,
         };
         if closes {
-            display.take_if(|d| *d == tracker.depth);
+            if let Some(d) = display.take_if(|d| d.depth == tracker.depth) {
+                if d.equations == 1 && !d.has_siblings {
+                    if let Some(last) = out.last_mut() {
+                        last.sole_display = Some(d.start..reader.buffer_position() as usize);
+                    }
+                }
+            }
             if matches!(tracker.close(), Mark::ParaEnd) {
                 para = None;
             }
@@ -1094,7 +1125,7 @@ pub(crate) fn scan_equations(
 pub(crate) fn equations(xml: &str, part: &str) -> Result<Vec<MathEquation>, DocxError> {
     Ok(scan_equations(xml, part)?
         .into_iter()
-        .map(|e| e.0)
+        .map(|e| e.equation)
         .collect())
 }
 
@@ -1172,20 +1203,33 @@ pub(crate) fn apply_insert_equation(
             "{path} is not a paragraph, so it cannot hold an equation"
         ));
     }
-    let raw = &xml[block.span.clone()];
-    let edit = match raw.rfind("</") {
-        Some(close) => {
-            let at = block.span.start + close;
-            (at..at, omml)
-        }
-        // <w:p/>
-        None => {
-            let open = raw.trim_end_matches("/>").trim_end();
-            let name = open[1..].split_whitespace().next().unwrap_or("w:p");
-            (block.span.clone(), format!("{open}>{omml}</{name}>"))
-        }
-    };
+    let edit = block.append(xml, omml);
     with_math_namespace(&splice(xml, vec![edit]), batch.main)
+}
+
+fn find_equation(xml: &str, part: &str, target: &str) -> Result<EquationSpan, DocxError> {
+    let wanted = target.trim();
+    scan_equations(xml, part)?
+        .into_iter()
+        .find(|e| e.equation.target == wanted)
+        .ok_or_else(|| DocxError::TargetNotFound(format!("equation {wanted}")))
+}
+
+pub(crate) fn apply_delete_equation(
+    batch: &Batch<'_>,
+    xml: &str,
+    target: &str,
+) -> Result<String, DocxError> {
+    let found = find_equation(xml, batch.main, target)?;
+    let range = found.sole_display.unwrap_or(found.range);
+    crate::sdt::guard_block_edit(
+        xml,
+        batch.main,
+        batch.root,
+        &found.equation.para_path,
+        &range,
+    )?;
+    Ok(splice(xml, vec![(range, String::new())]))
 }
 
 /// Replaces the equation at target (`/body/p[2]/math[1]`) with latex; an `<m:oMathPara>`
@@ -1197,10 +1241,6 @@ pub(crate) fn apply_set_equation(
     latex: &str,
 ) -> Result<String, DocxError> {
     let omml = latex_to_omml(latex, false)?;
-    let wanted = target.trim();
-    let found = scan_equations(xml, batch.main)?;
-    let Some((_, range)) = found.into_iter().find(|e| e.0.target == wanted) else {
-        return Err(DocxError::TargetNotFound(format!("equation {wanted}")));
-    };
+    let range = find_equation(xml, batch.main, target)?.range;
     with_math_namespace(&splice(xml, vec![(range, omml)]), batch.main)
 }

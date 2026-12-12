@@ -225,6 +225,11 @@ fn classify(edit: &DocEdit) -> (Access, bool) {
         | DocEdit::TableAddCol { .. }
         | DocEdit::TableDeleteCol { .. }
         | DocEdit::InsertImage { .. }
+        | DocEdit::InsertInlineImage { .. }
+        | DocEdit::ReplaceImage { .. }
+        | DocEdit::InsertTextbox { .. }
+        | DocEdit::DeleteTextbox { .. }
+        | DocEdit::DeleteEquation { .. }
         | DocEdit::DeleteImage { .. }
         | DocEdit::TableMergeCells { .. }
         | DocEdit::TableSplitCell { .. }

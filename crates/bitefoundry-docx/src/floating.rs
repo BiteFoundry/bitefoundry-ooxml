@@ -1,5 +1,4 @@
-//! Floating drawings (<wp:anchor>) and text boxes of the main part: reading them and replacing
-//! the text of a text box.
+//! Floating drawings (<wp:anchor>) and text box edits of the main part.
 //!
 //! Neither takes part in paragraph addressing: the body reader passes over <w:drawing>,
 //! <w:pict> and <mc:AlternateContent> as before, so text box text never shows up as body text.
@@ -10,13 +9,15 @@
 //! Word writes a text box twice, as DrawingML in <mc:Choice> and as VML in <mc:Fallback>. The
 //! pair is one text box here: it is read from the choice, and an edit rewrites both.
 
-use crate::edit::{splice, Batch};
+use crate::edit::{self, canonical, invalid, splice, Batch, DRAWING_MAIN, WP};
 use crate::fields::run_xml;
 use crate::page_setup::children;
 use crate::reader::{
-    attr, decode_ref, hex_color, internal_targets, next, xml_reader, Mark, Ns, Tracker,
+    attr, decode_ref, hex_color, internal_targets, next, xml_reader, Mark, Ns, Tracker, MC_NS,
 };
-use crate::types::{DocxError, FloatingAnchor, FloatingWrap, TextboxBranch, TextboxItem, WrapSide};
+use crate::types::{
+    DocEdit, DocxError, FloatingAnchor, FloatingWrap, TextboxBranch, TextboxItem, WrapSide,
+};
 use bitefoundry_opc::{strip_utf8_bom, OpcPackage};
 use quick_xml::events::{BytesStart, Event};
 use std::ops::Range;
@@ -69,6 +70,23 @@ struct RawBox {
     item: TextboxItem,
     choice: Option<Content>,
     fallback: Option<Content>,
+    choice_shape: Option<Range<usize>>,
+    fallback_shape: Option<Range<usize>>,
+    /// The outermost AlternateContent, drawing or pict, if all its shapes belong to this box.
+    sole_container: Option<Range<usize>>,
+}
+
+struct Container {
+    depth: usize,
+    start: usize,
+    first_box: usize,
+    shapes: usize,
+}
+
+struct Shape {
+    depth: usize,
+    start: usize,
+    owner: Option<(usize, bool)>,
 }
 
 /// The open paragraph that has a path.
@@ -103,6 +121,8 @@ struct Walk {
     names: Vec<String>,
     para: Option<Para>,
     group: Option<Group>,
+    containers: Vec<Container>,
+    shape: Option<Shape>,
     /// the open direct branch of the group: depth, is the fallback
     branch: Option<(usize, bool)>,
     /// depths of the open <w:txbxContent> elements
@@ -163,6 +183,9 @@ impl Walk {
         let in_fallback = self.branch.is_some_and(|b| b.1);
         // not inside a text box
         let outside = self.txbx.is_empty();
+        if outside && self.para.is_some() {
+            self.start_shape(ns, &name, depth, span.start);
+        }
         match (ns, name.as_str()) {
             (Ns::Mc, "AlternateContent") if self.group.is_none() && outside => {
                 self.group = Some(Group {
@@ -197,6 +220,9 @@ impl Walk {
             (Ns::W, "txbxContent") => {
                 if outside {
                     self.open_box(parent == "txbx", span.clone());
+                    if let Some(shape) = &mut self.shape {
+                        shape.owner = self.cur;
+                    }
                 }
                 self.txbx.push(depth);
             }
@@ -217,6 +243,82 @@ impl Walk {
         self.names.push(name);
         if empty {
             self.end(span.end..span.end);
+        }
+    }
+
+    fn start_shape(&mut self, ns: Ns, name: &str, depth: usize, start: usize) {
+        if matches!(
+            (ns, name),
+            (Ns::Mc, "AlternateContent") | (Ns::W, "drawing" | "pict")
+        ) {
+            self.containers.push(Container {
+                depth,
+                start,
+                first_box: self.boxes.len(),
+                shapes: 0,
+            });
+        } else if self.shape.is_none()
+            && ns == Ns::Other
+            && matches!(
+                name,
+                "wsp"
+                    | "sp"
+                    | "pic"
+                    | "graphicFrame"
+                    | "cxnSp"
+                    | "chart"
+                    | "blip"
+                    | "shape"
+                    | "rect"
+                    | "roundrect"
+                    | "oval"
+                    | "line"
+                    | "polyline"
+                    | "curve"
+                    | "arc"
+                    | "image"
+                    | "imagedata"
+            )
+        {
+            self.shape = Some(Shape {
+                depth,
+                start,
+                owner: None,
+            });
+            for container in &mut self.containers {
+                container.shapes += 1;
+            }
+        }
+    }
+
+    fn end_shape(&mut self, depth: usize, end: usize) {
+        if let Some(shape) = self.shape.take_if(|s| s.depth == depth) {
+            if let Some((i, fallback)) = shape.owner {
+                let b = &mut self.boxes[i];
+                let slot = if fallback {
+                    &mut b.fallback_shape
+                } else {
+                    &mut b.choice_shape
+                };
+                *slot = Some(shape.start..end);
+            }
+        }
+        let Some(c) = self.containers.pop_if(|c| c.depth == depth) else {
+            return;
+        };
+        // Even a drawing whose payload is unknown occupies a slot in a shared group.
+        if c.shapes == 0 {
+            for outer in &mut self.containers {
+                outer.shapes += 1;
+            }
+        } else if self.containers.is_empty() {
+            if let [b] = &mut self.boxes[c.first_box..] {
+                let owned =
+                    usize::from(b.choice_shape.is_some()) + usize::from(b.fallback_shape.is_some());
+                if owned == c.shapes {
+                    b.sole_container = Some(c.start..end);
+                }
+            }
         }
     }
 
@@ -296,14 +398,18 @@ impl Walk {
             (1, _, "extent") => (a.width_emu, a.height_emu) = (side("cx"), side("cy")),
             (1, _, "wrapNone") => a.wrap = FloatingWrap::None,
             (1, _, "wrapTopAndBottom") => a.wrap = FloatingWrap::TopAndBottom,
-            (1, _, "wrapSquare") => {
+            (1, _, "wrapSquare" | "wrapTight" | "wrapThrough") => {
                 let side = match attr(e, "wrapText").as_deref() {
                     Some("left") => WrapSide::Left,
                     Some("right") => WrapSide::Right,
                     Some("largest") => WrapSide::Largest,
                     _ => WrapSide::BothSides,
                 };
-                a.wrap = FloatingWrap::Square { side };
+                a.wrap = match name {
+                    "wrapTight" => FloatingWrap::Tight { side },
+                    "wrapThrough" => FloatingWrap::Through { side },
+                    _ => FloatingWrap::Square { side },
+                };
             }
             (1, _, other) if other.starts_with("wrap") => {
                 a.wrap = FloatingWrap::Other(other.to_string());
@@ -368,12 +474,16 @@ impl Walk {
             },
             choice: (!second).then(|| content.clone()),
             fallback: second.then_some(content),
+            choice_shape: None,
+            fallback_shape: None,
+            sole_container: None,
         });
     }
 
     /// tag is the end tag (empty for an element with none).
     fn end(&mut self, tag: Range<usize>) {
         let depth = self.tracker.depth;
+        self.end_shape(depth, tag.end);
         self.text.take_if(|d| *d == depth);
         if let Some((_, vertical, align, text)) = self.grab.take_if(|g| g.0 == depth) {
             if let Some((_, i)) = self.anchor {
@@ -386,7 +496,20 @@ impl Walk {
                 }
             }
         }
-        self.anchor.take_if(|a| a.0 == depth);
+        if let Some((_, i)) = self.anchor.take_if(|a| a.0 == depth) {
+            let a = &mut self.anchors[i];
+            // Retain the existing image readback contract; text boxes expose the editable wraps.
+            match (&a.wrap, a.textbox_target.is_some()) {
+                (FloatingWrap::None, true) if a.behind_doc => a.wrap = FloatingWrap::BehindText,
+                (FloatingWrap::Tight { .. }, false) => {
+                    a.wrap = FloatingWrap::Other("wrapTight".into())
+                }
+                (FloatingWrap::Through { .. }, false) => {
+                    a.wrap = FloatingWrap::Other("wrapThrough".into())
+                }
+                _ => {}
+            }
+        }
         if self.txbx.pop_if(|d| *d == depth).is_some() && self.txbx.is_empty() {
             if let Some(c) = self.content_mut() {
                 c.range.end = tag.end;
@@ -479,17 +602,7 @@ fn rewrite(
             rpr = child(xml, part, &run, "rPr")?.map_or("", |k| k.1);
         }
     }
-    // a text box holds at least one paragraph
-    let blank = [String::new()];
-    let texts = if paragraphs.is_empty() {
-        &blank[..]
-    } else {
-        paragraphs
-    };
-    let body: String = texts
-        .iter()
-        .map(|text| format!("<w:p>{ppr}{}</w:p>", run_xml(rpr, text)))
-        .collect();
+    let body = paragraphs_xml(paragraphs, ppr, rpr);
     Ok(match xml[c.range.clone()].strip_suffix("/>") {
         Some(open) => {
             let name = open[1..].split_whitespace().next().unwrap_or_default();
@@ -500,6 +613,19 @@ fn rewrite(
         }
         None => (c.inner.clone(), body),
     })
+}
+
+fn paragraphs_xml(paragraphs: &[String], ppr: &str, rpr: &str) -> String {
+    let blank = [String::new()];
+    let texts = if paragraphs.is_empty() {
+        &blank[..]
+    } else {
+        paragraphs
+    };
+    texts
+        .iter()
+        .map(|text| format!("<w:p>{ppr}{}</w:p>", run_xml(rpr, text)))
+        .collect()
 }
 
 /// Makes paragraphs the text of the text box at target, on the main part as xml has it: in
@@ -520,4 +646,132 @@ pub(crate) fn apply_set_textbox_text(
         edits.push(rewrite(xml, batch.main, c, paragraphs)?);
     }
     Ok(splice(xml, edits))
+}
+
+fn wrap_xml(wrap: &FloatingWrap) -> String {
+    let side = match wrap {
+        FloatingWrap::None | FloatingWrap::BehindText => return "<wp:wrapNone/>".into(),
+        FloatingWrap::TopAndBottom => return "<wp:wrapTopAndBottom/>".into(),
+        FloatingWrap::Square { side }
+        | FloatingWrap::Tight { side }
+        | FloatingWrap::Through { side } => side,
+        FloatingWrap::Other(_) => unreachable!("validated text box wrap"),
+    };
+    let side = match side {
+        WrapSide::BothSides => "bothSides",
+        WrapSide::Left => "left",
+        WrapSide::Right => "right",
+        WrapSide::Largest => "largest",
+    };
+    if matches!(wrap, FloatingWrap::Square { .. }) {
+        return format!(r#"<wp:wrapSquare wrapText="{side}"/>"#);
+    }
+    let tag = if matches!(wrap, FloatingWrap::Tight { .. }) {
+        "wrapTight"
+    } else {
+        "wrapThrough"
+    };
+    format!(
+        r#"<wp:{tag} wrapText="{side}"><wp:wrapPolygon edited="0"><wp:start x="0" y="0"/><wp:lineTo x="0" y="21600"/><wp:lineTo x="21600" y="21600"/><wp:lineTo x="21600" y="0"/><wp:lineTo x="0" y="0"/></wp:wrapPolygon></wp:{tag}>"#
+    )
+}
+
+pub(crate) fn apply_insert_textbox(
+    batch: &mut Batch<'_>,
+    xml: &str,
+    edit: &DocEdit,
+) -> Result<String, DocxError> {
+    let DocEdit::InsertTextbox {
+        path,
+        paragraphs,
+        width_emu: w,
+        height_emu: h,
+        x_emu: x,
+        y_emu: y,
+        wrap,
+        fill_color,
+        border_color,
+    } = edit
+    else {
+        unreachable!()
+    };
+    let found = edit::scan(xml, batch.main, batch.root, None)?;
+    let block = &found.blocks[found.index(&canonical(path)?)?];
+    if !block.para {
+        return invalid(format!("{path} is not a paragraph"));
+    }
+    crate::sdt::guard_block_edit(xml, batch.main, batch.root, &block.path, &block.span)?;
+    let id = batch.alloc_docpr_id()?;
+    let behind = u8::from(matches!(wrap, FloatingWrap::BehindText));
+    let wrap = wrap_xml(wrap);
+    let color = |c: &str| {
+        format!(
+            r#"<a:solidFill><a:srgbClr val="{}"/></a:solidFill>"#,
+            c.trim_start_matches('#').to_ascii_uppercase()
+        )
+    };
+    let fill = fill_color.as_deref().map(color).unwrap_or_default();
+    let line = border_color
+        .as_deref()
+        .map(|c| format!("<a:ln>{}</a:ln>", color(c)))
+        .unwrap_or_default();
+    let paras = paragraphs_xml(paragraphs, "", "");
+    const WPS: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape";
+    let run = format!(
+        "<w:r><mc:AlternateContent xmlns:mc=\"{MC_NS}\" xmlns:wps=\"{WPS}\">\
+         <mc:Choice Requires=\"wps\"><w:drawing>\
+         <wp:anchor xmlns:wp=\"{WP}\" xmlns:a=\"{DRAWING_MAIN}\" distT=\"0\" distB=\"0\" distL=\"114300\" distR=\"114300\" \
+         simplePos=\"0\" relativeHeight=\"251658240\" behindDoc=\"{behind}\" locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\">\
+         <wp:simplePos x=\"0\" y=\"0\"/>\
+         <wp:positionH relativeFrom=\"column\"><wp:posOffset>{x}</wp:posOffset></wp:positionH>\
+         <wp:positionV relativeFrom=\"paragraph\"><wp:posOffset>{y}</wp:posOffset></wp:positionV>\
+         <wp:extent cx=\"{w}\" cy=\"{h}\"/><wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/>{wrap}\
+         <wp:docPr id=\"{id}\" name=\"Text Box {id}\"/><wp:cNvGraphicFramePr/>\
+         <a:graphic><a:graphicData uri=\"{WPS}\"><wps:wsp><wps:cNvSpPr txBox=\"1\"/>\
+         <wps:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{w}\" cy=\"{h}\"/></a:xfrm>\
+         <a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>{fill}{line}</wps:spPr>\
+         <wps:txbx><w:txbxContent>{paras}</w:txbxContent></wps:txbx>\
+         <wps:bodyPr rot=\"0\" vert=\"horz\" wrap=\"square\" lIns=\"91440\" tIns=\"45720\" rIns=\"91440\" bIns=\"45720\" anchor=\"t\" anchorCtr=\"0\">\
+         <a:spAutoFit/></wps:bodyPr></wps:wsp></a:graphicData></a:graphic></wp:anchor>\
+         </w:drawing></mc:Choice></mc:AlternateContent></w:r>"
+    );
+    let out = splice(xml, vec![block.append(xml, run)]);
+    let (_, boxes) = scan(&out, batch.main)?;
+    let made = boxes
+        .into_iter()
+        .rfind(|b| b.item.anchor_path == block.path)
+        .ok_or_else(|| DocxError::TargetNotFound(block.path.clone()))?;
+    batch.outcome.created_paths.push(made.item.target);
+    Ok(out)
+}
+
+pub(crate) fn apply_delete_textbox(
+    batch: &mut Batch<'_>,
+    xml: &str,
+    target: &str,
+) -> Result<String, DocxError> {
+    let (_, boxes) = scan(xml, batch.main)?;
+    let b = boxes
+        .into_iter()
+        .find(|b| b.item.target == target.trim())
+        .ok_or_else(|| DocxError::TargetNotFound(format!("text box {target}")))?;
+    let mut spans = if let Some(range) = b.sole_container {
+        vec![range]
+    } else {
+        [b.choice_shape, b.fallback_shape]
+            .into_iter()
+            .flatten()
+            .collect()
+    };
+    if spans.is_empty() {
+        return invalid(format!("{target} has no enclosing shape"));
+    }
+    spans.sort_by_key(|s| s.start);
+    spans.dedup();
+    crate::sdt::guard_block_edit(xml, batch.main, batch.root, &b.item.anchor_path, &spans[0])?;
+    crate::orphan_gc::record_spans(batch, xml, &spans)?;
+    Ok(splice(
+        xml,
+        spans.into_iter().map(|s| (s, String::new())).collect(),
+    ))
 }

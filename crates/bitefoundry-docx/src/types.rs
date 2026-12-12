@@ -1241,8 +1241,22 @@ pub enum FloatingWrap {
     TopAndBottom,
     /// <wp:wrapSquare>: text flows around the bounding box.
     Square { side: WrapSide },
-    /// Another wrap element by its local name (wrapTight, wrapThrough), kept as written.
+    /// Text flows along the outside of the wrap polygon.
+    Tight { side: WrapSide },
+    /// Text can also flow inside the wrap polygon.
+    Through { side: WrapSide },
+    /// Like `None`, with the new text box placed behind the text.
+    BehindText,
+    /// Another wrap element by its local name, kept as written.
     Other(String),
+}
+
+impl Default for FloatingWrap {
+    fn default() -> Self {
+        Self::Square {
+            side: WrapSide::BothSides,
+        }
+    }
 }
 
 /// A floating drawing (<w:drawing><wp:anchor>) of the main part.
@@ -2276,6 +2290,29 @@ pub enum DocEdit {
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         alt_name: Option<String>,
     },
+    /// Inserts a picture before a Unicode scalar offset in the paragraph, or at its end.
+    InsertInlineImage {
+        path: String,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        at_char: Option<usize>,
+        image_bytes: Vec<u8>,
+        extension: String,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        width_emu: Option<u64>,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        height_emu: Option<u64>,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        alt_name: Option<String>,
+    },
+    /// Replaces the first embedded image in a zero-based drawing, retaining size and crop.
+    ReplaceImage {
+        path: String,
+        drawing_index: usize,
+        image_bytes: Vec<u8>,
+        extension: String,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        alt_name: Option<String>,
+    },
     DeleteImage {
         path: String,
         /// 0-based `<w:drawing>` occurrence index inside `path`.
@@ -2639,6 +2676,26 @@ pub enum DocEdit {
         target: String,
         paragraphs: Vec<String>,
     },
+    /// Appends a floating DrawingML text box to a body or table-cell paragraph.
+    InsertTextbox {
+        path: String,
+        paragraphs: Vec<String>,
+        width_emu: u64,
+        height_emu: u64,
+        /// Horizontal offset from the column, vertical offset from the paragraph.
+        x_emu: i64,
+        y_emu: i64,
+        #[cfg_attr(feature = "serde", serde(default))]
+        wrap: FloatingWrap,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        fill_color: Option<String>,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+        border_color: Option<String>,
+    },
+    /// Removes the addressed text box, including its paired VML shape if present.
+    DeleteTextbox {
+        target: String,
+    },
     /// Adds an equation, written in the LaTeX subset of [`crate::math`], at the end of the
     /// paragraph at `path`: in line with the text, or with `display` on a line of its own.
     InsertEquation {
@@ -2652,6 +2709,10 @@ pub enum DocEdit {
     SetEquation {
         target: String,
         latex: String,
+    },
+    /// Removes the equation and its display wrapper if nothing else uses it.
+    DeleteEquation {
+        target: String,
     },
     /// Adds a paragraph holding an empty table-of-contents field for heading levels
     /// `min_level` to `max_level` (1 to 9); [`crate::DocxDocument::update_toc_bytes`] fills it.

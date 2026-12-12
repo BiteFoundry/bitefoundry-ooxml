@@ -730,6 +730,12 @@ fn every_supported_image_format_is_measured_from_its_header() {
     let cases = [
         ("png", png(120, 60), (120, 60), "image/png"),
         (".PNG", png(1, 1), (1, 1), "image/png"),
+        (
+            "gif",
+            b"GIF89a\x05\x00\x05\x00".to_vec(),
+            (5, 5),
+            "image/gif",
+        ),
         ("jpg", jpeg(0xC0, 320, 200), (320, 200), "image/jpeg"),
         ("jpeg", jpeg(0xC2, 33, 44), (33, 44), "image/jpeg"),
         ("JPEG", jpeg(0xCF, 2, 3), (2, 3), "image/jpeg"),
@@ -867,7 +873,8 @@ fn truncated_empty_or_mislabelled_images_are_refused() {
         ("webp", no_start_code),
         ("webp", no_signature),
         ("webp", webp(b"ANIM", &[0; 16])),
-        ("gif", b"GIF89a\x05\x00\x05\x00".to_vec()),
+        ("gif", b"GIF89a\x05\x00\x05".to_vec()),
+        ("gif", png(5, 5)),
         ("", png(5, 5)),
         ("svg", b"<svg/>".to_vec()),
     ];
