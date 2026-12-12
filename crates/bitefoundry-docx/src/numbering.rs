@@ -1,7 +1,7 @@
 //! `word/numbering.xml` parsing, multi-level list marker calculation (including Korean formats),
 //! and surgical `<w:numPr>` / `numbering.xml` splicing (`SetParagraphList`).
 
-use crate::edit::{canonical, scan, splice, splice_ppr_tracked, Batch};
+use crate::edit::{canonical, invalid, scan, splice, splice_ppr_tracked, Batch};
 use crate::reader::{attr, next, related_part, xml_err, xml_reader, Ns};
 use crate::types::{BodyBlock, DocxError, ListKind, ListMarker, ListSpec};
 use bitefoundry_opc::OpcPackage;
@@ -310,11 +310,19 @@ pub fn format_counter(fmt: &str, n: i32) -> String {
 
 /// One `<w:lvl>` of the built-in `kind` template.
 fn level_xml(kind: ListKind, i: usize) -> String {
+    let own = format!("%{}.", i + 1);
     let (fmt, text) = match kind {
         ListKind::Bullet => ("bullet", BULLETS[i % BULLETS.len()].to_string()),
         ListKind::Decimal => ("decimal", (1..=i + 1).map(|k| format!("%{k}.")).collect()),
-        ListKind::Ganada if i.is_multiple_of(2) => ("ganada", format!("%{}.", i + 1)),
+        ListKind::Ganada if i.is_multiple_of(2) => ("ganada", own),
         ListKind::Ganada => ("decimal", format!("%{})", i + 1)),
+        ListKind::LowerLetter => ("lowerLetter", own),
+        ListKind::UpperLetter => ("upperLetter", own),
+        ListKind::LowerRoman => ("lowerRoman", own),
+        ListKind::UpperRoman => ("upperRoman", own),
+        ListKind::Chosung => ("chosung", own),
+        ListKind::KoreanCounting => ("koreanCounting", own),
+        ListKind::DecimalEnclosedCircle => ("decimalEnclosedCircle", format!("%{}", i + 1)),
     };
     format!(
         r#"<w:lvl w:ilvl="{i}"><w:start w:val="1"/><w:numFmt w:val="{fmt}"/><w:lvlText w:val="{text}"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="{}" w:hanging="360"/></w:pPr></w:lvl>"#,
@@ -322,8 +330,15 @@ fn level_xml(kind: ListKind, i: usize) -> String {
     )
 }
 
-/// Adds a new `kind` list (its own `<w:abstractNum>` and `<w:num>`) and returns its `numId`.
-fn new_list(batch: &mut Batch<'_>, kind: ListKind) -> Result<i32, DocxError> {
+/// Adds a list instance (`<w:num>`) and returns its `numId`: of a new `kind` definition
+/// (`<w:abstractNum>`), or with `of` another instance of the definition that list uses.
+/// `restart` is a level of the instance and the number it starts at.
+fn new_list(
+    batch: &mut Batch<'_>,
+    kind: ListKind,
+    of: Option<i32>,
+    restart: Option<(u8, i32)>,
+) -> Result<i32, DocxError> {
     let part = related_part(batch.package, batch.part, "/numbering")?
         .unwrap_or_else(|| format!("{}numbering.xml", batch.part_dir()));
     let xml = match batch.read_part_pending(&part)? {
@@ -349,14 +364,30 @@ fn new_list(batch: &mut Batch<'_>, kind: ListKind) -> Result<i32, DocxError> {
     };
     let (table, first_num, tail) = parse_xml(&xml, &part)?;
     let tail = tail.ok_or_else(|| xml_err(&part, "no </w:numbering> end tag"))?;
-    let abstract_id = table.abstracts.keys().copied().max().unwrap_or(0) + 1;
     let num_id = table.nums.keys().copied().max().unwrap_or(0) + 1;
-    let levels: String = (0..9).map(|i| level_xml(kind, i)).collect();
-    let abstract_num = format!(
-        r#"<w:abstractNum w:abstractNumId="{abstract_id}"><w:multiLevelType w:val="multilevel"/>{levels}</w:abstractNum>"#
+    let (abstract_id, abstract_num) = match of {
+        Some(list) => match table.nums.get(&list) {
+            Some(num) => (num.abstract_id, String::new()),
+            None => return invalid(format!("list {list} is not in the numbering part")),
+        },
+        None => {
+            let id = table.abstracts.keys().copied().max().unwrap_or(0) + 1;
+            let levels: String = (0..9).map(|i| level_xml(kind, i)).collect();
+            let definition = format!(
+                r#"<w:abstractNum w:abstractNumId="{id}"><w:multiLevelType w:val="multilevel"/>{levels}</w:abstractNum>"#
+            );
+            (id, definition)
+        }
+    };
+    let restart = restart.map(|(level, start)| {
+        format!(
+            r#"<w:lvlOverride w:ilvl="{level}"><w:startOverride w:val="{start}"/></w:lvlOverride>"#
+        )
+    });
+    let num = format!(
+        r#"<w:num w:numId="{num_id}"><w:abstractNumId w:val="{abstract_id}"/>{}</w:num>"#,
+        restart.unwrap_or_default()
     );
-    let num =
-        format!(r#"<w:num w:numId="{num_id}"><w:abstractNumId w:val="{abstract_id}"/></w:num>"#);
     // schema order: every abstractNum, then every num, then numIdMacAtCleanup
     let edits = match first_num {
         Some(at) => vec![(at..at, abstract_num), (tail..tail, num)],
@@ -384,19 +415,20 @@ pub(crate) fn apply_set_list(
             )));
         }
         Some(spec) => {
-            let num_id = match spec.num_id {
-                Some(id) if id > 0 => id,
-                Some(group) if group < 0 => {
-                    if let Some(&existing) = batch.list_groups.get(&group) {
-                        existing
-                    } else {
-                        let created = new_list(batch, spec.kind)?;
-                        batch.list_groups.insert(group, created);
-                        created
-                    }
-                }
-                _ => new_list(batch, spec.kind)?,
+            // a restart is a new instance of the list's definition, which the group then is
+            let restart = spec.start_override.map(|start| (spec.level, start));
+            let group = spec.num_id.filter(|id| *id < 0);
+            let known = match group {
+                Some(group) => batch.list_groups.get(&group).copied(),
+                None => spec.num_id.filter(|id| *id > 0),
             };
+            let num_id = match known {
+                Some(id) if restart.is_none() => id,
+                of => new_list(batch, spec.kind, of, restart)?,
+            };
+            if let Some(group) = group {
+                batch.list_groups.insert(group, num_id);
+            }
             format!(
                 r#"<w:numPr><w:ilvl w:val="{}"/><w:numId w:val="{num_id}"/></w:numPr>"#,
                 spec.level

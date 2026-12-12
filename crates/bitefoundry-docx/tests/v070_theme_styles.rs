@@ -652,7 +652,7 @@ fn set_paragraph_style_refuses_unknown_styles_and_bad_targets() {
         Err(DocxError::InvalidEdit(m)) if m.contains("NoSuchStyle")
     ));
     assert!(matches!(
-        fails(set_style("/body/p[1]", "Heading7")),
+        fails(set_style("/body/p[1]", "Heading10")),
         Err(DocxError::InvalidEdit(_))
     ));
     assert!(matches!(

@@ -189,11 +189,12 @@ fn style(seg: &InlineSegment) -> Option<Style<'_>> {
             strike,
             vert_align,
             hyperlink,
+            double_strike,
             ..
         } => Some((
             *bold,
             *italic,
-            *strike,
+            *strike || *double_strike == Some(true),
             vert_align.unwrap_or_default(),
             hyperlink.as_deref(),
         )),

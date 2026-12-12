@@ -251,6 +251,7 @@ fn the_reader_ignores_properties_recorded_in_a_paragraph_property_change() {
         kind: ListKind::Decimal,
         level: 0,
         num_id: None,
+        start_override: None,
     });
     let path = "/body/p[1]".to_string();
     let edit = DocEdit::SetParagraphList { path, list };

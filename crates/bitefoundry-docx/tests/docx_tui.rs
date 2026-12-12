@@ -31,6 +31,11 @@ fn text(s: &str) -> InlineSegment {
         shading: None,
         caps: false,
         small_caps: false,
+        char_style: None,
+        underline_style: None,
+        double_strike: None,
+        letter_spacing_twips: None,
+        east_asia_font: None,
     }
 }
 
@@ -300,6 +305,11 @@ fn redlines_show_author_markers_in_color_and_no_color() {
                 shading: None,
                 caps: false,
                 small_caps: false,
+                char_style: None,
+                underline_style: None,
+                double_strike: None,
+                letter_spacing_twips: None,
+                east_asia_font: None,
             },
             InlineSegment::Inserted {
                 id: "1".into(),
@@ -335,6 +345,11 @@ fn redlines_show_author_markers_in_color_and_no_color() {
                 shading: None,
                 caps: false,
                 small_caps: false,
+                char_style: None,
+                underline_style: None,
+                double_strike: None,
+                letter_spacing_twips: None,
+                east_asia_font: None,
             },
             InlineSegment::LineBreak,
             text("다음 줄"),

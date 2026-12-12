@@ -198,12 +198,12 @@ fn run(text: &str) -> StyledRunInput {
     }
 }
 
-/// The run of [rich_doc] as the reader shows it: bold from its character style, struck by its
-/// double strike.
+/// The run of [rich_doc] as the reader shows it: bold from its character style, with a double
+/// strike.
 fn rich_run(text: &str) -> StyledRunInput {
     StyledRunInput {
         bold: true,
-        strike: true,
+        double_strike: Some(true),
         ..run(text)
     }
 }
@@ -326,9 +326,9 @@ fn a_font_change_merges_into_r_fonts_and_drops_only_the_theme_fonts_it_overrides
 }
 
 #[test]
-fn an_unstruck_run_loses_its_double_strike_and_nothing_else() {
+fn a_run_asked_to_drop_its_double_strike_loses_that_and_nothing_else() {
     let unstruck = StyledRunInput {
-        strike: false,
+        double_strike: Some(false),
         ..rich_run("Hello")
     };
     let xml = body(&apply(&rich_doc(), &[set(vec![unstruck], true)], false));

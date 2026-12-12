@@ -103,6 +103,7 @@ fn echo(p: &ParagraphData) -> Vec<StyledRunInput> {
             shading,
             caps,
             small_caps,
+            ..
         } => Some(StyledRunInput {
             text: text.clone(),
             bold: *bold,
@@ -118,6 +119,11 @@ fn echo(p: &ParagraphData) -> Vec<StyledRunInput> {
             shading: shading.clone(),
             caps: *caps,
             small_caps: *small_caps,
+            char_style: None,
+            underline_style: None,
+            double_strike: None,
+            letter_spacing_twips: None,
+            east_asia_font: None,
         }),
         _ => None,
     });
@@ -297,6 +303,11 @@ fn styles_inherit_through_based_on_and_explicit_off_overrides() {
             shading: None,
             caps: false,
             small_caps: false,
+            char_style: None,
+            underline_style: None,
+            double_strike: None,
+            letter_spacing_twips: None,
+            east_asia_font: Some("Batang".into()),
         },
         "Child -> Base -> Loop (cycle stops) -> docDefaults"
     );
@@ -317,6 +328,11 @@ fn styles_inherit_through_based_on_and_explicit_off_overrides() {
             shading: None,
             caps: false,
             small_caps: false,
+            char_style: None,
+            underline_style: None,
+            double_strike: None,
+            letter_spacing_twips: None,
+            east_asia_font: None,
         },
         "direct formatting wins; auto color is no color"
     );

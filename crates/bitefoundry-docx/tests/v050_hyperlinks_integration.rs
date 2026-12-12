@@ -294,6 +294,7 @@ fn mixed_package_batch_image_list_comment_hyperlink_on_blank_and_shipped_contrac
                 kind: ListKind::Ganada,
                 level: 0,
                 num_id: None,
+                start_override: None,
             }),
         },
         DocEdit::AddComment {
@@ -338,6 +339,7 @@ fn mixed_package_batch_image_list_comment_hyperlink_on_blank_and_shipped_contrac
                 kind: ListKind::Decimal,
                 level: 0,
                 num_id: None,
+                start_override: None,
             }),
         },
         DocEdit::ReplyComment {
@@ -430,6 +432,7 @@ fn generate_word_com_roundtrip_fixtures() {
                 kind: ListKind::Ganada,
                 level: 0,
                 num_id: None,
+                start_override: None,
             }),
         },
         DocEdit::InsertParagraphAfter {
@@ -518,6 +521,7 @@ fn generate_word_com_roundtrip_fixtures() {
                 kind: ListKind::Ganada,
                 level: 0,
                 num_id: Some(num_id),
+                start_override: None,
             }),
         },
         DocEdit::ReplyComment {

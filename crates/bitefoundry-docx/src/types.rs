@@ -265,13 +265,25 @@ pub enum VertAlign {
 }
 
 /// Authorable built-in list templates for [`ListSpec`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum ListKind {
+    #[default]
     Bullet,
     Decimal,
     Ganada,
+    /// `a.`, `b.`, ... on every level; the six kinds after it number every level alike too.
+    LowerLetter,
+    UpperLetter,
+    LowerRoman,
+    UpperRoman,
+    /// `ㄱ.`, `ㄴ.`, ...
+    Chosung,
+    /// `일.`, `이.`, ...
+    KoreanCounting,
+    /// `①`, `②`, ... with no period after the number.
+    DecimalEnclosedCircle,
 }
 
 /// Resolved list membership & computed marker for a paragraph (`word/numbering.xml`).
@@ -285,9 +297,10 @@ pub struct ListMarker {
 }
 
 /// Specification for assigning or continuing a list on a paragraph via [`DocEdit::SetParagraphList`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ListSpec {
+    #[cfg_attr(feature = "serde", serde(default))]
     pub kind: ListKind,
     #[cfg_attr(feature = "serde", serde(default))]
     pub level: u8,
@@ -297,6 +310,14 @@ pub struct ListSpec {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub num_id: Option<i32>,
+    /// Restarts the numbering of `level` at this value: the paragraph goes into a new list
+    /// instance (`<w:num>` with a `<w:startOverride>`) of the definition `num_id` uses, or of
+    /// a new `kind` list when `num_id` is `None`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub start_override: Option<i32>,
 }
 
 /// Table cell vertical alignment (`<w:tcPr><w:vAlign w:val="..."/>`).
@@ -619,6 +640,42 @@ pub enum InlineSegment {
         /// `<w:smallCaps/>`: shown in small capitals; the text keeps the characters as typed.
         #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
         small_caps: bool,
+        /// Character style of the run (`<w:rStyle>`), by `w:styleId`. `None` leaves the run's
+        /// character style as it is.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        char_style: Option<String>,
+        /// `w:val` of `<w:u>` (`single`, `double`, `dotted`, `dash`, `wave`, `thick`, `words`, ...) of
+        /// an underlined run; `none` switches underlining off. `None` with `underline` on keeps the
+        /// underline the run has, or writes `single`.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        underline_style: Option<String>,
+        /// `<w:dstrike/>`, apart from `strike`: `Some(true)` sets it, `Some(false)` takes it away,
+        /// `None` leaves it as it is.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        double_strike: Option<bool>,
+        /// Character spacing (`<w:spacing w:val>`) in twips, negative for condensed text. `None`
+        /// leaves it as it is.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        letter_spacing_twips: Option<i32>,
+        /// East Asian font (`w:rFonts/@w:eastAsia`) where it is not `font`. `None` leaves it as it
+        /// is, unless `font` is set, which then names the East Asian font too.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        east_asia_font: Option<String>,
     },
     Inserted {
         id: String,
@@ -1644,6 +1701,122 @@ pub struct StyledRunInput {
     /// `<w:smallCaps/>`: shown in small capitals; the text keeps the characters as typed.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
     pub small_caps: bool,
+    /// Character style of the run (`<w:rStyle>`), by `w:styleId`. `None` leaves the run's
+    /// character style as it is.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub char_style: Option<String>,
+    /// `w:val` of `<w:u>` (`single`, `double`, `dotted`, `dash`, `wave`, `thick`, `words`, ...) of
+    /// an underlined run; `none` switches underlining off. `None` with `underline` on keeps the
+    /// underline the run has, or writes `single`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub underline_style: Option<String>,
+    /// `<w:dstrike/>`, apart from `strike`: `Some(true)` sets it, `Some(false)` takes it away,
+    /// `None` leaves it as it is.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub double_strike: Option<bool>,
+    /// Character spacing (`<w:spacing w:val>`) in twips, negative for condensed text. `None`
+    /// leaves it as it is.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub letter_spacing_twips: Option<i32>,
+    /// East Asian font (`w:rFonts/@w:eastAsia`) where it is not `font`. `None` leaves it as it
+    /// is, unless `font` is set, which then names the East Asian font too.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub east_asia_font: Option<String>,
+}
+
+/// Paragraph formatting of a style, for [`DocEdit::UpsertStyle`]; a `None` field is left as the
+/// style has it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct StyleParaProps {
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub align: Option<ParagraphAlign>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub spacing: Option<ParagraphSpacing>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub indent: Option<ParagraphIndent>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub keep_next: Option<bool>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub keep_lines: Option<bool>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub page_break_before: Option<bool>,
+    /// Outline level 1..=9 (`<w:outlineLvl>` 0..=8): paragraphs of the style are headings.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub heading_level: Option<u8>,
+}
+
+/// What `<w:docDefaults>` of the styles part gives every paragraph and run that sets nothing
+/// else; `None` for what it leaves unset.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DocDefaults {
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub font: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub east_asia_font: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub font_size_half_pt: Option<u16>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub color: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub spacing: Option<ParagraphSpacing>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub align: Option<ParagraphAlign>,
 }
 
 /// One structural or content edit in a [`crate::DocxDocument::apply_edits_bytes`] batch.
@@ -2133,6 +2306,90 @@ pub enum DocEdit {
         lock: SdtLock,
         #[cfg_attr(feature = "serde", serde(default))]
         value: Option<SdtValue>,
+    },
+    /// Adds the paragraph style `style_id` (a character style with `is_character`) to the styles
+    /// part, or changes the one it has: what is `None` stays as the style has it, and so does
+    /// every child this edit has no field for. `name` of a new style defaults to its id.
+    /// `is_default: Some(true)` makes it the default style of its type and takes that mark off
+    /// the style that had it. Of `run_props` the text and hyperlink are ignored; its on/off
+    /// fields are written as given. Edits after this one in the batch see the style.
+    UpsertStyle {
+        style_id: String,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        name: Option<String>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        is_character: bool,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        based_on: Option<String>,
+        /// Style of the paragraph that follows one of this style; paragraph styles only.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        next: Option<String>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        is_default: Option<bool>,
+        /// `<w:qFormat/>`: shown in the style gallery.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        quick_format: Option<bool>,
+        /// Paragraph styles only.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        para_props: Option<Box<StyleParaProps>>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        run_props: Option<Box<StyledRunInput>>,
+    },
+    /// Sets document defaults (`<w:docDefaults>`, the first child of the styles part): what is
+    /// `None` stays as it is. `font` names the Latin font and `east_asia_font` the East Asian
+    /// one, each in place of the theme font of its script.
+    SetDocDefaults {
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        font: Option<String>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        east_asia_font: Option<String>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        font_size_half_pt: Option<u16>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        color: Option<String>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        spacing: Option<ParagraphSpacing>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        align: Option<ParagraphAlign>,
     },
 }
 

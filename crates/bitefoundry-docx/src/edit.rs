@@ -13,9 +13,9 @@ use crate::reader::{
     RunProps, Styles, Tracker, HIGHLIGHTS,
 };
 use crate::types::{
-    DocEdit, DocTarget, DocxError, EditOptions, EditOutcome, HeaderFooterAction, ParagraphAlign,
-    ParagraphIndent, ParagraphSpacing, PropChange, SdtInsertKind, SdtLock, StyledRunInput,
-    VertAlign,
+    DocEdit, DocTarget, DocxError, EditOptions, EditOutcome, HeaderFooterAction, ListSpec,
+    ParagraphAlign, ParagraphIndent, ParagraphSpacing, PropChange, SdtInsertKind, SdtLock,
+    StyledRunInput, VertAlign,
 };
 use crate::DocxDocument;
 use bitefoundry_opc::{
@@ -135,10 +135,7 @@ pub(crate) fn check_chars(text: &str) -> Result<(), DocxError> {
 fn validate(edit: &DocEdit) -> Result<(), DocxError> {
     let (runs, level) = match edit {
         DocEdit::SetParagraph { runs, spacing, .. } => {
-            let rule = spacing.as_ref().and_then(|s| s.line_rule.as_deref());
-            if let Some(r) = rule.filter(|r| !matches!(*r, "auto" | "exact" | "atLeast")) {
-                return invalid(format!("line rule {r:?} is not auto, exact or atLeast"));
-            }
+            check_line_rule(spacing.as_ref())?;
             (runs, None)
         }
         DocEdit::SetParagraphProps {
@@ -148,10 +145,7 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
             shading,
             ..
         } => {
-            let rule = spacing.as_ref().and_then(|s| s.line_rule.as_deref());
-            if let Some(r) = rule.filter(|r| !matches!(*r, "auto" | "exact" | "atLeast")) {
-                return invalid(format!("line rule {r:?} is not auto, exact or atLeast"));
-            }
+            check_line_rule(spacing.as_ref())?;
             return crate::para_box::ppr_sets(None, tabs, borders, shading).map(|_| ());
         }
         DocEdit::SetParagraphStyle { style_id, .. } => {
@@ -161,12 +155,7 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
             return check_chars(style_id);
         }
         DocEdit::SetParagraphList { list, .. } => {
-            if let Some(spec) = list {
-                if spec.level > 8 {
-                    return invalid(format!("list level {} is not 0..=8", spec.level));
-                }
-            }
-            return Ok(());
+            return list.as_ref().map_or(Ok(()), check_list);
         }
         DocEdit::InsertParagraphAfter {
             runs,
@@ -181,9 +170,7 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
                 }
                 check_chars(id)?;
             }
-            if let Some(spec) = list.as_ref().filter(|s| s.level > 8) {
-                return invalid(format!("list level {} is not 0..=8", spec.level));
-            }
+            list.as_ref().map_or(Ok(()), check_list)?;
             (runs, *heading_level)
         }
         DocEdit::DeleteTable { path } => {
@@ -296,6 +283,62 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
             HeaderFooterAction::Set { text_runs, .. } => (text_runs, None),
             HeaderFooterAction::Clear | HeaderFooterAction::Inherit => return Ok(()),
         },
+        DocEdit::UpsertStyle {
+            style_id,
+            name,
+            is_character,
+            based_on,
+            next,
+            para_props,
+            run_props,
+            ..
+        } => {
+            if style_id.trim().is_empty() {
+                return invalid("style id is empty".into());
+            }
+            let texts = [
+                Some(style_id),
+                name.as_ref(),
+                based_on.as_ref(),
+                next.as_ref(),
+            ];
+            texts
+                .into_iter()
+                .flatten()
+                .try_for_each(|t| check_chars(t))?;
+            if *is_character && (para_props.is_some() || next.is_some()) {
+                return invalid(
+                    "a character style has no paragraph properties or next style".into(),
+                );
+            }
+            if let Some(p) = para_props {
+                check_line_rule(p.spacing.as_ref())?;
+                if let Some(n) = p.heading_level.filter(|n| !(1..=9).contains(n)) {
+                    return invalid(format!("heading level {n} is not 1..=9"));
+                }
+            }
+            if run_props.as_ref().is_some_and(|r| r.char_style.is_some()) {
+                return invalid("the run properties of a style name no character style".into());
+            }
+            return run_props.as_ref().map_or(Ok(()), |r| check_run(r));
+        }
+        DocEdit::SetDocDefaults {
+            font,
+            east_asia_font,
+            font_size_half_pt,
+            color,
+            spacing,
+            ..
+        } => {
+            check_line_rule(spacing.as_ref())?;
+            return check_run(&StyledRunInput {
+                font: font.clone(),
+                east_asia_font: east_asia_font.clone(),
+                font_size_half_pt: *font_size_half_pt,
+                color: color.clone(),
+                ..StyledRunInput::default()
+            });
+        }
         // nothing to check before the edit runs; a new variant has to be placed here or above
         DocEdit::DeleteParagraph { .. }
         | DocEdit::InsertTable { .. }
@@ -321,24 +364,90 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
     if let Some(n) = level.filter(|n| !(1..=9).contains(n)) {
         return invalid(format!("heading level {n} is not 1..=9"));
     }
-    for run in runs {
-        check_chars(&run.text)?;
-        check_chars(run.font.as_deref().unwrap_or(""))?;
-        check_chars(run.hyperlink.as_deref().unwrap_or(""))?;
-        if let Some(c) = run.color.as_deref().filter(|c| hex_color(c).is_none()) {
-            return invalid(format!("color {c:?} is not 6 hex digits"));
-        }
-        if let Some(c) = run.shading.as_deref().filter(|c| hex_color(c).is_none()) {
-            return invalid(format!("shading {c:?} is not 6 hex digits"));
-        }
-        if let Some(h) = run.highlight.as_deref().filter(|h| !HIGHLIGHTS.contains(h)) {
-            return invalid(format!("highlight {h:?} is not an OOXML highlight color"));
-        }
-        if let Some(s) = run.font_size_half_pt.filter(|s| !(2..=3200).contains(s)) {
-            return invalid(format!("font size {s} half-points is not 2..=3200"));
-        }
+    runs.iter().try_for_each(check_run)
+}
+
+/// The `ST_Underline` values.
+const UNDERLINES: [&str; 18] = [
+    "single",
+    "words",
+    "double",
+    "thick",
+    "dotted",
+    "dottedHeavy",
+    "dash",
+    "dashedHeavy",
+    "dashLong",
+    "dashLongHeavy",
+    "dotDash",
+    "dashDotHeavy",
+    "dotDotDash",
+    "dashDotDotHeavy",
+    "wave",
+    "wavyHeavy",
+    "wavyDouble",
+    "none",
+];
+
+fn check_run(run: &StyledRunInput) -> Result<(), DocxError> {
+    let texts = [
+        Some(&run.text),
+        run.font.as_ref(),
+        run.hyperlink.as_ref(),
+        run.char_style.as_ref(),
+        run.east_asia_font.as_ref(),
+    ];
+    texts
+        .into_iter()
+        .flatten()
+        .try_for_each(|t| check_chars(t))?;
+    if let Some(c) = run.color.as_deref().filter(|c| hex_color(c).is_none()) {
+        return invalid(format!("color {c:?} is not 6 hex digits"));
+    }
+    if let Some(c) = run.shading.as_deref().filter(|c| hex_color(c).is_none()) {
+        return invalid(format!("shading {c:?} is not 6 hex digits"));
+    }
+    let known = |h: &&str| *h == "none" || HIGHLIGHTS.contains(h);
+    if let Some(h) = run.highlight.as_deref().filter(|h| !known(h)) {
+        return invalid(format!("highlight {h:?} is not an OOXML highlight color"));
+    }
+    if let Some(s) = run.font_size_half_pt.filter(|s| !(2..=3200).contains(s)) {
+        return invalid(format!("font size {s} half-points is not 2..=3200"));
+    }
+    let underline = run.underline_style.as_deref();
+    if let Some(u) = underline.filter(|u| !UNDERLINES.contains(u)) {
+        return invalid(format!("underline style {u:?} is not an OOXML underline"));
     }
     Ok(())
+}
+
+fn check_line_rule(spacing: Option<&ParagraphSpacing>) -> Result<(), DocxError> {
+    let rule = spacing.and_then(|s| s.line_rule.as_deref());
+    match rule.filter(|r| !matches!(*r, "auto" | "exact" | "atLeast")) {
+        Some(r) => invalid(format!("line rule {r:?} is not auto, exact or atLeast")),
+        None => Ok(()),
+    }
+}
+
+fn check_list(spec: &ListSpec) -> Result<(), DocxError> {
+    if spec.level > 8 {
+        return invalid(format!("list level {} is not 0..=8", spec.level));
+    }
+    match spec.start_override.filter(|n| *n < 0) {
+        Some(n) => invalid(format!("list start {n} is below 0")),
+        None => Ok(()),
+    }
+}
+
+/// Whether `run` is to be underlined, and the `<w:u>` value it names for that.
+fn underline_of(run: &StyledRunInput) -> (bool, Option<&str>) {
+    let style = run.underline_style.as_deref();
+    let on = run.underline && style != Some("none");
+    (on, style.filter(|_| on))
+}
+
+fn val_xml(name: &str, val: &str) -> String {
+    format!(r#"<w:{name} w:val="{}"/>"#, escape(val))
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` for the current time.
@@ -1132,7 +1241,7 @@ fn put_ppr(xml: &str, para: &Para, span: Range<usize>, ppr: String) -> String {
     splice(xml, vec![(edit_span, ppr)])
 }
 
-fn build_ppr_sets(
+pub(crate) fn build_ppr_sets(
     align: Option<&ParagraphAlign>,
     spacing: Option<&ParagraphSpacing>,
     indent: Option<&ParagraphIndent>,
@@ -1231,6 +1340,17 @@ pub(crate) fn run_xml(rpr: &str, text: &str, tag: &str) -> String {
     out + "</w:r>"
 }
 
+/// [`gen_rpr`] for a new run, whose direct formatting is written against the character style it
+/// names.
+fn new_rpr(styles: &crate::reader::Styles, run: &StyledRunInput, base: &RunProps) -> String {
+    let mut styled = RunProps::default();
+    styled.char_style.clone_from(&run.char_style);
+    match run.char_style {
+        Some(_) => gen_rpr(run, &styles.char_base(&styled, base)),
+        None => gen_rpr(run, base),
+    }
+}
+
 /// The `<w:rPr>` that makes a run look like `run` in a paragraph whose style gives `base`: only
 /// what differs from `base` is written, in schema order.
 pub(crate) fn gen_rpr(run: &StyledRunInput, base: &RunProps) -> String {
@@ -1240,11 +1360,18 @@ pub(crate) fn gen_rpr(run: &StyledRunInput, base: &RunProps) -> String {
             out.push_str(&format!("<w:{name}{}/>", if on { yes } else { no }));
         }
     };
-    let inherited = |f: &str| base.fonts.iter().all(|b| b.as_deref() == Some(f));
-    if let Some(font) = run.font.as_deref().filter(|f| !inherited(f)) {
-        let font = escape(font);
+    out.extend(run.char_style.as_deref().map(|s| val_xml("rStyle", s)));
+    let east = run.east_asia_font.as_deref().or(run.font.as_deref());
+    let wanted = [run.font.as_deref(), east];
+    let inherited = (0..2).all(|i| wanted[i].is_none_or(|f| base.fonts[i].as_deref() == Some(f)));
+    if !inherited {
+        let latin = run.font.as_deref().map(|f| escape(f).to_string());
+        let latin = latin.map(|f| format!(r#" w:ascii="{f}" w:hAnsi="{f}""#));
+        let east = east.map(|f| format!(r#" w:eastAsia="{}""#, escape(f)));
         out.push_str(&format!(
-            r#"<w:rFonts w:ascii="{font}" w:hAnsi="{font}" w:eastAsia="{font}"/>"#
+            "<w:rFonts{}{}/>",
+            latin.unwrap_or_default(),
+            east.unwrap_or_default()
         ));
     }
     toggle(&mut out, 0, run.bold, "b", "", r#" w:val="0""#);
@@ -1259,21 +1386,33 @@ pub(crate) fn gen_rpr(run: &StyledRunInput, base: &RunProps) -> String {
         r#" w:val="0""#,
     );
     toggle(&mut out, 3, run.strike, "strike", "", r#" w:val="0""#);
+    let double = run
+        .double_strike
+        .filter(|on| *on != (base.dstrike == Some(true)));
+    out.extend(double.map(|on| on_off("dstrike", on).1));
     let color = run.color.as_deref().and_then(hex_color);
     if let Some(color) = color.filter(|c| base.color() != Some(c.as_str())) {
         out.push_str(&format!(r#"<w:color w:val="{color}"/>"#));
     }
+    let wide = |n: &i32| base.spacing.unwrap_or(0) != *n;
+    let wide = run.letter_spacing_twips.filter(wide);
+    out.extend(wide.map(|n| val_xml("spacing", &n.to_string())));
     if let Some(size) = run.font_size_half_pt.filter(|s| base.size != Some(*s)) {
         out.push_str(&format!(
             r#"<w:sz w:val="{size}"/><w:szCs w:val="{size}"/>"#
         ));
     }
+    // `none` is written whatever `base` says: it is what takes an inherited highlight away
     let highlight = run.highlight.as_deref();
     if let Some(h) = highlight.filter(|h| base.highlight() != Some(h)) {
         out.push_str(&format!(r#"<w:highlight w:val="{h}"/>"#));
     }
-    let (single, none) = (r#" w:val="single""#, r#" w:val="none""#);
-    toggle(&mut out, 2, run.underline, "u", single, none);
+    let (on, line) = underline_of(run);
+    let inherited = base.underline.as_deref().unwrap_or("single");
+    if on != base.flag(2) || line.is_some_and(|l| l != inherited) {
+        let line = if on { line.unwrap_or("single") } else { "none" };
+        out.push_str(&val_xml("u", line));
+    }
     let shading = run.shading.as_deref().and_then(hex_color);
     if let Some(fill) = shading.filter(|f| base.shading() != Some(f.as_str())) {
         out.push_str(&crate::para_box::shd_xml(&fill));
@@ -1316,8 +1455,10 @@ fn change<T: PartialEq>(
 /// properties whose look changes are written, removed where `base` already gives the look, in
 /// [`RPR_ORDER`]; every other child (`<w:rStyle>`, `<w:lang>`, `<w:bCs>`, `<w14:ligatures>`, ...)
 /// and every other `<w:rFonts>` attribute stays as it is. With `exact`, a font, size, color,
-/// highlight, shading or vertical alignment `run` leaves unset goes back to `base`.
-fn restyle_rpr(
+/// highlight, shading or vertical alignment `run` leaves unset goes back to `base`; a character
+/// style, underline style, double strike, character spacing or East Asian font it leaves unset
+/// stays as written.
+pub(crate) fn restyle_rpr(
     live: &str,
     run: &StyledRunInput,
     now: &RunProps,
@@ -1326,6 +1467,24 @@ fn restyle_rpr(
 ) -> String {
     let kids = crate::page_setup::children(live, "").unwrap_or_default();
     let mut sets: Vec<(&str, String)> = Vec::new();
+    let styled = kids.iter().find(|k| k.name == "rStyle");
+    let styled = styled.and_then(|k| k.attr("val"));
+    let style = run.char_style.as_deref().map(|s| escape(s).to_string());
+    if let Some(style) = style.filter(|s| styled != Some(s.as_str())) {
+        sets.push(("rStyle", format!(r#"<w:rStyle w:val="{style}"/>"#)));
+    }
+    let double = |p: &RunProps| p.dstrike == Some(true);
+    if let Some(on) = run.double_strike.filter(|on| *on != double(now)) {
+        let (_, set) = on_off("dstrike", on);
+        let inherited = on == double(base);
+        sets.push(("dstrike", if inherited { String::new() } else { set }));
+    }
+    let wide = |p: &RunProps| p.spacing.unwrap_or(0);
+    if let Some(n) = run.letter_spacing_twips.filter(|n| *n != wide(now)) {
+        let set = val_xml("spacing", &n.to_string());
+        let inherited = n == wide(base);
+        sets.push(("spacing", if inherited { String::new() } else { set }));
+    }
     let flags = [
         (0, run.bold, "b"),
         (1, run.italic, "i"),
@@ -1343,15 +1502,14 @@ fn restyle_rpr(
                 set
             },
         ));
-        if name == "strike" {
-            // the reader takes a double strike for a strike, so it goes with the look
-            sets.push(("dstrike", String::new()));
-        }
     }
     let text = |s: &str| Some(s.to_string());
     let font = run.font.as_deref();
     let fonts = |p: &RunProps| Some(p.fonts.clone());
-    let named = font.filter(|f| now.fonts != [text(f), text(f)]);
+    let east = run.east_asia_font.as_deref();
+    // a font named alone is the one the run shows already when its Latin font is that
+    let shows = |f: &str| now.fonts[0].as_deref() == Some(f);
+    let named = font.filter(|f| !shows(f) || east.is_some_and(|e| now.fonts[1] != text(e)));
     let all = |f: &str| [text(f), text(f)];
     let asked = change(named.map(all), None, fonts(base), exact && font.is_none());
     let old = kids.iter().find(|k| k.name == "rFonts");
@@ -1359,17 +1517,29 @@ fn restyle_rpr(
     let plain = ["ascii", "hAnsi", "eastAsia"];
     let written =
         |k: &crate::page_setup::Kid| plain.iter().chain(&themed).any(|a| k.attr(a).is_some());
+    let mut changes: Vec<(&str, Option<String>)> = Vec::new();
     if asked
         .as_ref()
         .is_some_and(|f| f.is_some() || old.is_some_and(written))
     {
         let value = asked.flatten().and(font).map(|f| escape(f).to_string());
-        let changes = plain.iter().map(|a| (*a, value.clone()));
-        let changes = changes.chain(themed.iter().map(|a| (*a, None)));
-        sets.push((
-            "rFonts",
-            crate::page_setup::with_attrs("rFonts", old, changes.collect()),
-        ));
+        // an East Asian font of its own outlives the Latin font going back to `base`
+        let attr = |a: &str| old.and_then(|k| k.attr(a));
+        let own = value.is_none() && attr("eastAsia").is_some_and(|e| attr("ascii") != Some(e));
+        let kept = |a: &&&str| !(own && a.starts_with("eastAsia"));
+        changes.extend(plain.iter().filter(kept).map(|a| (*a, value.clone())));
+        changes.extend(themed.iter().filter(kept).map(|a| (*a, None)));
+    }
+    // the East Asian font alone: the other fonts and their theme fonts stay
+    let shown = |e: &&str| now.fonts[1].as_deref() != Some(*e);
+    if let Some(e) = east.filter(|e| !changes.is_empty() || shown(e)) {
+        let inherited = base.fonts[1].as_deref() == Some(e) && named.is_none();
+        let value = (!inherited).then(|| escape(e).to_string());
+        changes.extend([("eastAsia", value), ("eastAsiaTheme", None)]);
+    }
+    if !changes.is_empty() {
+        let fonts = crate::page_setup::with_attrs("rFonts", old, changes);
+        sets.push(("rFonts", fonts));
     }
     if let Some(size) = change(run.font_size_half_pt, now.size, base.size, exact) {
         let val = |name: &str| size.map(|s| format!(r#"<w:{name} w:val="{s}"/>"#));
@@ -1386,14 +1556,23 @@ fn restyle_rpr(
         now.highlight().and_then(text),
         base.highlight().and_then(text),
     );
-    if let Some(mark) = change(run.highlight.clone(), was, plain_mark, exact) {
+    if run.highlight.as_deref() == Some("none") {
+        // an explicit `none` only where the style would show a highlight
+        if now.highlight().is_some() {
+            let none = val_xml("highlight", "none");
+            let plain = base.highlight().is_none();
+            sets.push(("highlight", if plain { String::new() } else { none }));
+        }
+    } else if let Some(mark) = change(run.highlight.clone(), was, plain_mark, exact) {
         let xml = mark.map(|h| format!(r#"<w:highlight w:val="{h}"/>"#));
         sets.push(("highlight", xml.unwrap_or_default()));
     }
-    if run.underline != now.flag(2) {
-        let val = if run.underline { "single" } else { "none" };
-        let xml = format!(r#"<w:u w:val="{val}"/>"#);
-        let inherited = run.underline == base.flag(2);
+    let (on, line) = underline_of(run);
+    let drawn = |p: &RunProps| p.underline.clone().unwrap_or_else(|| "single".to_string());
+    if on != now.flag(2) || line.is_some_and(|l| l != drawn(now)) {
+        let line = if on { line.unwrap_or("single") } else { "none" };
+        let inherited = on == base.flag(2) && (!on || line == drawn(base));
+        let xml = val_xml("u", line);
         sets.push(("u", if inherited { String::new() } else { xml }));
     }
     let shading = run.shading.as_deref().and_then(hex_color);
@@ -1425,7 +1604,9 @@ fn restyle_rpr(
 /// shading or vertical alignment asks for nothing.
 fn differs(now: &RunProps, run: &StyledRunInput) -> bool {
     let (caps, small) = (run.caps, run.small_caps);
-    let flags = [run.bold, run.italic, run.underline, run.strike, caps, small];
+    let (underline, line) = underline_of(run);
+    let flags = [run.bold, run.italic, underline, run.strike, caps, small];
+    let mark = run.highlight.as_deref();
     let color = run.color.as_deref().and_then(hex_color);
     let shading = run.shading.as_deref().and_then(hex_color);
     (0..flags.len()).any(|i| flags[i] != now.flag(i))
@@ -1436,10 +1617,19 @@ fn differs(now: &RunProps, run: &StyledRunInput) -> bool {
             .is_some_and(|f| !now.fonts.contains(&Some(f.clone())))
         || run.font_size_half_pt.is_some_and(|s| now.size != Some(s))
         || color.is_some_and(|c| now.color() != Some(c.as_str()))
-        || (run.highlight.is_some() && now.highlight() != run.highlight.as_deref())
+        || mark.is_some_and(|h| now.highlight() != Some(h).filter(|h| *h != "none"))
         || run
             .vert_align
             .is_some_and(|v| now.vert_align.unwrap_or_default() != v)
+        || run.char_style.is_some() && now.char_style != run.char_style
+        || line.is_some_and(|l| now.underline.as_deref().unwrap_or("single") != l)
+        || run
+            .double_strike
+            .is_some_and(|on| on != (now.dstrike == Some(true)))
+        || run
+            .letter_spacing_twips
+            .is_some_and(|n| n != now.spacing.unwrap_or(0))
+        || run.east_asia_font.is_some() && now.fonts[1] != run.east_asia_font
 }
 
 /// Matched `(old, new)` character pairs of a longest common subsequence after trimming the common
@@ -2044,6 +2234,14 @@ impl Batch<'_> {
             DocEdit::SetParagraphStyle { path, style_id } => {
                 crate::styles_edit::set_paragraph_style(self, xml, path, style_id)
             }
+            DocEdit::UpsertStyle { .. } => {
+                crate::styles_edit::upsert_style(self, edit)?;
+                Ok(xml.to_string())
+            }
+            DocEdit::SetDocDefaults { .. } => {
+                crate::styles_edit::set_doc_defaults(self, edit)?;
+                Ok(xml.to_string())
+            }
             DocEdit::SetParagraphList { path, list } => {
                 crate::numbering::apply_set_list(self, xml, path, list.as_ref())
             }
@@ -2055,6 +2253,7 @@ impl Batch<'_> {
                 style_id,
                 list,
             } => {
+                self.check_char_styles(runs)?;
                 let found = scan(xml, self.part, None)?;
                 let (at, created, _) = self.insertion(&found, after_path, true)?;
                 // a paragraph right after one inside a block control lands inside that control
@@ -2082,7 +2281,7 @@ impl Batch<'_> {
                     if text.is_empty() {
                         continue;
                     }
-                    let mut piece = run_xml(&gen_rpr(r, &plain), &text, "t");
+                    let mut piece = run_xml(&new_rpr(&self.styles, r, &plain), &text, "t");
                     if self.track_all {
                         piece = format!("{}{piece}</w:ins>", self.revision("ins", None));
                     }
@@ -2730,6 +2929,15 @@ impl Batch<'_> {
         Ok((n, rel_id))
     }
 
+    /// Refuses a run that names a character style the document, as the batch left it, lacks.
+    fn check_char_styles(&self, runs: &[StyledRunInput]) -> Result<(), DocxError> {
+        let named = runs.iter().filter_map(|r| r.char_style.as_deref());
+        match named.into_iter().find(|id| !self.styles.has_char(id)) {
+            Some(id) => invalid(format!("character style {id:?} is not in this document")),
+            None => Ok(()),
+        }
+    }
+
     fn set_paragraph(
         &mut self,
         xml: &str,
@@ -2739,6 +2947,7 @@ impl Batch<'_> {
         ppr: &[(&str, String)],
         preserve: bool,
     ) -> Result<String, DocxError> {
+        self.check_char_styles(runs)?;
         let base = self.styles.para_props(p.style.as_deref());
         let mut new: Vec<(char, usize)> = Vec::new();
         for (r, run) in runs.iter().enumerate() {
@@ -2814,9 +3023,11 @@ impl Batch<'_> {
             for &(c, r) in &new[range.clone()] {
                 let (rpr, orig_link) = match host {
                     Some((hosted, orig)) => {
-                        (hosted(r).unwrap_or_else(|| gen_rpr(&runs[r], &base)), orig)
+                        let styles = &emit.batch.styles;
+                        let rpr = hosted(r).unwrap_or_else(|| new_rpr(styles, &runs[r], &base));
+                        (rpr, orig)
                     }
-                    None => (gen_rpr(&runs[r], &base), None),
+                    None => (new_rpr(&emit.batch.styles, &runs[r], &base), None),
                 };
                 let link = if p.edit_hyperlinks {
                     link_for(orig_link, runs[r].hyperlink.as_deref())
@@ -2867,6 +3078,22 @@ impl Batch<'_> {
             let (live_rpr, _) = split_change(raw_rpr);
             // what the run's direct formatting is written against: its character style, if any
             let char_base = emit.batch.styles.char_base(&run.props, &base);
+            // the same two for an input run that gives this run another character style
+            let restyled_look = |r: &StyledRunInput| {
+                let other = |id: &&String| run.props.char_style.as_ref() != Some(*id);
+                let mut direct = run.props.clone();
+                direct.char_style = Some(r.char_style.as_ref().filter(other)?.clone());
+                let styles = &emit.batch.styles;
+                Some((
+                    styles.run_props(&direct, &base),
+                    styles.char_base(&direct, &base),
+                ))
+            };
+            let restyled_look: Vec<_> = runs.iter().map(restyled_look).collect();
+            let restyle = |live: &str, r: usize, exact: bool| match &restyled_look[r] {
+                Some((now, char_base)) => restyle_rpr(live, &runs[r], now, char_base, exact),
+                None => restyle_rpr(live, &runs[r], &now, &char_base, exact),
+            };
             // the run's own properties for new text that asks for its look: as written with
             // `preserve`, else as the text it keeps gets them
             let hosted = |r: usize| {
@@ -2874,7 +3101,7 @@ impl Batch<'_> {
                     return Some(live_rpr.clone());
                 }
                 let fits = !preserve && same_link(r) && !differs(&now, &runs[r]);
-                fits.then(|| restyle_rpr(&live_rpr, &runs[r], &now, &char_base, true))
+                fits.then(|| restyle(&live_rpr, r, true))
             };
             let host: Host = Some((&hosted, unit.link));
             for piece in &run.pieces {
@@ -2892,7 +3119,7 @@ impl Batch<'_> {
                     Some(j) if restyled(j) => {
                         let r_idx = new[j].1;
                         let (live, change) = split_change(raw_rpr);
-                        let rpr = restyle_rpr(&live, &runs[r_idx], &now, &char_base, !preserve);
+                        let rpr = restyle(&live, r_idx, !preserve);
                         let link = if p.edit_hyperlinks {
                             link_for(unit.link, runs[r_idx].hyperlink.as_deref())
                         } else {

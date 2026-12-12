@@ -53,17 +53,18 @@ pub use table_ops::{resolve_table_footprints, CellFootprint};
 pub use toc::{TocEntryInput, TocInfo};
 pub use types::{
     BodyBlock, BorderSpec, CellBorders, CellVAlign, ChartSeries, ChartSummary, ColumnSpec,
-    CommentItem, CompareOutcome, CoreProperties, DiffEntry, DiffKind, DocDiff, DocEdit, DocOutline,
-    DocStats, DocTarget, DocumentProtection, DocxError, EditOptions, EditOutcome, FillChange,
-    FillOutcome, FloatingAnchor, FloatingWrap, GetContent, HeaderFooterAction, HeaderFooterKind,
-    HeaderFooterRef, HeaderFooterSlot, HeadingItem, InlineSegment, ListKind, ListMarker, ListSpec,
-    MathEquation, MathNode, NoteItem, NoteKind, PageFieldKind, PageMargins, PageNumberStyle,
-    ParagraphAlign, ParagraphBorders, ParagraphData, ParagraphIndent, ParagraphSpacing, PropChange,
-    ProtectionKind, RevisionItem, RevisionKind, SdtControl, SdtInsertKind, SdtKind, SdtLock,
-    SdtOption, SdtValue, SectionBreakType, SectionColumns, SectionSetup, StyleSummary,
-    StyledRunInput, SymbolItem, TabAlign, TabLeader, TabStop, TableCellData,
-    TableCellResolvedStyle, TableCellStep, TableData, TableRowData, TableWidth, TextboxBranch,
-    TextboxItem, VMerge, VertAlign, WatermarkAction, WatermarkSpec, WrapSide,
+    CommentItem, CompareOutcome, CoreProperties, DiffEntry, DiffKind, DocDefaults, DocDiff,
+    DocEdit, DocOutline, DocStats, DocTarget, DocumentProtection, DocxError, EditOptions,
+    EditOutcome, FillChange, FillOutcome, FloatingAnchor, FloatingWrap, GetContent,
+    HeaderFooterAction, HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot, HeadingItem,
+    InlineSegment, ListKind, ListMarker, ListSpec, MathEquation, MathNode, NoteItem, NoteKind,
+    PageFieldKind, PageMargins, PageNumberStyle, ParagraphAlign, ParagraphBorders, ParagraphData,
+    ParagraphIndent, ParagraphSpacing, PropChange, ProtectionKind, RevisionItem, RevisionKind,
+    SdtControl, SdtInsertKind, SdtKind, SdtLock, SdtOption, SdtValue, SectionBreakType,
+    SectionColumns, SectionSetup, StyleParaProps, StyleSummary, StyledRunInput, SymbolItem,
+    TabAlign, TabLeader, TabStop, TableCellData, TableCellResolvedStyle, TableCellStep, TableData,
+    TableRowData, TableWidth, TextboxBranch, TextboxItem, VMerge, VertAlign, WatermarkAction,
+    WatermarkSpec, WrapSide,
 };
 
 use bitefoundry_opc::OpcPackage;
@@ -84,6 +85,8 @@ pub struct DocxDocument {
     pub(crate) default_tab_stop: u32,
     pub(crate) notes: Vec<NoteItem>,
     pub(crate) styles: Vec<StyleSummary>,
+    pub(crate) char_styles: Vec<StyleSummary>,
+    pub(crate) doc_defaults: DocDefaults,
     pub(crate) fields: Vec<FieldItem>,
     pub(crate) sdts: Vec<SdtControl>,
     pub(crate) watermark: Option<WatermarkSpec>,
@@ -212,6 +215,17 @@ impl DocxDocument {
     /// localized styles included), each with its resolved look.
     pub fn styles(&self) -> &[StyleSummary] {
         &self.styles
+    }
+
+    /// Every character style of the styles part, in the order it defines them, each with the
+    /// look of a run of that style in a paragraph of the default style.
+    pub fn char_styles(&self) -> &[StyleSummary] {
+        &self.char_styles
+    }
+
+    /// The fonts, size, color, paragraph spacing and alignment `<w:docDefaults>` sets.
+    pub fn doc_defaults(&self) -> &DocDefaults {
+        &self.doc_defaults
     }
 
     /// Every field of the main part and of each distinct header and footer part the sections

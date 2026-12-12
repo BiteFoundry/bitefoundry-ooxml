@@ -461,6 +461,7 @@ fn look(seg: &InlineSegment) -> Option<(bool, bool, bool, VertAlign, bool)> {
         strike,
         vert_align,
         font,
+        double_strike,
         ..
     } = seg
     else {
@@ -480,7 +481,7 @@ fn look(seg: &InlineSegment) -> Option<(bool, bool, bool, VertAlign, bool)> {
     Some((
         *bold,
         *italic,
-        *strike,
+        *strike || *double_strike == Some(true),
         vert_align.unwrap_or_default(),
         code,
     ))

@@ -212,6 +212,7 @@ impl Rtf<'_> {
                 shading,
                 caps,
                 small_caps,
+                double_strike,
                 ..
             } => {
                 out.push('{');
@@ -226,6 +227,7 @@ impl Rtf<'_> {
                     (*italic, "\\i"),
                     (*underline, "\\ul"),
                     (*strike, "\\strike"),
+                    (*double_strike == Some(true), "\\striked1"),
                     (*vert_align == Some(VertAlign::Superscript), "\\super"),
                     (*vert_align == Some(VertAlign::Subscript), "\\sub"),
                     (*caps, "\\caps"),
