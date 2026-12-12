@@ -927,8 +927,16 @@ pub(crate) fn apply_table_props(
     };
     let path = table_target(table_path)?;
     let grid = scan_table(xml, batch.part, &path)?;
+    let resolved_style = match tbl_style.as_ref() {
+        Some(PropChange::Set(id)) => Some(PropChange::Set(
+            crate::styles_edit::ensure_built_in_table_style(batch, id)?,
+        )),
+        Some(PropChange::Clear) => Some(PropChange::Clear),
+        Some(PropChange::Keep) => Some(PropChange::Keep),
+        None => None,
+    };
     let mut sets: Vec<(&str, String)> = Vec::new();
-    sets.extend(change("tblStyle", tbl_style.as_ref(), |id| {
+    sets.extend(change("tblStyle", resolved_style.as_ref(), |id| {
         Ok(format!(r#"<w:tblStyle w:val="{}"/>"#, escape(id.as_str())))
     })?);
     sets.extend(change("jc", align.as_ref(), |a| {

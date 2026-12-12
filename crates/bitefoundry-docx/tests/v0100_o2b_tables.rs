@@ -629,6 +629,11 @@ fn table_properties_are_written_in_schema_order_and_read_back() {
     let t = table(&out);
     assert_eq!(t.style.as_deref(), Some("TableGrid"));
     assert_eq!(t.borders.unwrap().top, Some(top));
+    let styles = part(&out, "word/styles.xml");
+    assert!(
+        styles.contains(r#"w:type="table" w:styleId="TableGrid""#),
+        "{styles}"
+    );
     let format = out.table_format(T1).unwrap();
     assert_eq!(format.look, Some(look));
     assert_eq!(format.shading.as_deref(), Some("EEEEEE"));

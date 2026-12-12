@@ -224,6 +224,25 @@ fn resolve(batch: &mut Batch<'_>, wanted: &str) -> Result<String, DocxError> {
     Ok(id)
 }
 
+/// Ensures a built-in table style (currently `TableGrid`) exists in `styles.xml` when requested
+/// by [`DocEdit::SetTableProps`]; any other style ID passes through untouched.
+pub(crate) fn ensure_built_in_table_style(
+    batch: &mut Batch<'_>,
+    wanted: &str,
+) -> Result<String, DocxError> {
+    if let Some((id, style)) = built_in(wanted, None, false) {
+        if style.contains(r#"w:type="table""#) {
+            if !batch.styles.has_id(&id) {
+                let mut staged = styles_part(batch)?;
+                staged.xml = append_style(&staged.xml, &staged.part, &style)?;
+                commit(batch, staged)?;
+            }
+            return Ok(id);
+        }
+    }
+    Ok(wanted.to_string())
+}
+
 /// Stages the styles part and has the batch read its styles from it again, so the edits after
 /// this one see what it wrote.
 fn commit(batch: &mut Batch<'_>, staged: StagedXml) -> Result<(), DocxError> {
