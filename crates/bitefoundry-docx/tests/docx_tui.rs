@@ -1,8 +1,9 @@
 #![cfg(feature = "tui")]
 
-use bitefoundry_docx::tui::{DocHit, DocViewState, DocViewer};
+use bitefoundry_docx::tui::{DocHit, DocViewState, DocViewer, RevisionViewMode};
 use bitefoundry_docx::{
-    BodyBlock, CommentItem, InlineSegment, ParagraphData, TableCellData, TableData, TableRowData,
+    BodyBlock, CommentItem, DocxDocument, InlineSegment, NoteItem, NoteKind, ParagraphData,
+    TableCellData, TableData, TableRowData, VMerge,
 };
 use bitefoundry_theme::ThemeTokens;
 use ratatui::backend::TestBackend;
@@ -470,9 +471,12 @@ fn search_highlights_case_insensitively_and_jumps_between_matches() {
     assert!(!reversed(&buf, 5, 0));
     assert_eq!(buf[(0, 0)].fg, theme.accent);
 
+    // The first jump takes the occurrence already on screen; the next one scrolls to the last
+    // full page, where both alphas of the last line are highlighted.
     assert!(state.jump_to_next_match());
-    assert_eq!(state.scroll, 4);
-    // Render clamps to the last full page; both alphas on the last line are highlighted.
+    assert_eq!((state.active_match, state.scroll), (Some(0), 0));
+    assert!(state.jump_to_next_match());
+    assert_eq!((state.active_match, state.scroll), (Some(1), 2));
     let buf = draw(&blocks, &theme, &mut state, 40, 3);
     assert_eq!(state.scroll, 2);
     assert_eq!(line(&buf, 2).trim_end(), "ALPHA again alpha");
@@ -481,12 +485,11 @@ fn search_highlights_case_insensitively_and_jumps_between_matches() {
 
     // At the end of the document `n` wraps to the first match instead of sticking.
     assert!(state.jump_to_next_match());
-    assert_eq!(state.scroll, 0);
+    assert_eq!((state.active_match, state.scroll), (Some(2), 2));
+    assert!(state.jump_to_next_match());
+    assert_eq!((state.active_match, state.scroll), (Some(0), 0));
     assert!(state.jump_to_prev_match());
-    assert_eq!(state.scroll, 4);
-    draw(&blocks, &theme, &mut state, 40, 3);
-    assert!(state.jump_to_prev_match());
-    assert_eq!(state.scroll, 0);
+    assert_eq!((state.active_match, state.scroll), (Some(2), 2));
 
     // No match, no jump.
     state.set_search_query("없음");
@@ -586,4 +589,482 @@ fn degenerate_viewports_render_without_panicking() {
         state.page_down();
         state.page_up();
     }
+}
+
+// ---- v0.10.0: merged tables, revision modes, comment threads, search cursor, notes ----
+
+fn render(viewer: DocViewer, state: &mut DocViewState, w: u16, h: u16) -> Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal
+        .draw(|f| f.render_stateful_widget(viewer, f.area(), state))
+        .unwrap();
+    terminal.backend().buffer().clone()
+}
+
+/// Every row of the screen, without trailing blanks.
+fn screen(buf: &Buffer) -> Vec<String> {
+    (0..buf.area.height)
+        .map(|y| line(buf, y).trim_end().to_string())
+        .collect()
+}
+
+fn rows_mut(block: &mut BodyBlock) -> &mut TableData {
+    match block {
+        BodyBlock::Table(t) => t,
+        BodyBlock::Paragraph(_) => panic!("not a table"),
+    }
+}
+
+fn comment(id: &str, parent: Option<&str>, resolved: bool) -> CommentItem {
+    CommentItem {
+        id: id.into(),
+        author: None,
+        date: None,
+        initials: None,
+        text: String::new(),
+        anchor_path: Some("/body/p[1]".into()),
+        parent_id: parent.map(Into::into),
+        resolved,
+        quoted_text: None,
+        start_char: None,
+        end_path: None,
+        end_char: None,
+        para_id: None,
+        durable_id: None,
+    }
+}
+
+/// A header row whose first cell spans two columns, over two rows whose first cells are merged.
+fn merged_table() -> BodyBlock {
+    let p =
+        |r: usize, c: usize, s: &str| vec![para(&format!("/body/tbl[1]/tr[{r}]/tc[{c}]/p[1]"), s)];
+    let mut block = table(
+        "/body/tbl[1]",
+        vec![
+            vec![p(1, 1, "A"), p(1, 2, "B")],
+            vec![p(2, 1, "one two three"), p(2, 2, "D"), p(2, 3, "E")],
+            vec![vec![], p(3, 2, "F"), p(3, 3, "G")],
+        ],
+    );
+    let t = rows_mut(&mut block);
+    t.rows[0].tbl_header = true;
+    t.rows[0].cells[0].grid_span = 2;
+    t.rows[1].cells[0].v_merge = Some(VMerge::Restart);
+    t.rows[2].cells[0].v_merge = Some(VMerge::Continue);
+    block
+}
+
+#[test]
+fn merged_cells_are_one_box_and_header_rows_get_a_double_rule() {
+    let theme = bitefoundry_theme::midnight_dark();
+    let mut blocks = [merged_table()];
+    let mut state = DocViewState::new();
+
+    // No grid widths: three even columns. The merged cell's text runs through the rule it spans.
+    let even = [
+        "┌─────────────┬──────┐",
+        "│A            │B     │",
+        "╞══════╤══════╪══════╡",
+        "│one   │D     │E     │",
+        "│two   ├──────┼──────┤",
+        "│three │F     │G     │",
+        "└──────┴──────┴──────┘",
+    ];
+    let buf = draw(&blocks, &theme, &mut state, 22, 7);
+    assert_eq!(screen(&buf), even);
+    assert_eq!(state.total_lines, 7);
+    assert!(buf[(1, 1)].modifier.contains(Modifier::BOLD));
+    assert!(!buf[(8, 3)].modifier.contains(Modifier::BOLD));
+    assert_eq!(buf[(0, 2)].fg, theme.divider);
+
+    // The spanning cell answers across both of its columns, the merged one down all its lines.
+    let path = |p: &str| Some(DocHit::BlockPath(p.to_string()));
+    assert_eq!(
+        state.hit_test(10, 1).cloned(),
+        path("/body/tbl[1]/tr[1]/tc[1]/p[1]")
+    );
+    assert_eq!(
+        state.hit_test(3, 4).cloned(),
+        path("/body/tbl[1]/tr[2]/tc[1]/p[1]")
+    );
+    assert_eq!(
+        state.hit_test(3, 5).cloned(),
+        path("/body/tbl[1]/tr[2]/tc[1]/p[1]")
+    );
+    assert_eq!(state.hit_test(10, 4).cloned(), path("/body/tbl[1]"));
+    assert_eq!(line_of(&state, "/body/tbl[1]/tr[2]/tc[1]"), Some(3));
+    assert_eq!(line_of(&state, "/body/tbl[1]/tr[3]/tc[2]/p[1]"), Some(5));
+    assert_eq!(line_of(&state, "/body/tbl[1]/tr[3]/tc[1]"), None);
+
+    // A grid that sums to zero falls back to even columns too.
+    rows_mut(&mut blocks[0]).grid_cols_dxa = vec![0, 0, 0];
+    assert_eq!(screen(&draw(&blocks, &theme, &mut state, 22, 7)), even);
+
+    // Grid widths 1:2:3 share the 18 inner columns as 3, 6 and 9; text too long for the merged
+    // cell's rows stretches the last of them.
+    rows_mut(&mut blocks[0]).grid_cols_dxa = vec![1000, 2000, 3000];
+    let buf = draw(&blocks, &theme, &mut state, 22, 8);
+    let proportional = [
+        "┌──────────┬─────────┐",
+        "│A         │B        │",
+        "╞═══╤══════╪═════════╡",
+        "│one│D     │E        │",
+        "│two├──────┼─────────┤",
+        "│thr│F     │G        │",
+        "│ee │      │         │",
+        "└───┴──────┴─────────┘",
+    ];
+    assert_eq!(screen(&buf), proportional);
+
+    // Columns the grid gives almost nothing still get one character each.
+    rows_mut(&mut blocks[0]).grid_cols_dxa = vec![1, 1, 1000];
+    let buf = draw(&blocks, &theme, &mut state, 22, 12);
+    assert_eq!(line(&buf, 0), "┌───┬────────────────┐");
+    assert_eq!(line(&buf, 3), "│o│D│E               │");
+
+    // Narrow viewports clip instead of panicking.
+    for (w, h) in [(8, 6), (4, 3), (1, 2)] {
+        let mut state = DocViewState::new();
+        let buf = draw(&blocks, &theme, &mut state, w, h);
+        assert_eq!(buf[(0, 0)].symbol(), "┌", "{w}x{h}");
+    }
+}
+
+#[test]
+fn a_row_that_starts_after_skipped_grid_columns_leaves_them_open() {
+    let theme = bitefoundry_theme::midnight_dark();
+    let p =
+        |r: usize, c: usize, s: &str| vec![para(&format!("/body/tbl[1]/tr[{r}]/tc[{c}]/p[1]"), s)];
+    let mut blocks = [table(
+        "/body/tbl[1]",
+        vec![
+            vec![p(1, 1, "X"), p(1, 2, "Y"), p(1, 3, "Z")],
+            vec![p(2, 1, "P"), p(2, 2, "Q")],
+        ],
+    )];
+    rows_mut(&mut blocks[0]).rows[1].grid_before = 1;
+    let mut state = DocViewState::new();
+    let want = [
+        "┌───┬───┬───┐",
+        "│X  │Y  │Z  │",
+        "└───┼───┼───┤",
+        "    │P  │Q  │",
+        "    └───┴───┘",
+    ];
+    assert_eq!(screen(&draw(&blocks, &theme, &mut state, 13, 5)), want);
+    rows_mut(&mut blocks[0]).grid_cols_dxa = vec![500, 500, 500];
+    assert_eq!(screen(&draw(&blocks, &theme, &mut state, 13, 5)), want);
+    assert_eq!(state.hit_test(2, 3), None);
+    let q = DocHit::BlockPath("/body/tbl[1]/tr[2]/tc[2]/p[1]".into());
+    assert_eq!(state.hit_test(9, 3), Some(&q));
+}
+
+#[test]
+fn revision_modes_show_markup_the_final_text_or_the_original_text() {
+    let theme = bitefoundry_theme::midnight_dark();
+    let p = |r: usize, s: &str| vec![para(&format!("/body/tbl[1]/tr[{r}]/tc[1]/p[1]"), s)];
+    let mut deleted = table("/body/tbl[1]", vec![vec![p(1, "keep")], vec![p(2, "gone")]]);
+    rows_mut(&mut deleted).rows[1].deleted = true;
+    let blocks = [
+        BodyBlock::Paragraph(para_data(
+            "/body/p[1]",
+            vec![
+                text("가 "),
+                InlineSegment::Inserted {
+                    id: "1".into(),
+                    author: Some("A".into()),
+                    date: None,
+                    text: "new".into(),
+                },
+                InlineSegment::Deleted {
+                    id: "2".into(),
+                    author: Some("B".into()),
+                    date: None,
+                    text: "old".into(),
+                },
+            ],
+        )),
+        deleted,
+    ];
+    let view = |mode| {
+        let mut state = DocViewState::new();
+        let viewer = DocViewer::new(&blocks, &theme).revision_mode(mode);
+        let buf = render(viewer, &mut state, 24, 8);
+        (buf, state)
+    };
+    let para = Some(DocHit::BlockPath("/body/p[1]".into()));
+    let gone = Some(DocHit::BlockPath("/body/tbl[1]/tr[2]/tc[1]/p[1]".into()));
+    let struck = |b: &Buffer, x, y| b[(x, y)].modifier.contains(Modifier::CROSSED_OUT);
+    let rule = "─".repeat(22);
+    let (top, mid, bottom) = (
+        format!("┌{rule}┐"),
+        format!("├{rule}┤"),
+        format!("└{rule}┘"),
+    );
+    let (keep, gone_row) = (format!("│{:<22}│", "keep"), format!("│{:<22}│", "gone"));
+
+    // AllMarkup is the default: redlines and the deleted row answer as their revisions.
+    let (buf, state) = view(RevisionViewMode::default());
+    let markup = [
+        "가 [+A: new][-B: old]",
+        "",
+        &top,
+        &keep,
+        &mid,
+        &gone_row,
+        &bottom,
+        "",
+    ];
+    assert_eq!(screen(&buf), markup);
+    assert_eq!(state.hit_test(3, 0), Some(&DocHit::Revision("1".into())));
+    assert_eq!(state.hit_test(12, 0), Some(&DocHit::Revision("2".into())));
+    assert_eq!(state.hit_test(0, 0).cloned(), para);
+    assert_eq!(state.hit_test(21, 0).cloned(), para);
+    assert!(struck(&buf, 1, 5) && !struck(&buf, 1, 3));
+    assert_eq!(buf[(1, 5)].fg, theme.error);
+    let row = DocHit::Revision("/body/tbl[1]/tr[2]".into());
+    assert_eq!(state.hit_test(1, 5), Some(&row));
+    let table = DocHit::BlockPath("/body/tbl[1]".into());
+    assert_eq!(state.hit_test(1, 4), Some(&table));
+
+    // Final: insertions are plain text, deletions and deleted rows are gone.
+    let (buf, state) = view(RevisionViewMode::Final);
+    assert_eq!(screen(&buf)[..5], ["가 new", "", &top, &keep, &bottom]);
+    assert_eq!(state.total_lines, 5);
+    assert!(!buf[(3, 0)].modifier.contains(Modifier::UNDERLINED));
+    assert_eq!(state.hit_test(3, 0).cloned(), para);
+    assert_eq!(line_of(&state, "/body/tbl[1]/tr[2]/tc[1]"), None);
+
+    // Original: deletions are plain text again and insertions are gone.
+    let (buf, state) = view(RevisionViewMode::Original);
+    assert_eq!(screen(&buf)[0], "가 old");
+    assert_eq!(screen(&buf)[5], gone_row);
+    assert!(!struck(&buf, 3, 0) && !struck(&buf, 1, 5));
+    assert_eq!(state.hit_test(3, 0).cloned(), para);
+    assert_eq!(state.hit_test(1, 5).cloned(), gone);
+}
+
+#[test]
+fn final_view_closes_a_merged_cell_over_a_deleted_row() {
+    let theme = bitefoundry_theme::midnight_dark();
+    let mut blocks = [merged_table()];
+    rows_mut(&mut blocks[0]).rows[1].deleted = true;
+    let mut state = DocViewState::new();
+    let viewer = DocViewer::new(&blocks, &theme).revision_mode(RevisionViewMode::Final);
+    let buf = render(viewer, &mut state, 22, 7);
+    assert_eq!(
+        screen(&buf),
+        [
+            "┌─────────────┬──────┐",
+            "│A            │B     │",
+            "╞══════╤══════╪══════╡",
+            "│one   │F     │G     │",
+            "│two   │      │      │",
+            "│three │      │      │",
+            "└──────┴──────┴──────┘",
+        ]
+    );
+}
+
+#[test]
+fn comment_badges_show_resolved_threads_and_reply_counts() {
+    let theme = bitefoundry_theme::midnight_dark();
+    let blocks = [commented("/body/p[1]", "본문", &["1", "2", "5", "9"])];
+    let comments = [
+        comment("1", None, true),
+        comment("2", None, false),
+        comment("3", Some("2"), false),
+        comment("4", Some("2"), false),
+        comment("5", None, false),
+    ];
+    let mut state = DocViewState::new();
+    let viewer = DocViewer::new(&blocks, &theme).comments(&comments);
+    let buf = render(viewer, &mut state, 40, 2);
+    // "9" has no comment behind it and keeps the plain badge.
+    assert_eq!(screen(&buf)[0], "본문 [✓#1] [#2 (+2)] [#5] [#9]");
+    for (needle, id) in [("[✓#1]", "1"), ("[#2 (+2)]", "2"), ("[#5]", "5")] {
+        let x = find(&buf, 0, needle);
+        let hit = DocHit::Comment(id.into());
+        assert_eq!(state.hit_test(x, 0), Some(&hit));
+        assert_eq!(state.hit_test(x + needle.width() as u16 - 1, 0), Some(&hit));
+        assert_eq!(buf[(x, 0)].fg, theme.tag_fg);
+    }
+}
+
+#[test]
+fn a_search_match_survives_wrapping_and_the_cursor_steps_through_every_match() {
+    let theme = bitefoundry_theme::midnight_dark();
+    let reversed = |b: &Buffer, x: u16, y: u16| b[(x, y)].modifier.contains(Modifier::REVERSED);
+    let active = |b: &Buffer, x: u16, y: u16| b[(x, y)].modifier.contains(Modifier::BOLD);
+
+    // One match across a wrap point: the space it broke at is gone, the match is not.
+    let wrapped = [para("/body/p[1]", "Hello wonderful world again")];
+    let mut state = DocViewState::new();
+    state.set_search_query("Wonderful World");
+    let buf = draw(&wrapped, &theme, &mut state, 9, 4);
+    assert_eq!(screen(&buf), ["Hello", "wonderful", "world", "again"]);
+    assert_eq!((state.total_matches, state.active_match), (1, None));
+    assert_eq!(state.search_match_lines, vec![1, 2]);
+    assert!((0..9).all(|x| reversed(&buf, x, 1)));
+    assert!((0..5).all(|x| reversed(&buf, x, 2)) && !reversed(&buf, 5, 2));
+    assert!(!reversed(&buf, 0, 0));
+
+    // Three matches, two of them on the last line of a document that ends on a full page.
+    let blocks = [
+        para("/body/p[1]", "alpha one"),
+        para("/body/p[2]", "x"),
+        para("/body/p[3]", "y"),
+        para("/body/p[4]", "ALPHA beta alpha"),
+    ];
+    let mut state = DocViewState::new();
+    state.set_search_query("alpha");
+    draw(&blocks, &theme, &mut state, 40, 3);
+    assert_eq!((state.total_matches, state.active_match), (3, None));
+    assert_eq!(state.search_match_lines, vec![0, 6]);
+
+    assert!(state.jump_to_next_match());
+    assert_eq!((state.active_match, state.scroll), (Some(0), 0));
+    let buf = draw(&blocks, &theme, &mut state, 40, 3);
+    assert!(active(&buf, 0, 0) && active(&buf, 4, 0) && !active(&buf, 5, 0));
+    assert_eq!(buf[(0, 0)].fg, theme.warning);
+
+    // The second match is on the last page: the view scrolls there and stays for the third.
+    assert!(state.jump_to_next_match());
+    assert_eq!((state.active_match, state.scroll), (Some(1), 4));
+    let buf = draw(&blocks, &theme, &mut state, 40, 3);
+    assert_eq!(state.scroll, 4);
+    assert_eq!(line(&buf, 2).trim_end(), "ALPHA beta alpha");
+    assert!(active(&buf, 0, 2) && reversed(&buf, 11, 2) && !active(&buf, 11, 2));
+    assert_eq!(buf[(11, 2)].fg, theme.accent);
+
+    assert!(state.jump_to_next_match());
+    assert_eq!((state.active_match, state.scroll), (Some(2), 4));
+    let buf = draw(&blocks, &theme, &mut state, 40, 3);
+    assert!(!active(&buf, 0, 2) && active(&buf, 11, 2) && active(&buf, 15, 2));
+
+    // Past the last match the cursor wraps to the first, and back again.
+    assert!(state.jump_to_next_match());
+    assert_eq!((state.active_match, state.scroll), (Some(0), 0));
+    assert!(state.jump_to_prev_match());
+    assert_eq!((state.active_match, state.scroll), (Some(2), 4));
+    assert!(state.jump_to_prev_match());
+    assert_eq!((state.active_match, state.scroll), (Some(1), 4));
+
+    // A narrower window moves the match; the next render follows it.
+    state.scroll = 0;
+    assert!(state.jump_to_prev_match());
+    let buf = draw(&blocks, &theme, &mut state, 6, 3);
+    assert_eq!(state.active_match, Some(0));
+    assert!(active(&buf, 0, 0));
+    assert!(state.jump_to_prev_match());
+    let buf = draw(&blocks, &theme, &mut state, 6, 3);
+    assert_eq!(screen(&buf), ["ALPHA", "beta", "alpha"]);
+    assert!(active(&buf, 0, 2) && !active(&buf, 0, 0));
+
+    // A new query starts without a cursor.
+    state.set_search_query("beta");
+    draw(&blocks, &theme, &mut state, 40, 3);
+    assert_eq!((state.total_matches, state.active_match), (1, None));
+}
+
+#[test]
+fn notes_are_listed_after_the_body_and_marks_links_and_notes_are_hit_targets() {
+    let theme = bitefoundry_theme::midnight_dark();
+    let mut link = text("link");
+    if let InlineSegment::Text { hyperlink, .. } = &mut link {
+        *hyperlink = Some("https://example.com".into());
+    }
+    let mark = InlineSegment::NoteRef {
+        note_kind: NoteKind::Footnote,
+        id: 2,
+        display_mark: "1".into(),
+    };
+    let blocks = [BodyBlock::Paragraph(para_data(
+        "/body/p[1]",
+        vec![text("본문"), mark, text(" "), link],
+    ))];
+    let note = |kind, id, mark: &str, text: &str| NoteItem {
+        kind,
+        id,
+        display_mark: mark.into(),
+        text: text.into(),
+        blocks: Vec::new(),
+        anchor_path: Some("/body/p[1]".into()),
+    };
+    let notes = [
+        note(NoteKind::Footnote, 2, "1", "각주 내용이 길어서 줄이 바뀐다"),
+        note(NoteKind::Endnote, 3, "i", "미주"),
+    ];
+    let footnote = DocHit::Note {
+        kind: NoteKind::Footnote,
+        id: 2,
+    };
+    let endnote = DocHit::Note {
+        kind: NoteKind::Endnote,
+        id: 3,
+    };
+    let body = DocHit::BlockPath("/body/p[1]".into());
+
+    let mut state = DocViewState::new();
+    let buf = render(
+        DocViewer::new(&blocks, &theme).notes(&notes),
+        &mut state,
+        24,
+        7,
+    );
+    assert_eq!(
+        screen(&buf),
+        [
+            "본문[fn1] link",
+            "",
+            "─── Notes ───",
+            "[fn1] 각주 내용이 길어서",
+            "줄이 바뀐다",
+            "[eni] 미주",
+            "",
+        ]
+    );
+    assert_eq!(state.total_lines, 6);
+    assert_eq!(state.hit_test(0, 0), Some(&body));
+    assert_eq!(state.hit_test(4, 0), Some(&footnote));
+    assert_eq!(state.hit_test(8, 0), Some(&footnote));
+    assert_eq!(state.hit_test(9, 0), Some(&body));
+    let url = DocHit::Hyperlink("https://example.com".into());
+    assert_eq!(state.hit_test(10, 0), Some(&url));
+    assert_eq!(state.hit_test(13, 0), Some(&url));
+    assert!(buf[(10, 0)].modifier.contains(Modifier::UNDERLINED));
+    assert_eq!(state.hit_test(0, 2), None);
+    assert_eq!(state.hit_test(0, 3), Some(&footnote));
+    assert_eq!(state.hit_test(23, 4), Some(&footnote));
+    assert_eq!(state.hit_test(0, 5), Some(&endnote));
+
+    // Notes are searched like the body.
+    state.set_search_query("미주");
+    render(
+        DocViewer::new(&blocks, &theme).notes(&notes),
+        &mut state,
+        24,
+        7,
+    );
+    assert_eq!(state.search_match_lines, vec![5]);
+
+    // Without notes there is no appendix.
+    let mut state = DocViewState::new();
+    draw(&blocks, &theme, &mut state, 24, 7);
+    assert_eq!(state.total_lines, 1);
+}
+
+#[test]
+fn from_document_wires_the_documents_blocks_comments_charts_and_notes() {
+    let theme = bitefoundry_theme::midnight_dark();
+    let doc = DocxDocument::create_blank().unwrap();
+    let viewer = DocViewer::from_document(&doc, &theme);
+    assert_eq!(viewer.blocks, doc.blocks());
+    assert_eq!(viewer.comments, doc.comments());
+    assert_eq!(viewer.charts, doc.charts());
+    assert_eq!(viewer.notes, doc.notes());
+    assert_eq!(viewer.revision_mode, RevisionViewMode::AllMarkup);
+    let mut state = DocViewState::new();
+    render(viewer, &mut state, 20, 4);
+    assert_eq!(state.total_lines, doc.blocks().len().max(1) * 2 - 1);
 }
