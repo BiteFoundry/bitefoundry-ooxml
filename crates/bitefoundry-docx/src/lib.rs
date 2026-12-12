@@ -52,18 +52,19 @@ pub use symbols::map_sym;
 pub use table_ops::{resolve_table_footprints, CellFootprint};
 pub use toc::{TocEntryInput, TocInfo};
 pub use types::{
-    BodyBlock, BorderSpec, CellBorders, CellVAlign, ChartSeries, ChartSummary, ColumnSpec,
-    CommentItem, CompareOutcome, CoreProperties, DiffEntry, DiffKind, DocDefaults, DocDiff,
-    DocEdit, DocOutline, DocStats, DocTarget, DocumentProtection, DocxError, EditOptions,
-    EditOutcome, FillChange, FillOutcome, FloatingAnchor, FloatingWrap, GetContent,
+    BodyBlock, BorderSpec, CellBorders, CellFormat, CellMargins, CellVAlign, ChartSeries,
+    ChartSummary, ColumnSpec, CommentItem, CompareOutcome, CoreProperties, DiffEntry, DiffKind,
+    DocDefaults, DocDiff, DocEdit, DocOutline, DocStats, DocTarget, DocumentProtection, DocxError,
+    EditOptions, EditOutcome, FillChange, FillOutcome, FloatingAnchor, FloatingWrap, GetContent,
     HeaderFooterAction, HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot, HeadingItem,
     InlineSegment, ListKind, ListMarker, ListSpec, MathEquation, MathNode, NoteItem, NoteKind,
     PageFieldKind, PageMargins, PageNumberStyle, ParagraphAlign, ParagraphBorders, ParagraphData,
     ParagraphIndent, ParagraphSpacing, PropChange, ProtectionKind, RevisionItem, RevisionKind,
-    SdtControl, SdtInsertKind, SdtKind, SdtLock, SdtOption, SdtValue, SectionBreakType,
-    SectionColumns, SectionSetup, StyleParaProps, StyleSummary, StyledRunInput, SymbolItem,
-    TabAlign, TabLeader, TabStop, TableCellData, TableCellResolvedStyle, TableCellStep, TableData,
-    TableRowData, TableWidth, TextboxBranch, TextboxItem, VMerge, VertAlign, WatermarkAction,
+    RowFormat, RowHeight, RowHeightRule, SdtControl, SdtInsertKind, SdtKind, SdtLock, SdtOption,
+    SdtValue, SectionBreakType, SectionColumns, SectionSetup, StyleParaProps, StyleSummary,
+    StyledRunInput, SymbolItem, TabAlign, TabLeader, TabStop, TableCellData,
+    TableCellResolvedStyle, TableCellStep, TableData, TableFormat, TableLook, TableRowData,
+    TableWidth, TextDirection, TextboxBranch, TextboxItem, VMerge, VertAlign, WatermarkAction,
     WatermarkSpec, WrapSide,
 };
 
@@ -166,6 +167,14 @@ impl DocxDocument {
     /// Resolves one semantic target inside `<w:body>`.
     pub fn get(&self, target: &DocTarget) -> Result<GetContent, DocxError> {
         reader::get_target(&self.blocks, target)
+    }
+
+    /// The direct formatting of the table at `table_path` and of its rows and cells that
+    /// [`TableData`] does not carry (look, shading, alignment, indent, margins, layout, row
+    /// heights, text direction, no-wrap), read from the main part on each call.
+    pub fn table_format(&self, table_path: &str) -> Result<TableFormat, DocxError> {
+        let xml = self.package.read_part_xml_utf8(&self.main_part)?;
+        table_ops::table_format(&xml, &self.main_part, table_path)
     }
 
     /// All tracked changes discovered in `<w:body>` (paragraphs and tables).

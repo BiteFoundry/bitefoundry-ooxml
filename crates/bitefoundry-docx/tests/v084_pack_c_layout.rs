@@ -128,6 +128,7 @@ fn row_props(row: usize, cant_split: Option<bool>, tbl_header: Option<bool>) -> 
         row,
         cant_split,
         tbl_header,
+        height: None,
     }
 }
 

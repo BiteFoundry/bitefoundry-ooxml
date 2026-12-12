@@ -110,6 +110,9 @@ fn style(
         shading,
         v_align,
         borders: borders.map(Box::new),
+        margins: None,
+        text_direction: None,
+        no_wrap: None,
     }
 }
 

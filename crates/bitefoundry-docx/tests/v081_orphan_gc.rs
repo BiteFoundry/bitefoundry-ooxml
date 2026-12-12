@@ -459,6 +459,9 @@ fn invalid_border_styles_are_rejected_for_paragraphs_and_table_cells() {
                     top: Some(bad),
                     ..CellBorders::default()
                 })),
+                margins: None,
+                text_direction: None,
+                no_wrap: None,
             }],
             &EditOptions::default(),
         )
