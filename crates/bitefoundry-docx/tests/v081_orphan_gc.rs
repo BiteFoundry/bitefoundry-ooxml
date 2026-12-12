@@ -356,12 +356,14 @@ fn parts_that_were_unreferenced_before_the_edit_and_parts_off_the_allowlist_stay
     let body = format!(
         r#"{}{chart}<w:sectPr><w:headerReference w:type="default" r:id="rId6"/></w:sectPr>"#,
         picture("rId5")
-    );
+    )
+    .replace("<wp:inline ", r#"<wp:inline r:id="rId10" "#);
+    let custom = rel("rId10", "customXml", "../customXml/item2.xml");
     let rels = format!(
         "{}{}{}",
         rel("rId5", "image", "media/image1.png"),
         rel("rId6", "header", "header1.xml"),
-        rel("rId9", "chart", "charts/chart2.xml")
+        rel("rId9", "chart", "charts/chart2.xml") + &custom
     );
     let story = header(&para("old"));
     let extra = [
@@ -370,6 +372,7 @@ fn parts_that_were_unreferenced_before_the_edit_and_parts_off_the_allowlist_stay
         ("word/media/preexisting.png", "orphan"),
         ("word/header9.xml", story.as_str()),
         ("customXml/item1.xml", "<item/>"),
+        ("customXml/item2.xml", "<referenced/>"),
         ("word/vbaProject.bin", "vba"),
         ("word/charts/chart1.xml", "<chart/>"),
         ("word/charts/chart2.xml", "<chart/>"),
@@ -380,7 +383,11 @@ fn parts_that_were_unreferenced_before_the_edit_and_parts_off_the_allowlist_stay
         delete_image("/body/p[2]"),
         set_header(None, HeaderFooterAction::Inherit),
     ];
-    let gone = ["word/media/image1.png", "word/header1.xml"];
+    let gone = [
+        "word/media/image1.png",
+        "word/header1.xml",
+        "word/charts/chart2.xml",
+    ];
     let touched = [&[DOC, DOC_RELS, TYPES][..], &gone[..]].concat();
     // `apply` checks that every other part, the unreferenced ones included, kept its bytes
     let saved = apply(&source, &edits, &touched);
@@ -388,8 +395,7 @@ fn parts_that_were_unreferenced_before_the_edit_and_parts_off_the_allowlist_stay
     for name in gone {
         assert_eq!(raw(&saved, name), None, "{name}");
     }
-    // the chart's relationship stays with its part: charts are not on the allowlist
-    let kept = rels_part(&rel("rId9", "chart", "charts/chart2.xml"));
+    let kept = rels_part(&custom);
     assert_eq!(text(&saved, DOC_RELS), kept);
     let types = text(&saved, TYPES);
     assert!(!types.contains("/word/header1.xml"), "{types}");

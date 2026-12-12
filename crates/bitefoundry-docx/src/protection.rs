@@ -256,6 +256,8 @@ fn classify(edit: &DocEdit) -> (Access, bool) {
         | DocEdit::SetSdtValue { .. }
         | DocEdit::SetWatermark { .. }
         | DocEdit::SetTextboxText { .. }
+        | DocEdit::UpdateChart { .. }
+        | DocEdit::DeleteChart { .. }
         | DocEdit::InsertEquation { .. }
         | DocEdit::SetEquation { .. }
         | DocEdit::InsertToc { .. }
