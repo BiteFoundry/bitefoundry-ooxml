@@ -12,7 +12,7 @@ use crate::edit::{
 use crate::page_setup::{children, on, with_attrs, Kid};
 use crate::reader::{parse_styles, xml_err, RunProps};
 use crate::types::{DocEdit, DocxError};
-use bitefoundry_opc::{parse_relationships, rels_path_for, resolve_rel_target, strip_utf8_bom};
+use bitefoundry_opc::{resolve_rel_target, strip_utf8_bom};
 use quick_xml::escape::escape;
 
 const STYLES_CT: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml";
@@ -138,24 +138,14 @@ fn built_in(wanted: &str, based_on: Option<&str>, default: bool) -> Option<(Stri
 /// The styles part as the batch would write it, through the main part's `/styles` relationship;
 /// an empty one, wired up with its relationship and content type, when the document has none.
 fn styles_part(batch: &mut Batch<'_>) -> Result<StagedXml, DocxError> {
-    let rels_part = rels_path_for(batch.part);
-    let rels = match batch.read_part_pending(&rels_part)? {
-        Some(bytes) => parse_relationships(&rels_part, &bytes)?,
-        None => Vec::new(),
-    };
-    let external = |mode: &Option<String>| {
-        mode.as_deref()
-            .is_some_and(|m| m.eq_ignore_ascii_case("External"))
-    };
-    let rel = rels
-        .iter()
-        .find(|r| r.rel_type.ends_with("/styles") && !external(&r.target_mode));
+    let rels = batch.main_rels()?;
+    let rel = rels.iter().find(|r| r.rel_type.ends_with("/styles"));
     let part = match rel {
-        Some(rel) => resolve_rel_target(batch.part, &rel.target)?,
-        None => format!("{}styles.xml", batch.part_dir()),
+        Some(rel) => resolve_rel_target(batch.main, &rel.target)?,
+        None => format!("{}styles.xml", batch.main_dir()),
     };
     if rel.is_none() {
-        batch.ensure_rel(&format!("{REL}/styles"), "styles.xml", false)?;
+        batch.ensure_main_rel(&format!("{REL}/styles"), "styles.xml", false)?;
     }
     let Some(raw) = batch.read_part_pending(&part)? else {
         batch.ensure_override(&format!("/{part}"), STYLES_CT)?;
@@ -472,8 +462,9 @@ pub(crate) fn set_paragraph_style(
     style_id: &str,
 ) -> Result<String, DocxError> {
     let path = canonical(path)?;
-    let found = scan(xml, batch.part, Some(&path))?;
+    let found = scan(xml, &batch.part, batch.root, Some(&path))?;
     let span = found.blocks[found.index(&path)?].span.clone();
+    crate::sdt::guard_block_edit(xml, &batch.part, batch.root, &path, &span)?;
     let para = found.para.ok_or(DocxError::TargetNotFound(path))?;
     let id = resolve(batch, style_id)?;
     let style = format!(r#"<w:pStyle w:val="{}"/>"#, escape(id.as_str()));

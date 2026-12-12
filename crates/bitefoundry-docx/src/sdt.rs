@@ -11,7 +11,7 @@
 //! Setting a value rewrites the control's state in `<w:sdtPr>` and the text of its first text
 //! run; the run's `<w:rPr>`, the paragraph and everything outside the control stay as written.
 
-use crate::edit::{check_chars, invalid, replace_xml_attr, splice, Batch};
+use crate::edit::{check_chars, invalid, replace_xml_attr, splice, Batch, EditRoot};
 use crate::fields::{esc_attr, evaluate_date, run_xml};
 use crate::page_setup::{children, on, Kid};
 use crate::reader::{decode_ref, is_opaque, next, xml_err, xml_reader, Mark, Ns, Tracker};
@@ -90,6 +90,7 @@ enum What {
 
 #[derive(Default)]
 struct Walk {
+    root: EditRoot,
     tracker: Tracker,
     names: Vec<String>,
     frames: Vec<Frame>,
@@ -140,7 +141,9 @@ impl Walk {
                 });
                 self.frame(path);
             }
-            _ if local == "body" && self.frames.is_empty() => self.frame("/body".to_string()),
+            _ if local == self.root.container() && self.frames.is_empty() => {
+                self.frame(self.root.prefix().into())
+            }
             _ => {}
         }
         let depth = self.tracker.depth;
@@ -229,7 +232,7 @@ impl Walk {
         };
         parent.sdts += 1;
         let target = format!("{}/sdt[{}]", parent.path, parent.sdts);
-        let holders = ["p", "body", "tc", "tr", "tbl", "txbxContent"];
+        let holders = ["p", self.root.container(), "tc", "tr", "tbl", "txbxContent"];
         let holder = self.names.iter().rev().map(String::as_str);
         let level = match holder.clone().find(|n| holders.contains(n)) {
             Some("p") => Level::Inline,
@@ -319,9 +322,13 @@ impl Walk {
 }
 
 /// Every content control of the main part xml, in document order.
-pub(crate) fn scan(xml: &str, part: &str) -> Result<Vec<RawSdt>, DocxError> {
+fn scan(xml: &str, part: &str, root: EditRoot) -> Result<Vec<RawSdt>, DocxError> {
     let mut reader = xml_reader(xml);
-    let mut walk = Walk::default();
+    let mut walk = Walk {
+        root,
+        tracker: root.tracker(),
+        ..Walk::default()
+    };
     loop {
         let start = reader.buffer_position() as usize;
         let (ns, event) = next(&mut reader, part)?;
@@ -352,7 +359,10 @@ pub(crate) fn scan(xml: &str, part: &str) -> Result<Vec<RawSdt>, DocxError> {
 
 /// The content controls of the main part, as [crate::DocxDocument::sdts] reports them.
 pub(crate) fn controls(xml: &str, part: &str) -> Result<Vec<SdtControl>, DocxError> {
-    Ok(scan(xml, part)?.into_iter().map(|s| s.control).collect())
+    Ok(scan(xml, part, EditRoot::Body)?
+        .into_iter()
+        .map(|s| s.control)
+        .collect())
 }
 
 fn unescaped(raw: &str) -> String {
@@ -464,10 +474,11 @@ fn describe(xml: &str, part: &str, raw: &mut RawSdt) -> Result<(), DocxError> {
 pub(crate) fn guard_block_edit(
     xml: &str,
     part: &str,
+    root: EditRoot,
     path: &str,
     span: &Range<usize>,
 ) -> Result<bool, DocxError> {
-    let sdts = scan(xml, part)?;
+    let sdts = scan(xml, part, root)?;
     let around = sdts.iter().filter(|s| {
         let content = s.content.as_ref();
         s.level == Level::Block
@@ -501,7 +512,7 @@ pub(crate) fn guard_block_edit(
 
 /// A `<w:id>` no control of xml has.
 pub(crate) fn next_id(xml: &str, part: &str) -> Result<i64, DocxError> {
-    let sdts = scan(xml, part)?;
+    let sdts = scan(xml, part, EditRoot::Body)?;
     let ids = sdts
         .iter()
         .filter_map(|s| s.control.id.as_ref()?.parse().ok());
@@ -747,8 +758,8 @@ pub(crate) fn apply_set_sdt_value(
     selector: &str,
     value: &SdtValue,
 ) -> Result<String, DocxError> {
-    let part = batch.part;
-    let sdts = scan(xml, part)?;
+    let part = batch.main;
+    let sdts = scan(xml, part, EditRoot::Body)?;
     let s = find(&sdts, selector)?;
     let c = &s.control;
     if c.data_bound {

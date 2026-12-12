@@ -1,14 +1,12 @@
 //! Footnotes (`word/footnotes.xml`) and endnotes (`word/endnotes.xml`) reader and surgical writer.
 
-use crate::comments::splice_at_char;
-use crate::edit::{canonical, invalid, run_xml, scan, splice, Batch, REL};
+use crate::comments::splice_at_char_outside_fields;
+use crate::edit::{canonical, invalid, run_xml, scan, splice, Batch, EditRoot, REL};
 use crate::reader::{
     attr, next, parse_story_blocks, related_part, xml_err, xml_reader, Ns, Styles,
 };
 use crate::types::{BodyBlock, DocxError, InlineSegment, NoteItem, NoteKind};
-use bitefoundry_opc::{
-    parse_relationships, rels_path_for, resolve_rel_target, strip_utf8_bom, OpcPackage,
-};
+use bitefoundry_opc::{resolve_rel_target, strip_utf8_bom, OpcPackage};
 use quick_xml::escape::escape;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::XmlVersion;
@@ -148,7 +146,8 @@ pub(crate) fn load_notes(
             continue;
         };
         let xml = package.read_part_xml_utf8(&part)?;
-        let (els, decls) = note_els(&xml, &part, tag)?;
+        let xml = &xml[strip_utf8_bom(xml.as_bytes()).1..];
+        let (els, decls) = note_els(xml, &part, tag)?;
         for el in els.iter().filter(|el| !el.special) {
             let Some(id) = el.id else { continue };
             // the note alone, as a document that declares what its part's root declares
@@ -309,22 +308,12 @@ struct Part {
 /// The notes part the main part relates to (or its sibling of that name); a missing one starts
 /// from Word's two separators.
 fn load(batch: &Batch<'_>, tag: &str) -> Result<Part, DocxError> {
-    let rels_part = rels_path_for(batch.part);
-    let rels = match batch.read_part_pending(&rels_part)? {
-        Some(bytes) => parse_relationships(&rels_part, &bytes)?,
-        None => Vec::new(),
-    };
-    let external = |mode: &Option<String>| {
-        mode.as_deref()
-            .is_some_and(|m| m.eq_ignore_ascii_case("External"))
-    };
+    let rels = batch.main_rels()?;
     let suffix = format!("/{tag}s");
-    let rel = rels
-        .iter()
-        .find(|r| r.rel_type.ends_with(&suffix) && !external(&r.target_mode));
+    let rel = rels.iter().find(|r| r.rel_type.ends_with(&suffix));
     let name = match rel {
-        Some(r) => resolve_rel_target(batch.part, &r.target)?,
-        None => format!("{}{tag}s.xml", batch.part_dir()),
+        Some(r) => resolve_rel_target(batch.main, &r.target)?,
+        None => format!("{}{tag}s.xml", batch.main_dir()),
     };
     let (found, related) = (batch.read_part_pending(&name)?, rel.is_some());
     let Some(raw) = found else {
@@ -360,7 +349,7 @@ fn load(batch: &Batch<'_>, tag: &str) -> Result<Part, DocxError> {
 fn save(batch: &mut Batch<'_>, tag: &str, part: Part) -> Result<(), DocxError> {
     if !part.found {
         if !part.related {
-            batch.ensure_rel(&format!("{REL}/{tag}s"), &format!("{tag}s.xml"), false)?;
+            batch.ensure_main_rel(&format!("{REL}/{tag}s"), &format!("{tag}s.xml"), false)?;
         }
         batch.ensure_override(&part.name, &format!("{WML_TYPE}.{tag}s+xml"))?;
         let mut settings = batch.ensure_settings_part()?;
@@ -468,7 +457,7 @@ pub(crate) fn apply_add_note(
     text: &str,
 ) -> Result<String, DocxError> {
     let tag = tag(kind);
-    let scanned = scan(xml, batch.part, None)?;
+    let scanned = scan(xml, batch.main, batch.root, None)?;
     let block = &scanned.blocks[scanned.index(&canonical(path)?)?];
     if !block.para {
         return invalid(format!("{path} is not a paragraph"));
@@ -477,7 +466,16 @@ pub(crate) fn apply_add_note(
     let (els, _) = note_els(&part.xml, &part.name, tag)?;
     let id = els.iter().filter_map(|el| el.id).max().unwrap_or(0).max(0) + 1;
     let reference = format!(r#"<w:r>{SUPER}<w:{tag}Reference w:id="{id}"/></w:r>"#);
-    let edits = splice_at_char(xml, batch.part, &block.span, at_char, &reference)?;
+    let edits = splice_at_char_outside_fields(
+        xml,
+        batch.main,
+        &block.path,
+        &block.span,
+        block.fld.0,
+        at_char,
+        &reference,
+        batch.byte_offset(0),
+    )?;
     let mark = format!("<w:r>{SUPER}<w:{tag}Ref/></w:r>");
     let note = format!(
         r#"<w:{tag} w:id="{id}">{}</w:{tag}>"#,
@@ -488,6 +486,38 @@ pub(crate) fn apply_add_note(
     part.xml.insert_str(close, &note);
     save(batch, tag, part)?;
     Ok(splice(xml, edits))
+}
+
+pub(crate) fn apply_edit_story(
+    batch: &mut Batch<'_>,
+    xml: &str,
+    kind: NoteKind,
+    id: i32,
+    edits: &[crate::DocEdit],
+) -> Result<String, DocxError> {
+    let tag = tag(kind);
+    let root = match kind {
+        NoteKind::Footnote => EditRoot::Footnote,
+        NoteKind::Endnote => EditRoot::Endnote,
+    };
+    let mut part = load(batch, tag)?;
+    let (els, decls) = note_els(&part.xml, &part.name, tag)?;
+    let el = user_note(els, tag, id)?;
+    batch.sync_ids(&part.xml, &part.name)?;
+    let attrs: String = decls
+        .iter()
+        .map(|(k, v)| format!(r#" {k}="{v}""#))
+        .collect();
+    let open = format!("<w:{tag}s{attrs}>");
+    let close = format!("</w:{tag}s>");
+    let wrapped = format!("{open}{}{close}", &part.xml[el.span.clone()]);
+    // Escaping declarations can make the synthetic prefix longer than the original.
+    let offset = el.span.start.wrapping_sub(open.len());
+    let out = batch.apply_story(&part.name, root, part.bom.len(), offset, wrapped, edits)?;
+    part.xml
+        .replace_range(el.span, &out[open.len()..out.len() - close.len()]);
+    save(batch, tag, part)?;
+    Ok(xml.to_string())
 }
 
 pub(crate) fn apply_edit_note(
@@ -528,7 +558,7 @@ pub(crate) fn apply_delete_note(
     let (mut reader, mut depth, mut edits) = (xml_reader(xml), 0usize, Vec::new());
     loop {
         let start = reader.buffer_position() as usize;
-        let (ns, event) = next(&mut reader, batch.part)?;
+        let (ns, event) = next(&mut reader, batch.main)?;
         let end = reader.buffer_position() as usize;
         match &event {
             Event::Start(e) | Event::Empty(e) => {

@@ -510,14 +510,14 @@ pub(crate) fn apply_set_textbox_text(
     target: &str,
     paragraphs: &[String],
 ) -> Result<String, DocxError> {
-    let (_, boxes) = scan(xml, batch.part)?;
+    let (_, boxes) = scan(xml, batch.main)?;
     let wanted = target.trim();
     let Some(b) = boxes.iter().find(|b| b.item.target == wanted) else {
         return Err(DocxError::TargetNotFound(format!("text box {wanted}")));
     };
     let mut edits = Vec::new();
     for c in [&b.choice, &b.fallback].into_iter().flatten() {
-        edits.push(rewrite(xml, batch.part, c, paragraphs)?);
+        edits.push(rewrite(xml, batch.main, c, paragraphs)?);
     }
     Ok(splice(xml, edits))
 }
