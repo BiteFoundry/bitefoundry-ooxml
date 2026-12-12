@@ -85,6 +85,7 @@ fn build_patch(
         styles: load_styles(&doc.package, part)?,
         author: opts.author.clone(),
         date: opts.timestamp_utc.clone().unwrap_or_else(now_utc),
+        stamped: opts.timestamp_utc.is_some(),
         track_all,
         next_id: max_id(&xml, part)? + 1,
         outcome: EditOutcome::default(),
@@ -112,7 +113,9 @@ fn build_patch(
         patch.strip_signatures();
         outcome.signature_stripped = true;
     }
-    if protected {
+    // a protection this batch wrote is the output's: stripping would take it out again
+    let sets_protection = |e: &DocEdit| matches!(e, DocEdit::SetDocumentProtection { .. });
+    if protected && !edits.iter().any(sets_protection) {
         crate::protection::strip_if_forced(doc, opts, &mut patch)?;
     }
     Ok((patch, outcome))
@@ -251,6 +254,13 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
         | DocEdit::EditNote { text, .. } => {
             return check_chars(text);
         }
+        DocEdit::EditComment { id, text } => {
+            if id.trim().is_empty() {
+                return invalid("comment id is empty".into());
+            }
+            return check_chars(text);
+        }
+        DocEdit::SetCoreProperties(props) => return crate::core_props::validate(props),
         DocEdit::ResizeImage {
             width_emu,
             height_emu,
@@ -381,7 +391,9 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
         | DocEdit::DeleteComment { .. }
         | DocEdit::DeleteNote { .. }
         | DocEdit::SetSdtValue { .. }
-        | DocEdit::SetWatermark { .. } => return Ok(()),
+        | DocEdit::SetWatermark { .. }
+        | DocEdit::SetTrackRevisions { .. }
+        | DocEdit::SetDocumentProtection { .. } => return Ok(()),
     };
     if let Some(n) = level.filter(|n| !(1..=9).contains(n)) {
         return invalid(format!("heading level {n} is not 1..=9"));
@@ -1101,6 +1113,8 @@ pub(crate) struct Batch<'a> {
     pub(crate) styles: Styles,
     pub(crate) author: String,
     pub(crate) date: String,
+    /// `date` is the caller's [`EditOptions::timestamp_utc`], not the clock
+    pub(crate) stamped: bool,
     /// record every paragraph edit as a tracked change
     pub(crate) track_all: bool,
     pub(crate) next_id: u64,
@@ -2678,6 +2692,22 @@ impl Batch<'_> {
                 crate::comments::apply_resolve_comment(self, xml, id, *resolved)
             }
             DocEdit::DeleteComment { id } => crate::comments::apply_delete_comment(self, xml, id),
+            DocEdit::EditComment { id, text } => {
+                crate::comments::apply_edit_comment(self, id, text)?;
+                Ok(xml.to_string())
+            }
+            DocEdit::SetCoreProperties(props) => {
+                crate::core_props::apply_set_core_properties(self, props)?;
+                Ok(xml.to_string())
+            }
+            DocEdit::SetTrackRevisions { enabled } => {
+                crate::protection::apply_set_track_revisions(self, *enabled)?;
+                Ok(xml.to_string())
+            }
+            DocEdit::SetDocumentProtection { protection } => {
+                crate::protection::apply_set_protection(self, protection.as_ref())?;
+                Ok(xml.to_string())
+            }
             DocEdit::ResizeImage {
                 path,
                 drawing_index,

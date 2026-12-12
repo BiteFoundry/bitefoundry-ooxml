@@ -49,6 +49,8 @@ fn populated() -> CoreProperties {
         subject: Some("2026년 유지보수".to_string()),
         description: Some("갑 <-> 을".to_string()),
         keywords: Some("계약; 유지보수".to_string()),
+        last_modified_by: Some("김변호사".to_string()),
+        ..CoreProperties::default()
     }
 }
 

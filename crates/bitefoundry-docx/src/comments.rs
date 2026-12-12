@@ -1,8 +1,8 @@
 //! Comments (`word/comments.xml` + `word/commentsExtended.xml`, with Word 365's
 //! `word/commentsIds.xml` + `word/commentsExtensible.xml`) reader and surgical writer supporting
-//! add, reply threading, resolve/reopen, and delete.
+//! add, edit, reply threading, resolve/reopen, and delete.
 
-use crate::edit::{canonical, invalid, scan, splice, Batch};
+use crate::edit::{canonical, invalid, replace_xml_attr, scan, splice, Batch};
 use crate::reader::{attr, decode_ref, is_opaque, next, related_part, xml_err, xml_reader, Ns};
 use crate::types::{CommentItem, DocxError};
 use bitefoundry_opc::{
@@ -380,7 +380,7 @@ fn save(batch: &mut Batch<'_>, kind: &Kind, part: Part) -> Result<(), DocxError>
 }
 
 /// Length of `<name` in a start tag.
-fn name_end(tag: &str) -> usize {
+pub(crate) fn name_end(tag: &str) -> usize {
     let end = tag.find(|c: char| c.is_whitespace() || matches!(c, '/' | '>'));
     end.unwrap_or(tag.len())
 }
@@ -524,6 +524,94 @@ fn add_durable(batch: &mut Batch<'_>, pid: &str) -> Result<(), DocxError> {
     save(batch, &EXTENSIBLE, ext)
 }
 
+/// The paragraphs of a comment that says `text`, one per line; the last one carries `pid`.
+fn body_xml(text: &str, pid: Option<&str>) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut body = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        let (line, mut attr) = (xml_escape_text(line), String::new());
+        if let Some(pid) = pid.filter(|_| i + 1 == lines.len()) {
+            attr = format!(r#" w14:paraId="{pid}""#);
+        }
+        body.push_str(&format!(
+            r#"<w:p{attr}><w:r><w:t xml:space="preserve">{line}</w:t></w:r></w:p>"#
+        ));
+    }
+    body
+}
+
+/// The start tag `tag` with its `local` attribute set to `value`; one it lacks is added as
+/// `{prefix}:{local}`.
+fn dated(
+    tag: &str,
+    part: &str,
+    prefix: &str,
+    local: &str,
+    value: &str,
+) -> Result<String, DocxError> {
+    let has = match next(&mut xml_reader(tag), part)?.1 {
+        Event::Start(e) | Event::Empty(e) => attr(&e, local).is_some(),
+        _ => false,
+    };
+    // `replace_xml_attr` matches by local name and appends a name it does not find
+    let name = match has {
+        true => local.to_string(),
+        false => format!("{prefix}:{local}"),
+    };
+    Ok(replace_xml_attr(tag, &name, &escape(value)))
+}
+
+/// Replaces the paragraphs of comment `id` with `text`. Its start tag and the `w14:paraId` of
+/// its last paragraph stay, so `commentsExtended.xml` and `commentsIds.xml` still point at it.
+/// A batch with a caller-given date also puts it on the comment and its `w16cex:dateUtc`.
+pub(crate) fn apply_edit_comment(
+    batch: &mut Batch<'_>,
+    id: &str,
+    text: &str,
+) -> Result<(), DocxError> {
+    let mut c = load(batch, COMMENTS.file)?;
+    let all = threads(&c.xml, &c.name)?;
+    let found = all
+        .iter()
+        .find(|(comment, _)| comment.get("id") == Some(id));
+    let (comment, last) = found.ok_or_else(|| not_found(id))?;
+    let pid = last.as_ref().and_then(|p| p.get("paraId"));
+    let pid = pid.map(str::to_string);
+    let mut tag = c.xml[comment.open.clone()].to_string();
+    if batch.stamped {
+        tag = dated(&tag, &c.name, "w", "date", &batch.date)?;
+    }
+    let (open, name) = (tag.trim_end_matches(['/', '>']), &tag[1..name_end(&tag)]);
+    let whole = format!("{open}>{}</{name}>", body_xml(text, pid.as_deref()));
+    c.xml.replace_range(comment.span.clone(), &whole);
+    if pid.is_some() {
+        bind_w14(&mut c)?;
+    }
+    batch.stage_part(c.name, c.xml.into_bytes());
+    let Some(pid) = pid.filter(|_| batch.stamped) else {
+        return Ok(());
+    };
+    let (ids, mut ext) = (load(batch, IDS.file)?, load(batch, EXTENSIBLE.file)?);
+    let entries = elements(&ids.xml, &ids.name, &["commentId"])?;
+    let entry = entries.iter().find(|e| e.get("paraId") == Some(&pid));
+    let Some(did) = entry.and_then(|e| e.get("durableId")) else {
+        return Ok(());
+    };
+    let entries = elements(&ext.xml, &ext.name, &["commentExtensible"])?;
+    if let Some(e) = entries.iter().find(|e| e.get("durableId") == Some(did)) {
+        let tag = dated(
+            &ext.xml[e.open.clone()],
+            &ext.name,
+            "w16cex",
+            "dateUtc",
+            &batch.date,
+        )?;
+        ext.xml.replace_range(e.open.clone(), &tag);
+        batch.stage_part(ext.name, ext.xml.into_bytes());
+    }
+    Ok(())
+}
+
 /// Appends a new comment by the batch author and returns its id and the `w14:paraId` of its last
 /// paragraph; `parent` makes it a reply.
 fn new_comment(
@@ -539,17 +627,7 @@ fn new_comment(
     let ids = ids.iter().filter_map(|e| e.get("id")?.parse::<u64>().ok());
     let id = ids.max().map_or(0, |max| max + 1);
     let pid = fresh_para_id(c, x)?;
-    let lines: Vec<&str> = text.split('\n').collect();
-    let mut body = String::new();
-    for (i, line) in lines.iter().enumerate() {
-        let (line, mut attr) = (xml_escape_text(line), String::new());
-        if i + 1 == lines.len() {
-            attr = format!(r#" w14:paraId="{pid}""#);
-        }
-        body.push_str(&format!(
-            r#"<w:p{attr}><w:r><w:t xml:space="preserve">{line}</w:t></w:r></w:p>"#
-        ));
-    }
+    let body = body_xml(text, Some(&pid));
     let words = batch.author.split_whitespace();
     let initials: String = words
         .filter_map(|w| w.chars().next())

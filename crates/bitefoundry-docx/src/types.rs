@@ -695,8 +695,8 @@ pub struct DocStats {
     pub tables: usize,
 }
 
-/// The Dublin Core fields of the package's core properties part; `None` for one that is absent
-/// or blank.
+/// The fields of the package's core properties part; `None` for one that is absent or blank.
+/// `created` and `modified` are W3CDTF dates such as `2026-12-12T09:00:00Z`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CoreProperties {
@@ -705,6 +705,36 @@ pub struct CoreProperties {
     pub subject: Option<String>,
     pub description: Option<String>,
     pub keywords: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub last_modified_by: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub category: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub content_status: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub created: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub modified: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub revision: Option<String>,
 }
 
 /// Inline content segment inside a paragraph.
@@ -2298,6 +2328,28 @@ pub enum DocEdit {
     DeleteComment {
         id: String,
     },
+    /// Replaces the text of comment `id` (one paragraph per line). Its id, author, thread and
+    /// resolved state stay; its date changes only when [`EditOptions::timestamp_utc`] is set.
+    EditComment {
+        id: String,
+        text: String,
+    },
+    /// Makes the package's core properties exactly these: a `Some` field is written, a `None`
+    /// field is removed. Properties this type does not model stay as they are, and a package
+    /// without a core properties part gets one.
+    SetCoreProperties(CoreProperties),
+    /// Turns `<w:trackRevisions/>` of the settings part on or off. On a document under enforced
+    /// protection this needs [`EditOptions::force_unprotect`].
+    SetTrackRevisions {
+        enabled: bool,
+    },
+    /// Writes a passwordless `<w:documentProtection>` in place of the document's own, or removes
+    /// it (`None`). On a document under enforced protection this needs
+    /// [`EditOptions::force_unprotect`], and the protection given here is what the output has.
+    SetDocumentProtection {
+        #[cfg_attr(feature = "serde", serde(default))]
+        protection: Option<DocumentProtection>,
+    },
     /// Resizes `<wp:extent>` and `<pic:spPr><a:xfrm><a:ext>` of an existing inline drawing.
     ResizeImage {
         path: String,
@@ -2795,7 +2847,7 @@ pub struct EditOptions {
     #[cfg_attr(feature = "serde", serde(default))]
     pub track_all_changes: bool,
     /// When `true`, edits ignore the document's `<w:documentProtection>` and the output has it
-    /// removed. Independent of `strip_signatures`: a signed document is still refused without it.
+    /// removed, unless the batch holds a [`DocEdit::SetDocumentProtection`]. Independent of `strip_signatures`: a signed document is still refused without it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub force_unprotect: bool,
 }
