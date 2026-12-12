@@ -1,7 +1,10 @@
 //! Document protection (`<w:documentProtection>` in the settings part): reading it, deciding
-//! whether a whole batch of edits may run under it, and cutting it out on explicit request.
+//! whether a whole batch of edits may run under it, writing it, and cutting it out on explicit
+//! request; with it the `<w:trackRevisions>` switch of the same part.
 //! Every write entry (`apply_edits_*`, `fill_*`, `compare_*`) asks here before it changes anything.
 
+use crate::edit::{splice, Batch};
+use crate::headers_footers::SETTINGS_ORDER;
 use crate::page_setup::{children, on};
 use crate::reader::{related_part, xml_err};
 use crate::types::{DocEdit, DocumentProtection, DocxError, EditOptions, ProtectionKind};
@@ -9,6 +12,7 @@ use crate::DocxDocument;
 use bitefoundry_opc::{strip_utf8_bom, OpcPackage, PackagePatch};
 
 const ELEMENT: &str = "documentProtection";
+const TRACK: &str = "trackRevisions";
 
 /// The settings part the main part points to through its internal `/settings` relationship.
 fn settings_part(package: &OpcPackage, main_part: &str) -> Result<Option<String>, DocxError> {
@@ -39,6 +43,81 @@ pub(crate) fn parse_protection(
     }))
 }
 
+/// Whether the settings part turns `<w:trackRevisions>` on.
+pub(crate) fn parse_track_revisions(
+    package: &OpcPackage,
+    main_part: &str,
+) -> Result<bool, DocxError> {
+    let Some(part) = settings_part(package, main_part)? else {
+        return Ok(false);
+    };
+    let kids = children(&package.read_part_xml_utf8(&part)?, &part)?;
+    let track = kids.iter().find(|k| k.name == TRACK);
+    Ok(track.is_some_and(|k| on(k.attr("val"))))
+}
+
+/// Makes `new` the only `<w:{name}>` child of the settings part, at its place in
+/// [`SETTINGS_ORDER`]; an empty `new` removes the element. A document without a settings part
+/// gets one.
+fn set_setting(batch: &mut Batch<'_>, name: &str, new: String) -> Result<(), DocxError> {
+    let mut settings = batch.ensure_settings_part()?;
+    let kids = children(&settings.xml, &settings.part)?;
+    let rank = |n: &str| SETTINGS_ORDER.iter().position(|o| *o == n);
+    let rank = |n: &str| rank(n).unwrap_or(usize::MAX);
+    let mut same = kids.iter().filter(|k| k.name == name);
+    let at = match same.next() {
+        Some(kid) => kid.range.clone(),
+        None => {
+            let at = match kids.iter().find(|k| rank(&k.name) > rank(name)) {
+                Some(later) => later.range.start,
+                None if new.is_empty() => 0,
+                None => (settings.xml.rfind("</"))
+                    .ok_or_else(|| xml_err(&settings.part, "no </w:settings> end tag"))?,
+            };
+            at..at
+        }
+    };
+    let mut edits = vec![(at, new)];
+    edits.extend(same.map(|k| (k.range.clone(), String::new())));
+    settings.xml = splice(&settings.xml, edits);
+    settings.save(batch);
+    Ok(())
+}
+
+pub(crate) fn apply_set_track_revisions(
+    batch: &mut Batch<'_>,
+    enabled: bool,
+) -> Result<(), DocxError> {
+    let new = if enabled { "<w:trackRevisions/>" } else { "" };
+    set_setting(batch, TRACK, new.to_string())
+}
+
+/// Writes `protection` without a password hash in place of the document's own; `None` removes it.
+pub(crate) fn apply_set_protection(
+    batch: &mut Batch<'_>,
+    protection: Option<&DocumentProtection>,
+) -> Result<(), DocxError> {
+    let new = protection.map_or(String::new(), |p| {
+        let edit = match p.kind {
+            ProtectionKind::ReadOnly => "readOnly",
+            ProtectionKind::Comments => "comments",
+            ProtectionKind::TrackedChanges => "trackedChanges",
+            ProtectionKind::Forms => "forms",
+            ProtectionKind::None => "none",
+        };
+        let formatting = if p.formatting {
+            r#" w:formatting="1""#
+        } else {
+            ""
+        };
+        let enforcement = u8::from(p.enforced);
+        format!(
+            r#"<w:documentProtection w:edit="{edit}"{formatting} w:enforcement="{enforcement}"/>"#
+        )
+    });
+    set_setting(batch, ELEMENT, new)
+}
+
 fn active<'a>(
     protection: Option<&'a DocumentProtection>,
     opts: &EditOptions,
@@ -64,6 +143,7 @@ fn is_comment(edit: &DocEdit) -> bool {
             | DocEdit::ReplyComment { .. }
             | DocEdit::ResolveComment { .. }
             | DocEdit::DeleteComment { .. }
+            | DocEdit::EditComment { .. }
     )
 }
 
@@ -159,6 +239,10 @@ fn formats(edit: &DocEdit) -> bool {
         | DocEdit::ReplyComment { .. }
         | DocEdit::ResolveComment { .. }
         | DocEdit::DeleteComment { .. }
+        | DocEdit::EditComment { .. }
+        | DocEdit::SetCoreProperties(_)
+        | DocEdit::SetTrackRevisions { .. }
+        | DocEdit::SetDocumentProtection { .. }
         | DocEdit::ResizeImage { .. }
         | DocEdit::SetHeaderFooter { .. }
         | DocEdit::AddNote { .. }
@@ -179,7 +263,8 @@ fn formats(edit: &DocEdit) -> bool {
 /// `opts.track_all_changes`, or `true` under enforced `trackedChanges` protection.
 ///
 /// One disallowed edit refuses the whole batch with [`DocxError::ProtectedDocument`].
-/// `opts.force_unprotect` and unenforced protection allow everything.
+/// `opts.force_unprotect` and unenforced protection allow everything. Enforced protection of any
+/// kind refuses the edits that would lift it: `SetDocumentProtection` and `SetTrackRevisions`.
 pub fn check_edits_allowed(
     protection: Option<&DocumentProtection>,
     edits: &[DocEdit],
@@ -188,6 +273,16 @@ pub fn check_edits_allowed(
     let Some(p) = active(protection, opts) else {
         return Ok(opts.track_all_changes);
     };
+    let lifts = |e: &&DocEdit| {
+        matches!(
+            e,
+            DocEdit::SetDocumentProtection { .. } | DocEdit::SetTrackRevisions { .. }
+        )
+    };
+    if let Some(edit) = edits.iter().find(lifts) {
+        let why = "changing protection or change tracking needs force_unprotect";
+        return Err(blocked(p.kind, format!("{}: {why}", op_name(edit))));
+    }
     let (offender, why) = match p.kind {
         ProtectionKind::ReadOnly => (edits.first(), "the document is read-only"),
         // Filling in a content control is what this restriction is for, in a section that

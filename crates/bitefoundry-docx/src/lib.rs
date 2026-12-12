@@ -6,6 +6,7 @@ pub mod blank;
 mod charts;
 pub mod comments;
 pub mod compare;
+mod core_props;
 pub mod edit;
 pub mod export_rtf;
 pub mod fields;
@@ -152,8 +153,7 @@ impl DocxDocument {
         reader::compute_stats(&self.blocks)
     }
 
-    /// Title, creator, subject, description and keywords of the core properties part the package
-    /// root relates to, read on each call. All `None` when the package has no such part (a
+    /// The core properties part the package root relates to, read on each call. All `None` when the package has no such part (a
     /// sanitized document has none) or the part is not well-formed XML.
     pub fn core_properties(&self) -> CoreProperties {
         reader::core_properties(&self.package).unwrap_or_default()
@@ -213,6 +213,12 @@ impl DocxDocument {
     /// The document's `<w:documentProtection>`; `None` when its settings part has none.
     pub fn protection(&self) -> Option<&DocumentProtection> {
         self.outline.protection.as_ref()
+    }
+
+    /// Whether `<w:trackRevisions/>` is on in the settings part: Word then records every change
+    /// made in it. Read on each call.
+    pub fn track_revisions(&self) -> bool {
+        protection::parse_track_revisions(&self.package, &self.main_part).unwrap_or(false)
     }
 
     /// All user footnotes and endnotes with reference-order display labels.

@@ -277,6 +277,12 @@ pub(crate) fn core_properties(package: &OpcPackage) -> Result<CoreProperties, Do
                     "subject" => props.subject = value,
                     "description" => props.description = value,
                     "keywords" => props.keywords = value,
+                    "lastModifiedBy" => props.last_modified_by = value,
+                    "category" => props.category = value,
+                    "contentStatus" => props.content_status = value,
+                    "created" => props.created = value,
+                    "modified" => props.modified = value,
+                    "revision" => props.revision = value,
                     _ => {}
                 }
                 text.clear();
