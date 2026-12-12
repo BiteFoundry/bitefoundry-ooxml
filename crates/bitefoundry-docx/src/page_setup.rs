@@ -14,6 +14,12 @@ use std::ops::Range;
 use std::str::FromStr;
 
 /// ECMA-376 Transitional `CT_SectPr` child order.
+///
+/// Invariant of every order table ([`crate::edit::PPR_ORDER`], [`crate::edit::RPR_ORDER`],
+/// `SECT_ORDER`, [`crate::headers_footers::SETTINGS_ORDER`], the table ones): it lists the schema
+/// sequence without a gap up to the last element the crate writes. [`splice_props_container`]
+/// ranks a child the table does not name after every named one, so a missing or misspelt name
+/// puts new children before that child (`pgBorders`, once listed here as `borders`).
 pub(crate) const SECT_ORDER: &[&str] = &[
     "headerReference",
     "footerReference",
@@ -23,7 +29,7 @@ pub(crate) const SECT_ORDER: &[&str] = &[
     "pgSz",
     "pgMar",
     "paperSrc",
-    "borders",
+    "pgBorders",
     "lnNumType",
     "pgNumType",
     "cols",
@@ -372,7 +378,11 @@ pub(crate) fn parse_no_column_balance(
 
 /// `<w:{name} .../>` carrying `old`'s attributes with `changes` applied (`None` removes one);
 /// empty when no attribute is left.
-fn with_attrs(name: &str, old: Option<&Kid>, changes: Vec<(&str, Option<String>)>) -> String {
+pub(crate) fn with_attrs(
+    name: &str,
+    old: Option<&Kid>,
+    changes: Vec<(&str, Option<String>)>,
+) -> String {
     let mut attrs = old.map(|k| k.attrs.clone()).unwrap_or_default();
     for (local, value) in changes {
         let at = attrs

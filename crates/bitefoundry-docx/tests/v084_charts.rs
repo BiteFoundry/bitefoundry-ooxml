@@ -114,6 +114,8 @@ fn a_real_excel_chart_part_gives_its_type_title_categories_and_series() {
         height_emu: Some(3_200_400),
         categories: strings(&["서버비", "서버비", "기타"]),
         series: vec![series(Some("금액"), &["1000", "2500", "500"])],
+        part_path: Some("word/charts/chart1.xml".into()),
+        embedded_xlsx_path: None,
     };
     assert_eq!(doc.charts(), [expected]);
 }

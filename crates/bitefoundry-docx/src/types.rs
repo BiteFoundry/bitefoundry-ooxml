@@ -1181,6 +1181,20 @@ pub struct ChartSummary {
     /// bubble chart; the innermost level of multi-level categories), each at its point index.
     pub categories: Vec<String>,
     pub series: Vec<ChartSeries>,
+    /// The chart part, e.g. `word/charts/chart1.xml`; `None` when the drawing's relationship
+    /// does not resolve.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub part_path: Option<String>,
+    /// The workbook embedded in the package that the chart part's `<c:externalData>` names, e.g.
+    /// `word/embeddings/Microsoft_Excel_Worksheet1.xlsx`; `None` when there is none or it is linked.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub embedded_xlsx_path: Option<String>,
 }
 
 /// One series of a [`ChartSummary`].
