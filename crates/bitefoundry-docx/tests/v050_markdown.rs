@@ -40,6 +40,7 @@ fn list(path: &str, kind: ListKind, level: u8) -> DocEdit {
         kind,
         level,
         num_id: None,
+        start_override: None,
     });
     let path = path.to_string();
     DocEdit::SetParagraphList { path, list }

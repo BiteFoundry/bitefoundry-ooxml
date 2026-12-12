@@ -294,6 +294,7 @@ fn insert_paragraph_after_makes_a_styled_list_paragraph_in_one_edit() {
             kind: ListKind::Bullet,
             level: 1,
             num_id: None,
+            start_override: None,
         }),
     };
     let (saved, outcome) = blank
@@ -322,6 +323,7 @@ fn insert_paragraph_after_checks_its_style_and_list_before_anything_runs() {
             kind: ListKind::Decimal,
             level,
             num_id: None,
+            start_override: None,
         }),
     };
     let body = para("a");
@@ -398,7 +400,8 @@ mod serde_shape {
             Some(ListSpec {
                 kind,
                 level,
-                num_id
+                num_id,
+                start_override: None,
             })
         );
 

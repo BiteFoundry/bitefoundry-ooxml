@@ -138,6 +138,7 @@ fn list(path: &str) -> DocEdit {
         kind: ListKind::Decimal,
         level: 0,
         num_id: Some(1),
+        start_override: None,
     });
     let path = path.to_string();
     DocEdit::SetParagraphList { path, list }
@@ -175,6 +176,7 @@ fn insert(style_id: Option<&str>, with_list: bool) -> DocEdit {
             kind: ListKind::Decimal,
             level: 0,
             num_id: Some(1),
+            start_override: None,
         }),
     }
 }

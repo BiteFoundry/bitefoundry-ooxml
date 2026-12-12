@@ -99,6 +99,11 @@ fn formats(edit: &DocEdit) -> bool {
                 || r.vert_align.is_some()
                 || r.caps
                 || r.small_caps
+                || r.char_style.is_some()
+                || r.underline_style.is_some()
+                || r.double_strike.is_some()
+                || r.letter_spacing_twips.is_some()
+                || r.east_asia_font.is_some()
         })
     };
     match edit {
@@ -109,7 +114,9 @@ fn formats(edit: &DocEdit) -> bool {
         | DocEdit::SetTableLayout { .. }
         | DocEdit::SetTableRowProps { .. }
         | DocEdit::SetPageSetup { .. }
-        | DocEdit::SetSectionColumns { .. } => true,
+        | DocEdit::SetSectionColumns { .. }
+        | DocEdit::UpsertStyle { .. }
+        | DocEdit::SetDocDefaults { .. } => true,
         DocEdit::SetParagraph {
             runs,
             align,

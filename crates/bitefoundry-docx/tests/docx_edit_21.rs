@@ -75,6 +75,7 @@ fn echo(p: &ParagraphData) -> Vec<StyledRunInput> {
             shading,
             caps,
             small_caps,
+            ..
         } => Some(StyledRunInput {
             text: text.clone(),
             bold: *bold,
@@ -90,6 +91,11 @@ fn echo(p: &ParagraphData) -> Vec<StyledRunInput> {
             shading: shading.clone(),
             caps: *caps,
             small_caps: *small_caps,
+            char_style: None,
+            underline_style: None,
+            double_strike: None,
+            letter_spacing_twips: None,
+            east_asia_font: None,
         }),
         _ => None,
     });
@@ -441,12 +447,7 @@ fn unknown_highlight_or_line_rule_is_refused_and_nothing_is_written() {
     std::fs::create_dir_all(&dir).unwrap();
     let dst = dir.join("refused.docx");
     let _ = std::fs::remove_file(&dst);
-    for edit in [
-        highlighted("pink"),
-        highlighted("Yellow"),
-        highlighted("none"),
-        ruled("double"),
-    ] {
+    for edit in [highlighted("pink"), highlighted("Yellow"), ruled("double")] {
         let err = doc
             .apply_edits_save(&dst, &[edit], &opts(false))
             .unwrap_err();

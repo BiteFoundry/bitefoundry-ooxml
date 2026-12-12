@@ -101,6 +101,7 @@ fn set(path: &str, kind: ListKind, level: u8, num_id: Option<i32>) -> DocEdit {
         kind,
         level,
         num_id,
+        start_override: None,
     });
     let path = path.to_string();
     DocEdit::SetParagraphList { path, list }
