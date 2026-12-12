@@ -1,11 +1,19 @@
-//! Lossless table cell styling (`w:shd`, `w:vAlign`, `w:tcBorders`), grid-footprint resolution,
-//! and rectangular cell merge / split operations.
+//! Lossless table, row and cell styling, grid-footprint resolution, rectangular cell merge /
+//! split and grid column operations.
+//!
+//! Column operations read merges from `<w:gridSpan>`, `<w:vMerge>`, `<w:gridBefore>` and
+//! `<w:gridAfter>` only: a table that uses the legacy `<w:hMerge>` is refused. They are never
+//! recorded as tracked changes, also when the batch tracks everything else.
 
-use crate::edit::{grid_xml, invalid, on_off, splice, splice_props_container, Batch};
+use crate::edit::{
+    canonical, grid_xml, invalid, on_off, splice, splice_props_container, widths, Batch,
+    NOT_CLONED, PAGE_DXA,
+};
 use crate::reader::{attr, hex_color, next, xml_reader, Mark, Ns, Tracker};
 use crate::types::{
-    BorderSpec, CellBorders, CellVAlign, DocTarget, DocxError, PropChange, TableCellData,
-    TableData, TableRowData, TableWidth, VMerge,
+    BorderSpec, CellBorders, CellFormat, CellMargins, CellVAlign, DocEdit, DocTarget, DocxError,
+    ParagraphAlign, PropChange, RowFormat, RowHeight, RowHeightRule, TableCellData, TableData,
+    TableFormat, TableLook, TableRowData, TableWidth, TextDirection, VMerge,
 };
 use quick_xml::escape::escape;
 use quick_xml::events::{BytesStart, Event};
@@ -178,6 +186,19 @@ impl Tc {
         }
     }
 
+    /// The `<w:tcPr>` children that make the cell's look, for a new cell next to it: not its
+    /// width, its merges or its history.
+    fn look(&self, xml: &str) -> String {
+        let skip = |name: &str| NOT_CLONED.contains(&name) || matches!(name, "tcW" | "gridSpan");
+        let kept = self.props.iter().filter(|p| !skip(&p.0));
+        kept.map(|p| &xml[p.1.clone()]).collect()
+    }
+
+    /// Whether the cell covers grid column `col`.
+    fn covers(&self, col: usize) -> bool {
+        (self.col..self.col + self.grid_span).contains(&col)
+    }
+
     fn tcpr_xml(&self, xml: &str, sets: &[(&str, String)]) -> String {
         let raw = self.tcpr.clone().map(|t| &xml[t]);
         splice_props_container(raw, "w:tcPr", TCPR_ORDER, sets)
@@ -199,15 +220,93 @@ impl Tc {
 
 #[derive(Default)]
 struct Tr {
-    /// start of the `<w:tr>` start tag
-    start: usize,
+    /// the whole `<w:tr>`
+    span: Range<usize>,
     /// `<w:trPr>` holds a `<w:del>`: the row is a pending deletion
     deleted: bool,
     grid_before: usize,
+    grid_after: usize,
+    /// `<w:wBefore>` / `<w:wAfter>`: the row states the width of the columns it skips
+    w_before: bool,
+    w_after: bool,
     trpr: Option<Range<usize>>,
     /// where a new `<w:trPr>` goes: after the `<w:tr>` start tag and its `<w:tblPrEx>`
     props_at: usize,
     cells: Vec<Tc>,
+}
+
+impl Tr {
+    /// The grid column right after the row's last cell.
+    fn end(&self) -> usize {
+        self.grid_before + self.cells.iter().map(|c| c.grid_span).sum::<usize>()
+    }
+
+    /// The splice that makes the row skip `before` and `after` grid columns of `widths` around
+    /// its cells, which then end before grid column `end`; none when nothing changes.
+    fn set_skips(
+        &self,
+        xml: &str,
+        (before, after): (usize, usize),
+        end: usize,
+        widths: &[u32],
+    ) -> Option<(Range<usize>, String)> {
+        let mut sets: Vec<(&str, String)> = Vec::new();
+        let sides = [
+            (
+                "gridBefore",
+                "wBefore",
+                before,
+                self.grid_before,
+                self.w_before,
+                0,
+            ),
+            (
+                "gridAfter",
+                "wAfter",
+                after,
+                self.grid_after,
+                self.w_after,
+                end,
+            ),
+        ];
+        for (count, width, n, was, stated, from) in sides {
+            if n != was {
+                let xml = format!(r#"<w:{count} w:val="{n}"/>"#);
+                sets.push((count, if n == 0 { String::new() } else { xml }));
+            }
+            if stated {
+                let w = sum(widths, from..from + n);
+                let xml = format!(r#"<w:{width} w:w="{w}" w:type="dxa"/>"#);
+                sets.push((width, if n == 0 { String::new() } else { xml }));
+            }
+        }
+        if sets.is_empty() {
+            return None;
+        }
+        let old = self.trpr.clone().map(|t| &xml[t]);
+        let new = splice_props_container(old, "w:trPr", TRPR_ORDER, &sets);
+        Some((
+            self.trpr.clone().unwrap_or(self.props_at..self.props_at),
+            new,
+        ))
+    }
+}
+
+/// What the grid columns `cols` of `widths` add up to; columns `widths` lacks count nothing.
+fn sum(widths: &[u32], cols: Range<usize>) -> u32 {
+    let cols = cols.start.min(widths.len())..cols.end.min(widths.len());
+    widths[cols].iter().fold(0, |a, w| a.saturating_add(*w))
+}
+
+fn tcw_xml(width: u32) -> String {
+    format!(r#"<w:tcW w:w="{width}" w:type="dxa"/>"#)
+}
+
+fn span_xml(span: usize) -> String {
+    match span {
+        0 | 1 => String::new(),
+        n => format!(r#"<w:gridSpan w:val="{n}"/>"#),
+    }
 }
 
 /// The direct rows and cells of one table, never a nested table's.
@@ -220,6 +319,43 @@ struct Grid {
     open_end: usize,
     tblpr: Option<Range<usize>>,
     tblgrid: Option<Range<usize>>,
+    /// direct children of `<w:tblPr>`
+    props: Vec<(String, Range<usize>)>,
+    format: TableFormat,
+}
+
+fn is_on(e: &BytesStart, name: &str) -> Option<bool> {
+    attr(e, name).map(|v| !matches!(v.as_str(), "0" | "false" | "off"))
+}
+
+/// `<w:tblLook>`: its switches, or the bits of its legacy `w:val` for the ones it leaves out.
+fn parse_look(e: &BytesStart) -> TableLook {
+    let bits = attr(e, "val").and_then(|v| u32::from_str_radix(&v, 16).ok());
+    let flag = |name: &str, bit: u32| is_on(e, name).unwrap_or(bits.unwrap_or(0) & bit != 0);
+    TableLook {
+        first_row: flag("firstRow", 0x20),
+        last_row: flag("lastRow", 0x40),
+        first_column: flag("firstColumn", 0x80),
+        last_column: flag("lastColumn", 0x100),
+        no_h_band: flag("noHBand", 0x200),
+        no_v_band: flag("noVBand", 0x400),
+    }
+}
+
+/// Takes one side of `<w:tblCellMar>` / `<w:tcMar>` given in twips.
+fn parse_margin(margins: &mut Option<CellMargins>, side: &str, e: &BytesStart) {
+    let dxa = matches!(attr(e, "type").as_deref(), None | Some("dxa"));
+    let Some(w) = attr(e, "w").and_then(|w| w.parse().ok()).filter(|_| dxa) else {
+        return;
+    };
+    let m = margins.get_or_insert_with(CellMargins::default);
+    match side {
+        "top" => m.top = Some(w),
+        "bottom" => m.bottom = Some(w),
+        "left" | "start" => m.left = Some(w),
+        "right" | "end" => m.right = Some(w),
+        _ => {}
+    }
 }
 
 impl Grid {
@@ -231,31 +367,75 @@ impl Grid {
                 let width = attr(e, "w").and_then(|w| w.parse().ok());
                 self.cols.push(width.unwrap_or(0));
             }
-            ([], "tr") => self.rows.push(Tr {
-                start: span.start,
-                props_at: span.end,
-                ..Tr::default()
-            }),
+            ([], "tr") => {
+                self.format.rows.push(RowFormat::default());
+                self.rows.push(Tr {
+                    span: span.clone(),
+                    props_at: span.end,
+                    ..Tr::default()
+                });
+            }
             ([], "tblPr") => self.tblpr = Some(span.clone()),
             ([], "tblGrid") => self.tblgrid = Some(span.clone()),
+            (["tblPr"], _) => {
+                self.props.push((name.to_string(), span.clone()));
+                let format = &mut self.format;
+                match name {
+                    "tblLook" => format.look = Some(parse_look(e)),
+                    "shd" => format.shading = attr(e, "fill").and_then(|f| hex_color(&f)),
+                    "jc" => {
+                        format.align = match attr(e, "val").as_deref() {
+                            Some("left" | "start") => Some(ParagraphAlign::Left),
+                            Some("center") => Some(ParagraphAlign::Center),
+                            Some("right" | "end") => Some(ParagraphAlign::Right),
+                            _ => None,
+                        };
+                    }
+                    "tblInd" => format.indent_dxa = attr(e, "w").and_then(|w| w.parse().ok()),
+                    "tblLayout" => {
+                        format.layout_fixed = attr(e, "type").as_deref() == Some("fixed")
+                    }
+                    _ => {}
+                }
+            }
+            (["tblPr", "tblCellMar"], side) => parse_margin(&mut self.format.cell_margins, side, e),
             _ => {}
         }
+        let mut no_format = RowFormat::default();
+        let format = self.format.rows.last_mut().unwrap_or(&mut no_format);
         let Some(row) = self.rows.last_mut() else {
             return;
         };
         match (at, name) {
             (["tr"], "trPr") => row.trpr = Some(span.clone()),
             (["tr", "trPr"], "gridBefore") => row.grid_before = number().unwrap_or(0),
+            (["tr", "trPr"], "gridAfter") => row.grid_after = number().unwrap_or(0),
+            (["tr", "trPr"], "wBefore") => row.w_before = true,
+            (["tr", "trPr"], "wAfter") => row.w_after = true,
             (["tr", "trPr"], "del") => row.deleted = true,
-            (["tr"], "tc") => row.cells.push(Tc {
-                open_end: span.end,
-                close: span.end,
-                span: span.clone(),
-                grid_span: 1,
-                ..Tc::default()
-            }),
+            (["tr", "trPr"], "trHeight") => {
+                let rule = match attr(e, "hRule").as_deref() {
+                    Some("exact") => RowHeightRule::Exact,
+                    Some("atLeast") => RowHeightRule::AtLeast,
+                    _ => RowHeightRule::Auto,
+                };
+                let val = attr(e, "val").and_then(|v| v.parse().ok());
+                format.height = val.map(|val_twips| RowHeight { val_twips, rule });
+            }
+            (["tr"], "tc") => {
+                format.cells.push(CellFormat::default());
+                row.cells.push(Tc {
+                    open_end: span.end,
+                    close: span.end,
+                    span: span.clone(),
+                    grid_span: 1,
+                    ..Tc::default()
+                });
+            }
             _ => {}
         }
+        let mut no_format = CellFormat::default();
+        let format = format.cells.last_mut().unwrap_or(&mut no_format);
         let Some(cell) = row.cells.last_mut() else {
             return;
         };
@@ -264,6 +444,15 @@ impl Grid {
             (["tr", "tc", "tcPr"], _) => {
                 match name {
                     "gridSpan" => cell.grid_span = number().unwrap_or(1).max(1),
+                    "noWrap" => format.no_wrap = is_on(e, "val").unwrap_or(true),
+                    "textDirection" => {
+                        format.text_direction = match attr(e, "val").as_deref() {
+                            Some("lrTb" | "lr") => Some(TextDirection::LrTb),
+                            Some("tbRl" | "tb") => Some(TextDirection::TbRl),
+                            Some("btLr" | "bt") => Some(TextDirection::BtLr),
+                            _ => None,
+                        };
+                    }
                     "vMerge" => {
                         cell.v_merge = Some(match attr(e, "val").as_deref() {
                             Some("restart") => VMerge::Restart,
@@ -274,6 +463,7 @@ impl Grid {
                 }
                 cell.props.push((name.to_string(), span));
             }
+            (["tr", "tc", "tcPr", "tcMar"], side) => parse_margin(&mut format.margins, side, e),
             _ => {}
         }
     }
@@ -284,10 +474,16 @@ impl Grid {
         match (at, name) {
             ([], "tblPr") => self.tblpr = closed(self.tblpr.take()),
             ([], "tblGrid") => self.tblgrid = closed(self.tblgrid.take()),
+            (["tblPr"], _) => {
+                if let Some(prop) = self.props.last_mut() {
+                    prop.1.end = span.end;
+                }
+            }
             _ => {}
         }
         if let Some(row) = self.rows.last_mut() {
             match (at, name) {
+                ([], "tr") => row.span.end = span.end,
                 (["tr"], "tblPrEx") => row.props_at = span.end,
                 (["tr"], "trPr") => row.trpr = closed(row.trpr.take()),
                 _ => {}
@@ -322,17 +518,55 @@ impl Grid {
         footprints(self.rows.iter().map(|r| (r.grid_before, cells(r))))
     }
 
+    /// The grid column count for a column edit; a table with legacy `<w:hMerge>` cells has none
+    /// this module can tell.
+    fn columns(&self, path: &str) -> Result<usize, DocxError> {
+        for (r, row) in self.rows.iter().enumerate() {
+            let legacy = |c: &Tc| c.props.iter().any(|p| p.0 == "hMerge");
+            if let Some(c) = row.cells.iter().position(legacy) {
+                return Err(DocxError::MergedTableUnsupported {
+                    path: path.to_string(),
+                    detail: format!("row {} cell {} uses legacy w:hMerge", r + 1, c + 1),
+                });
+            }
+        }
+        match self.logical_cols() {
+            0 => invalid(format!("{path}: the table has no cells")),
+            n => Ok(n),
+        }
+    }
+
+    /// The width columns share: what the grid adds up to, or the page when it says nothing.
+    fn width(&self) -> u32 {
+        match sum(&self.cols, 0..self.cols.len()) {
+            0 => PAGE_DXA,
+            sum => sum,
+        }
+    }
+
+    /// The splice that makes `<w:tblGrid>` hold `widths`.
+    fn set_grid(&self, widths: &[u32]) -> (Range<usize>, String) {
+        let at = self.tblpr.as_ref().map_or(self.open_end, |t| t.end);
+        (self.tblgrid.clone().unwrap_or(at..at), grid_xml(widths))
+    }
+
+    /// The direct child `name` of `<w:tblPr>`.
+    fn prop<'a>(&self, xml: &'a str, name: &str) -> Option<&'a str> {
+        let found = self.props.iter().find(|p| p.0 == name);
+        found.map(|p| &xml[p.1.clone()])
+    }
+
     /// Grid columns the table has: what `<w:tblGrid>` lists, or more when a row reaches further.
     fn logical_cols(&self) -> usize {
-        let reach = |r: &Tr| r.grid_before + r.cells.iter().map(|c| c.grid_span).sum::<usize>();
-        let widest = self.rows.iter().map(reach).max().unwrap_or(0);
+        let widest = self.rows.iter().map(|r| r.end() + r.grid_after);
+        let widest = widest.max().unwrap_or(0);
         widest.max(self.cols.len())
     }
 
     /// `<w:tcW>` for grid columns `col..col + span`, when `<w:tblGrid>` has them all.
     fn tcw(&self, col: usize, span: usize) -> Option<String> {
-        let width: u32 = self.cols.get(col..col + span)?.iter().sum();
-        Some(format!(r#"<w:tcW w:w="{width}" w:type="dxa"/>"#))
+        self.cols.get(col..col + span)?;
+        Some(tcw_xml(sum(&self.cols, col..col + span)))
     }
 }
 
@@ -461,14 +695,84 @@ fn border_xml(edge: &str, spec: &BorderSpec) -> Result<String, DocxError> {
     ))
 }
 
+/// The set a tri-state `change` makes of the property `name`: none to keep it, an empty one to
+/// clear it.
+fn change<T>(
+    name: &'static str,
+    change: Option<&PropChange<T>>,
+    xml: impl FnOnce(&T) -> Result<String, DocxError>,
+) -> Result<Option<(&'static str, String)>, DocxError> {
+    Ok(match change {
+        None | Some(PropChange::Keep) => None,
+        Some(PropChange::Clear) => Some((name, String::new())),
+        Some(PropChange::Set(value)) => Some((name, xml(value)?)),
+    })
+}
+
+fn shd_xml(color: &str) -> Result<String, DocxError> {
+    match hex_color(color) {
+        Some(rgb) => Ok(format!(
+            r#"<w:shd w:val="clear" w:color="auto" w:fill="{rgb}"/>"#
+        )),
+        None => invalid(format!("shading {color:?} is not 6 hex digits")),
+    }
+}
+
+/// `old` (a `<w:tcBorders>` / `<w:tblBorders>` named `tag`) with the edges `borders` names.
+fn borders_xml(old: Option<&str>, tag: &str, borders: &CellBorders) -> Result<String, DocxError> {
+    let edges = [
+        ("top", &borders.top),
+        ("left", &borders.left),
+        ("bottom", &borders.bottom),
+        ("right", &borders.right),
+        ("insideH", &borders.inside_h),
+        ("insideV", &borders.inside_v),
+    ];
+    let mut sets = Vec::new();
+    for (edge, spec) in edges {
+        if let Some(spec) = spec {
+            sets.push((edge, border_xml(edge, spec)?));
+        }
+    }
+    Ok(splice_props_container(old, tag, BORDERS_ORDER, &sets))
+}
+
+/// `old` (a `<w:tcMar>` / `<w:tblCellMar>` named `tag`) with the sides `margins` names.
+fn margins_xml(old: Option<&str>, tag: &str, margins: &CellMargins) -> String {
+    let sides = [
+        ("top", "", margins.top),
+        ("left", "start", margins.left),
+        ("bottom", "", margins.bottom),
+        ("right", "end", margins.right),
+    ];
+    let mut sets = Vec::new();
+    for (side, alias, width) in sides {
+        if let Some(w) = width {
+            sets.push((side, format!(r#"<w:{side} w:w="{w}" w:type="dxa"/>"#)));
+            sets.push((alias, String::new()));
+        }
+    }
+    sets.retain(|s| !s.0.is_empty());
+    splice_props_container(old, tag, BORDERS_ORDER, &sets)
+}
+
 pub(crate) fn apply_style_cell(
     batch: &mut Batch<'_>,
     xml: &str,
-    cell_path: &str,
-    shading: &PropChange<String>,
-    v_align: &PropChange<CellVAlign>,
-    borders: Option<&CellBorders>,
+    edit: &DocEdit,
 ) -> Result<String, DocxError> {
+    let DocEdit::TableStyleCell {
+        cell_path,
+        shading,
+        v_align,
+        borders,
+        margins,
+        text_direction,
+        no_wrap,
+    } = edit
+    else {
+        return Ok(xml.to_string());
+    };
     let DocTarget::Cell { steps } = DocTarget::parse(cell_path)? else {
         return invalid(format!("{cell_path}: not a table cell path"));
     };
@@ -485,52 +789,38 @@ pub(crate) fn apply_style_cell(
         .and_then(|r| r.cells.get(at.col - 1))
         .ok_or_else(|| DocxError::TargetNotFound(cell_path.to_string()))?;
 
+    let old = |name: &str| {
+        let found = cell.props.iter().find(|p| p.0 == name);
+        found.map(|p| &xml[p.1.clone()])
+    };
     let mut sets: Vec<(&str, String)> = Vec::new();
-    match shading {
-        PropChange::Keep => {}
-        PropChange::Clear => sets.push(("shd", String::new())),
-        PropChange::Set(color) => match hex_color(color) {
-            Some(rgb) => sets.push((
-                "shd",
-                format!(r#"<w:shd w:val="clear" w:color="auto" w:fill="{rgb}"/>"#),
-            )),
-            None => return invalid(format!("shading {color:?} is not 6 hex digits")),
-        },
-    }
-    match v_align {
-        PropChange::Keep => {}
-        PropChange::Clear => sets.push(("vAlign", String::new())),
-        PropChange::Set(v) => {
-            let v = match v {
-                CellVAlign::Top => "top",
-                CellVAlign::Center => "center",
-                CellVAlign::Bottom => "bottom",
-            };
-            sets.push(("vAlign", format!(r#"<w:vAlign w:val="{v}"/>"#)));
-        }
-    }
+    sets.extend(change("shd", Some(shading), |c| shd_xml(c))?);
+    sets.extend(change("vAlign", Some(v_align), |v| {
+        let v = match v {
+            CellVAlign::Top => "top",
+            CellVAlign::Center => "center",
+            CellVAlign::Bottom => "bottom",
+        };
+        Ok(format!(r#"<w:vAlign w:val="{v}"/>"#))
+    })?);
     if let Some(b) = borders {
-        let edges = [
-            ("top", &b.top),
-            ("left", &b.left),
-            ("bottom", &b.bottom),
-            ("right", &b.right),
-            ("insideH", &b.inside_h),
-            ("insideV", &b.inside_v),
-        ];
-        let mut edge_sets = Vec::new();
-        for (edge, spec) in edges {
-            if let Some(spec) = spec {
-                edge_sets.push((edge, border_xml(edge, spec)?));
-            }
-        }
-        if !edge_sets.is_empty() {
-            let old = cell.props.iter().find(|p| p.0 == "tcBorders");
-            let old = old.map(|p| &xml[p.1.clone()]);
-            let new = splice_props_container(old, "w:tcBorders", BORDERS_ORDER, &edge_sets);
+        let new = borders_xml(old("tcBorders"), "w:tcBorders", b)?;
+        if !new.is_empty() {
             sets.push(("tcBorders", new));
         }
     }
+    sets.extend(change("tcMar", margins.as_ref(), |m| {
+        Ok(margins_xml(old("tcMar"), "w:tcMar", m))
+    })?);
+    sets.extend(change("textDirection", text_direction.as_ref(), |d| {
+        let d = match d {
+            TextDirection::LrTb => "lrTb",
+            TextDirection::TbRl => "tbRl",
+            TextDirection::BtLr => "btLr",
+        };
+        Ok(format!(r#"<w:textDirection w:val="{d}"/>"#))
+    })?);
+    sets.extend(no_wrap.map(|on| on_off("noWrap", on)));
 
     Ok(splice(xml, vec![cell.set_props(xml, &sets)]))
 }
@@ -588,6 +878,7 @@ pub(crate) fn apply_row_props(
     row: usize,
     cant_split: Option<bool>,
     tbl_header: Option<bool>,
+    height: Option<&PropChange<RowHeight>>,
 ) -> Result<String, DocxError> {
     let path = table_target(table_path)?;
     let grid = scan_table(xml, batch.part, &path)?;
@@ -596,14 +887,207 @@ pub(crate) fn apply_row_props(
         return invalid(format!("{path}: no row {row}, the table has {rows}"));
     };
     let flags = [("cantSplit", cant_split), ("tblHeader", tbl_header)];
-    let sets: Vec<(&str, String)> = flags
+    let mut sets: Vec<(&str, String)> = flags
         .into_iter()
         .filter_map(|(name, on)| Some(on_off(name, on?)))
         .collect();
+    sets.extend(change("trHeight", height, |h| {
+        let rule = match h.rule {
+            RowHeightRule::Auto => "auto",
+            RowHeightRule::AtLeast => "atLeast",
+            RowHeightRule::Exact => "exact",
+        };
+        let val = h.val_twips;
+        Ok(format!(r#"<w:trHeight w:val="{val}" w:hRule="{rule}"/>"#))
+    })?);
     let old = tr.trpr.clone().map(|t| &xml[t]);
     let new = splice_props_container(old, "w:trPr", TRPR_ORDER, &sets);
     let at = tr.trpr.clone().unwrap_or(tr.props_at..tr.props_at);
     Ok(splice(xml, vec![(at, new)]))
+}
+
+pub(crate) fn apply_table_props(
+    batch: &mut Batch<'_>,
+    xml: &str,
+    edit: &DocEdit,
+) -> Result<String, DocxError> {
+    let DocEdit::SetTableProps {
+        table_path,
+        tbl_style,
+        tbl_look,
+        borders,
+        shading,
+        align,
+        indent_dxa,
+        cell_margins,
+        layout_fixed,
+    } = edit
+    else {
+        return Ok(xml.to_string());
+    };
+    let path = table_target(table_path)?;
+    let grid = scan_table(xml, batch.part, &path)?;
+    let mut sets: Vec<(&str, String)> = Vec::new();
+    sets.extend(change("tblStyle", tbl_style.as_ref(), |id| {
+        Ok(format!(r#"<w:tblStyle w:val="{}"/>"#, escape(id.as_str())))
+    })?);
+    sets.extend(change("jc", align.as_ref(), |a| {
+        let val = match a {
+            ParagraphAlign::Left => "left",
+            ParagraphAlign::Center => "center",
+            ParagraphAlign::Right => "right",
+            ParagraphAlign::Justify => return invalid(format!("{path}: a table is not justified")),
+        };
+        Ok(format!(r#"<w:jc w:val="{val}"/>"#))
+    })?);
+    sets.extend(change("tblInd", indent_dxa.as_ref(), |w| {
+        Ok(format!(r#"<w:tblInd w:w="{w}" w:type="dxa"/>"#))
+    })?);
+    sets.extend(change("tblBorders", borders.as_ref(), |b| {
+        borders_xml(grid.prop(xml, "tblBorders"), "w:tblBorders", b)
+    })?);
+    sets.extend(change("shd", shading.as_ref(), |c| shd_xml(c))?);
+    if let Some(fixed) = layout_fixed {
+        let kind = if *fixed { "fixed" } else { "autofit" };
+        sets.push(("tblLayout", format!(r#"<w:tblLayout w:type="{kind}"/>"#)));
+    }
+    sets.extend(change("tblCellMar", cell_margins.as_ref(), |m| {
+        Ok(margins_xml(grid.prop(xml, "tblCellMar"), "w:tblCellMar", m))
+    })?);
+    if let Some(look) = tbl_look {
+        let flags = [
+            ("firstRow", look.first_row, 0x20),
+            ("lastRow", look.last_row, 0x40),
+            ("firstColumn", look.first_column, 0x80),
+            ("lastColumn", look.last_column, 0x100),
+            ("noHBand", look.no_h_band, 0x200),
+            ("noVBand", look.no_v_band, 0x400),
+        ];
+        let bits: u32 = flags.iter().filter(|f| f.1).map(|f| f.2).sum();
+        let attrs: String = flags
+            .iter()
+            .map(|(name, on, _)| format!(r#" w:{name}="{}""#, u8::from(*on)))
+            .collect();
+        sets.push((
+            "tblLook",
+            format!(r#"<w:tblLook w:val="{bits:04X}"{attrs}/>"#),
+        ));
+    }
+    let old = grid.tblpr.clone().map(|t| &xml[t]);
+    let new = splice_props_container(old, "w:tblPr", TBLPR_ORDER, &sets);
+    let at = grid.tblpr.clone().unwrap_or(grid.open_end..grid.open_end);
+    Ok(splice(xml, vec![(at, new)]))
+}
+
+/// The direct formatting of the table at `table_path`, its rows and its cells.
+pub(crate) fn table_format(
+    xml: &str,
+    part: &str,
+    table_path: &str,
+) -> Result<TableFormat, DocxError> {
+    Ok(scan_table(xml, part, &table_target(table_path)?)?.format)
+}
+
+pub(crate) fn apply_add_col(
+    batch: &mut Batch<'_>,
+    xml: &str,
+    table_path: &str,
+    at_col: Option<usize>,
+) -> Result<String, DocxError> {
+    let path = canonical(table_path)?;
+    let grid = scan_table(xml, batch.part, &path)?;
+    let count = grid.columns(&path)?;
+    let at_col = at_col.unwrap_or(count + 1);
+    if !(1..=count + 1).contains(&at_col) {
+        return invalid(format!("{path}: column {at_col} is not 1..={}", count + 1));
+    }
+    let at = at_col - 1;
+    let widths = widths(grid.width(), count + 1);
+    // the new cells go in after the cell edits: one may start where an edited cell starts
+    let (mut edits, mut cells) = (vec![grid.set_grid(&widths)], Vec::new());
+    for row in &grid.rows {
+        let across = |c: &Tc| c.col < at && c.covers(at);
+        for cell in &row.cells {
+            let col = cell.col + usize::from(cell.col >= at);
+            let span = cell.grid_span + usize::from(across(cell));
+            let mut sets = vec![("tcW", tcw_xml(sum(&widths, col..col + span)))];
+            if across(cell) {
+                sets.push(("gridSpan", span_xml(span)));
+            }
+            edits.push(cell.set_props(xml, &sets));
+        }
+        let (mut before, mut after) = (row.grid_before, row.grid_after);
+        let left = row.cells.iter().rfind(|c| c.col + c.grid_span <= at);
+        let right = row.cells.iter().find(|c| c.col >= at);
+        if row.cells.iter().any(across) {
+        } else if before > 0 && at <= before {
+            before += 1;
+        } else if after > 0 && at >= row.end() {
+            after += 1;
+        } else if let Some(like) = left.or(right) {
+            let props = format!("{}{}", tcw_xml(widths[at]), like.look(xml));
+            let to = left.map_or(like.span.start, |c| c.span.end);
+            cells.push((to..to, fresh_tc(&props, "")));
+        }
+        let end = row.end() + usize::from(after == row.grid_after);
+        edits.extend(row.set_skips(xml, (before, after), end, &widths));
+    }
+    edits.extend(cells);
+    Ok(splice(xml, edits))
+}
+
+pub(crate) fn apply_delete_col(
+    batch: &mut Batch<'_>,
+    xml: &str,
+    table_path: &str,
+    col: usize,
+) -> Result<String, DocxError> {
+    let path = canonical(table_path)?;
+    let grid = scan_table(xml, batch.part, &path)?;
+    let count = grid.columns(&path)?;
+    if !(1..=count).contains(&col) {
+        return invalid(format!("{path}: column {col} is not 1..={count}"));
+    }
+    if count == 1 {
+        return batch.remove_table(xml, &path);
+    }
+    let at = col - 1;
+    let widths = widths(grid.width(), count - 1);
+    let (mut edits, mut removed, mut rows_left) = (vec![grid.set_grid(&widths)], Vec::new(), 0);
+    for row in &grid.rows {
+        let hit = row.cells.iter().position(|c| c.covers(at));
+        // a cell that is only in this column goes, and the row with its last cell
+        let cut = hit.filter(|i| row.cells[*i].grid_span == 1);
+        if cut.is_some() && row.cells.len() == 1 {
+            removed.push(row.span.clone());
+            continue;
+        }
+        rows_left += 1;
+        for (i, cell) in row.cells.iter().enumerate() {
+            if Some(i) == cut {
+                removed.push(cell.span.clone());
+                continue;
+            }
+            let col = cell.col - usize::from(cell.col > at);
+            let span = cell.grid_span - usize::from(Some(i) == hit);
+            let mut sets = vec![("tcW", tcw_xml(sum(&widths, col..col + span)))];
+            if Some(i) == hit {
+                sets.push(("gridSpan", span_xml(span)));
+            }
+            edits.push(cell.set_props(xml, &sets));
+        }
+        let before = row.grid_before - usize::from(at < row.grid_before);
+        let skipped = hit.is_none() && at >= row.end() && row.grid_after > 0;
+        let after = row.grid_after - usize::from(skipped);
+        let end = row.end() - usize::from(at < row.end());
+        edits.extend(row.set_skips(xml, (before, after), end, &widths));
+    }
+    if rows_left == 0 {
+        return batch.remove_table(xml, &path);
+    }
+    crate::orphan_gc::record_spans(batch, xml, &removed)?;
+    edits.extend(removed.into_iter().map(|span| (span, String::new())));
+    Ok(splice(xml, edits))
 }
 
 /// The splice that puts a `<w:del/>` of this batch into the row's `<w:trPr>`; none for a row
@@ -654,7 +1138,7 @@ pub(crate) fn promote_vmerge(
     // grid columns of the merges whose start went with the rows right above
     let (mut edits, mut heads) = (Vec::new(), Vec::<usize>::new());
     for row in &grid.rows {
-        let gone = gone.contains(&row.start);
+        let gone = gone.contains(&row.span.start);
         let mut below = Vec::new();
         for cell in &row.cells {
             let heir = cell.v_merge == Some(VMerge::Continue) && heads.contains(&cell.col);

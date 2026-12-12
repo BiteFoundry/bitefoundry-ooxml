@@ -78,6 +78,7 @@ fn is_tracked(edit: &DocEdit) -> bool {
             | DocEdit::SetParagraphProps { .. }
             | DocEdit::SetParagraphStyle { .. }
             | DocEdit::SetParagraphList { .. }
+            | DocEdit::TableAddRow { .. }
             | DocEdit::TableDeleteRow { .. }
             | DocEdit::DeleteTable { .. }
     )
@@ -113,6 +114,7 @@ fn formats(edit: &DocEdit) -> bool {
         | DocEdit::TableStyleCell { .. }
         | DocEdit::SetTableLayout { .. }
         | DocEdit::SetTableRowProps { .. }
+        | DocEdit::SetTableProps { .. }
         | DocEdit::SetPageSetup { .. }
         | DocEdit::SetSectionColumns { .. }
         | DocEdit::UpsertStyle { .. }

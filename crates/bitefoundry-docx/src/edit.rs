@@ -220,6 +220,28 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
             ));
         }
         DocEdit::TableAddRow { cells, .. } => return cells.iter().try_for_each(|c| check_chars(c)),
+        DocEdit::SetTableProps {
+            tbl_style,
+            shading,
+            align,
+            ..
+        } => {
+            if let Some(PropChange::Set(id)) = tbl_style {
+                if id.trim().is_empty() {
+                    return invalid("table style id is empty".into());
+                }
+                check_chars(id)?;
+            }
+            if let Some(PropChange::Set(c)) = shading {
+                if hex_color(c).is_none() {
+                    return invalid(format!("shading {c:?} is not 6 hex digits"));
+                }
+            }
+            if matches!(align, Some(PropChange::Set(ParagraphAlign::Justify))) {
+                return invalid("a table aligns left, center or right; it is not justified".into());
+            }
+            return Ok(());
+        }
         DocEdit::InsertImage { alt_name, .. } => {
             return check_chars(alt_name.as_deref().unwrap_or(""));
         }
@@ -2416,7 +2438,7 @@ impl Batch<'_> {
                 let found = scan(xml, self.part, None)?;
                 let (at, created, ends_cell) = self.insertion(&found, after_path, false)?;
                 let widths = widths(PAGE_DXA, *cols);
-                let cell = |w: &u32| cell_xml(&format!("<w:tcPr>{}</w:tcPr>", tcw(*w)), "");
+                let cell = |w: &u32| cell_xml(&format!("<w:tcPr>{}</w:tcPr>", tcw(*w)), "", None);
                 let cells: String = widths.iter().map(cell).collect();
                 let rows = format!("<w:tr>{cells}</w:tr>").repeat(*rows);
                 let edge = |side: &str| {
@@ -2455,14 +2477,32 @@ impl Batch<'_> {
                         template.cells.len()
                     ));
                 }
-                let mut row = String::from("<w:tr>");
-                if !template.skips.is_empty() {
-                    let skips: String = template.skips.iter().map(|s| &xml[s.clone()]).collect();
-                    row.push_str(&format!("<w:trPr>{skips}</w:trPr>"));
+                // grid columns in which the row right below continues a vertical merge: the new
+                // row sits inside that merge and continues it too
+                let below = table.rows.get(at_row - 1);
+                let merged = below.map_or(Vec::new(), Row::continued);
+                let mut trpr: String = template.skips.iter().map(|s| &xml[s.clone()]).collect();
+                if self.track_all {
+                    trpr.push_str(&self.mark("ins"));
                 }
+                let mut row = String::from("<w:tr>");
+                if !trpr.is_empty() {
+                    row.push_str(&format!("<w:trPr>{trpr}</w:trPr>"));
+                }
+                let mut col = template.grid_before;
                 for (i, cell) in template.cells.iter().enumerate() {
                     let text = cells.get(i).map_or("", String::as_str);
-                    row.push_str(&cell_xml(&cell.props_xml(xml, None), text));
+                    let mut tcpr = cell.props_xml(xml);
+                    if merged.contains(&col) {
+                        let old = Some(tcpr.as_str()).filter(|t| !t.is_empty());
+                        let merge = [("vMerge", "<w:vMerge/>".to_string())];
+                        let order = crate::table_ops::TCPR_ORDER;
+                        tcpr = splice_props_container(old, "w:tcPr", order, &merge);
+                    }
+                    col += cell.grid_span;
+                    let ins =
+                        (self.track_all && !text.is_empty()).then(|| self.revision("ins", None));
+                    row.push_str(&cell_xml(&tcpr, text, ins.as_deref()));
                 }
                 let at = match table.rows.get(at_row - 1) {
                     Some(next) => next.span.start,
@@ -2493,56 +2533,10 @@ impl Batch<'_> {
                 Ok(splice(xml, edits))
             }
             DocEdit::TableAddCol { table_path, at_col } => {
-                let path = canonical(table_path)?;
-                let table = scan_table(xml, self.part, &path)?;
-                let count = table.plain_columns(&path)?;
-                let at_col = at_col.unwrap_or(count + 1);
-                if !(1..=count + 1).contains(&at_col) {
-                    return invalid(format!("{path}: column {at_col} is not 1..={}", count + 1));
-                }
-                let widths = widths(table.width(), count + 1);
-                let mut edits = vec![table.set_grid(&widths)];
-                for row in &table.rows {
-                    for (c, cell) in row.cells.iter().enumerate() {
-                        let moved = if c + 1 < at_col { c } else { c + 1 };
-                        edits.push(cell.set_width(widths[moved]));
-                    }
-                    let neighbour = &row.cells[at_col.saturating_sub(2)];
-                    let tcpr = neighbour.props_xml(xml, Some(widths[at_col - 1]));
-                    let at = match row.cells.get(at_col - 1) {
-                        Some(next) => next.span.start,
-                        None => row.cells[count - 1].span.end,
-                    };
-                    edits.push((at..at, cell_xml(&tcpr, "")));
-                }
-                Ok(splice(xml, edits))
+                crate::table_ops::apply_add_col(self, xml, table_path, *at_col)
             }
             DocEdit::TableDeleteCol { table_path, col } => {
-                let path = canonical(table_path)?;
-                let table = scan_table(xml, self.part, &path)?;
-                let count = table.plain_columns(&path)?;
-                if !(1..=count).contains(col) {
-                    return invalid(format!("{path}: column {col} is not 1..={count}"));
-                }
-                if count == 1 {
-                    return self.remove_table(xml, &path);
-                }
-                let widths = widths(table.width(), count - 1);
-                let mut edits = vec![table.set_grid(&widths)];
-                let mut removed = Vec::new();
-                for row in &table.rows {
-                    let mut left = widths.iter();
-                    for (c, cell) in row.cells.iter().enumerate() {
-                        if c + 1 == *col {
-                            removed.push(cell.span.clone());
-                        } else if let Some(width) = left.next() {
-                            edits.push(cell.set_width(*width));
-                        }
-                    }
-                }
-                crate::orphan_gc::record_spans(self, xml, &removed)?;
-                edits.extend(removed.into_iter().map(|span| (span, String::new())));
-                Ok(splice(xml, edits))
+                crate::table_ops::apply_delete_col(self, xml, table_path, *col)
             }
             DocEdit::InsertImage {
                 after_path,
@@ -2593,19 +2587,8 @@ impl Batch<'_> {
                     )),
                 }
             }
-            DocEdit::TableStyleCell {
-                cell_path,
-                shading,
-                v_align,
-                borders,
-            } => crate::table_ops::apply_style_cell(
-                self,
-                xml,
-                cell_path,
-                shading,
-                v_align,
-                borders.as_deref(),
-            ),
+            DocEdit::TableStyleCell { .. } => crate::table_ops::apply_style_cell(self, xml, edit),
+            DocEdit::SetTableProps { .. } => crate::table_ops::apply_table_props(self, xml, edit),
             DocEdit::TableMergeCells {
                 table_path,
                 start_row,
@@ -2636,6 +2619,7 @@ impl Batch<'_> {
                 row,
                 cant_split,
                 tbl_header,
+                height,
             } => crate::table_ops::apply_row_props(
                 self,
                 xml,
@@ -2643,6 +2627,7 @@ impl Batch<'_> {
                 *row,
                 *cant_split,
                 *tbl_header,
+                height.as_ref(),
             ),
             DocEdit::AcceptRevision { .. }
             | DocEdit::RejectRevision { .. }
@@ -2896,7 +2881,7 @@ impl Batch<'_> {
     }
 
     /// Cuts the table at `path` out; a body or cell it leaves without a paragraph gets an empty one.
-    fn remove_table(&mut self, xml: &str, path: &str) -> Result<String, DocxError> {
+    pub(crate) fn remove_table(&mut self, xml: &str, path: &str) -> Result<String, DocxError> {
         let found = scan(xml, self.part, None)?;
         let i = found.index(path)?;
         let filler = match found.siblings(i) {
@@ -3165,10 +3150,10 @@ impl Batch<'_> {
 // ---- tables ----
 
 /// Width of the text area of an A4 page with 2.54 cm margins.
-const PAGE_DXA: u32 = 9026;
+pub(crate) const PAGE_DXA: u32 = 9026;
 
 /// `<w:tcPr>` children that belong to one cell's position or history, not to its look.
-const NOT_CLONED: [&str; 7] = [
+pub(crate) const NOT_CLONED: [&str; 7] = [
     "cnfStyle",
     "vMerge",
     "hMerge",
@@ -3181,10 +3166,6 @@ const NOT_CLONED: [&str; 7] = [
 #[derive(Default)]
 struct Cell {
     span: Range<usize>,
-    /// end of the `<w:tc>` start tag
-    open_end: usize,
-    /// `<w:tcPr>` and the end of its start tag
-    tcpr: Option<(Range<usize>, usize)>,
     /// direct children of `<w:tcPr>`
     props: Vec<(String, Range<usize>)>,
     grid_span: usize,
@@ -3193,40 +3174,14 @@ struct Cell {
 }
 
 impl Cell {
-    fn prop(&self, name: &str) -> Option<&Range<usize>> {
-        self.props.iter().find(|p| p.0 == name).map(|p| &p.1)
-    }
-
-    /// A `<w:tcPr>` with this cell's look (width, borders, shading, ...) for a new cell, `width`
-    /// replacing the width when given.
-    fn props_xml(&self, xml: &str, width: Option<u32>) -> String {
-        let skip = |name: &str| NOT_CLONED.contains(&name) || (width.is_some() && name == "tcW");
-        let kept = self.props.iter().filter(|p| !skip(&p.0));
+    /// A `<w:tcPr>` with this cell's look (width, span, borders, shading, ...) for a new cell.
+    fn props_xml(&self, xml: &str) -> String {
+        let kept = self.props.iter().filter(|p| !NOT_CLONED.contains(&&*p.0));
         let kept: String = kept.map(|p| &xml[p.1.clone()]).collect();
-        let width = width.map(tcw).unwrap_or_default();
-        if width.is_empty() && kept.is_empty() {
+        if kept.is_empty() {
             return String::new();
         }
-        format!("<w:tcPr>{width}{kept}</w:tcPr>")
-    }
-
-    /// The splice that sets this cell's `<w:tcW>`.
-    fn set_width(&self, width: u32) -> (Range<usize>, String) {
-        let new = tcw(width);
-        match (self.prop("tcW"), &self.tcpr) {
-            (Some(old), _) => (old.clone(), new),
-            (None, None) => (
-                self.open_end..self.open_end,
-                format!("<w:tcPr>{new}</w:tcPr>"),
-            ),
-            (None, Some((tcpr, open_end))) if tcpr.end == *open_end => {
-                (tcpr.clone(), format!("<w:tcPr>{new}</w:tcPr>"))
-            }
-            (None, Some((_, open_end))) => {
-                let at = self.prop("cnfStyle").map_or(*open_end, |c| c.end);
-                (at..at, new)
-            }
-        }
+        format!("<w:tcPr>{kept}</w:tcPr>")
     }
 }
 
@@ -3234,21 +3189,31 @@ impl Cell {
 struct Row {
     span: Range<usize>,
     grid_before: usize,
-    grid_after: usize,
     /// raw `<w:gridBefore>`, `<w:gridAfter>`, `<w:wBefore>` and `<w:wAfter>`
     skips: Vec<Range<usize>>,
     cells: Vec<Cell>,
 }
 
-/// The direct rows and cells of one table.
+impl Row {
+    /// The grid columns in which a cell of this row continues a vertical merge.
+    fn continued(&self) -> Vec<usize> {
+        let (mut col, mut found) = (self.grid_before, Vec::new());
+        for cell in &self.cells {
+            if cell.v_merge == Some(false) {
+                found.push(col);
+            }
+            col += cell.grid_span;
+        }
+        found
+    }
+}
+
+/// The direct rows and cells of one table, for the row edits; [`crate::table_ops`] scans the
+/// grid for everything else.
 #[derive(Default)]
 struct Table {
-    /// start and end of the `<w:tbl>` start tag
+    /// start of the `<w:tbl>` start tag
     start: usize,
-    open_end: usize,
-    tblpr_end: Option<usize>,
-    grid: Option<Range<usize>>,
-    grid_sum: u32,
     rows: Vec<Row>,
 }
 
@@ -3256,30 +3221,22 @@ impl Table {
     /// Takes an element that starts inside the table; `at` names its ancestors below the table.
     fn start(&mut self, at: &[&str], name: &str, e: &BytesStart, span: Range<usize>) {
         let number = || attr(e, "val").and_then(|v| v.parse::<usize>().ok());
-        match (at, name) {
-            ([], "tblGrid") => self.grid = Some(span.clone()),
-            ([], "tr") => self.rows.push(Row {
+        if let ([], "tr") = (at, name) {
+            self.rows.push(Row {
                 span: span.clone(),
                 ..Row::default()
-            }),
-            (["tblGrid"], "gridCol") => {
-                let width = attr(e, "w").and_then(|w| w.parse::<u32>().ok());
-                self.grid_sum = self.grid_sum.saturating_add(width.unwrap_or(0));
-            }
-            _ => {}
+            });
         }
         let Some(row) = self.rows.last_mut() else {
             return;
         };
         match (at, name) {
             (["tr"], "tc") => row.cells.push(Cell {
-                open_end: span.end,
                 span: span.clone(),
                 grid_span: 1,
                 ..Cell::default()
             }),
             (["tr", "trPr"], "gridBefore") => row.grid_before = number().unwrap_or(0),
-            (["tr", "trPr"], "gridAfter") => row.grid_after = number().unwrap_or(0),
             _ => {}
         }
         if let (["tr", "trPr"], "gridBefore" | "gridAfter" | "wBefore" | "wAfter") = (at, name) {
@@ -3288,27 +3245,18 @@ impl Table {
         let Some(cell) = row.cells.last_mut() else {
             return;
         };
-        match (at, name) {
-            (["tr", "tc"], "tcPr") => cell.tcpr = Some((span.clone(), span.end)),
-            (["tr", "tc", "tcPr"], _) => {
-                match name {
-                    "gridSpan" => cell.grid_span = number().unwrap_or(1).max(1),
-                    "vMerge" => cell.v_merge = Some(attr(e, "val").as_deref() == Some("restart")),
-                    _ => {}
-                }
-                cell.props.push((name.to_string(), span));
+        if let (["tr", "tc", "tcPr"], _) = (at, name) {
+            match name {
+                "gridSpan" => cell.grid_span = number().unwrap_or(1).max(1),
+                "vMerge" => cell.v_merge = Some(attr(e, "val").as_deref() == Some("restart")),
+                _ => {}
             }
-            _ => {}
+            cell.props.push((name.to_string(), span));
         }
     }
 
     /// Takes the end of an element [`Table::start`] saw.
     fn end(&mut self, at: &[&str], name: &str, end: usize) {
-        match (at, name) {
-            ([], "tblPr") => self.tblpr_end = Some(end),
-            ([], "tblGrid") => self.grid = self.grid.take().map(|g| g.start..end),
-            _ => {}
-        }
         let Some(row) = self.rows.last_mut() else {
             return;
         };
@@ -3320,7 +3268,6 @@ impl Table {
         };
         match (at, name) {
             (["tr"], "tc") => cell.span.end = end,
-            (["tr", "tc"], "tcPr") => cell.tcpr = cell.tcpr.take().map(|(t, o)| (t.start..end, o)),
             (["tr", "tc", "tcPr"], _) => {
                 if let Some(prop) = cell.props.last_mut() {
                     prop.1.end = end;
@@ -3328,49 +3275,6 @@ impl Table {
             }
             _ => {}
         }
-    }
-
-    /// The column count of a table without merged cells; column edits need exactly that.
-    fn plain_columns(&self, path: &str) -> Result<usize, DocxError> {
-        let unsupported = |detail: String| {
-            let path = path.to_string();
-            Err(DocxError::MergedTableUnsupported { path, detail })
-        };
-        let count = self.rows.first().map_or(0, |r| r.cells.len());
-        if count == 0 {
-            return invalid(format!("{path}: the table has no cells"));
-        }
-        for (r, row) in self.rows.iter().enumerate() {
-            let r = r + 1;
-            if row.grid_before > 0 || row.grid_after > 0 {
-                return unsupported(format!("row {r} skips grid columns"));
-            }
-            if let Some(c) = row.cells.iter().position(|c| c.grid_span > 1) {
-                return unsupported(format!("row {r} cell {} spans columns", c + 1));
-            }
-            if let Some(c) = row.cells.iter().position(|c| c.v_merge.is_some()) {
-                return unsupported(format!("row {r} cell {} is merged vertically", c + 1));
-            }
-            if row.cells.len() != count {
-                let cells = row.cells.len();
-                return unsupported(format!("row {r} has {cells} cells, row 1 has {count}"));
-            }
-        }
-        Ok(count)
-    }
-
-    /// The width columns share: what the grid adds up to, or the page when it says nothing.
-    fn width(&self) -> u32 {
-        match self.grid_sum {
-            0 => PAGE_DXA,
-            sum => sum,
-        }
-    }
-
-    /// The splice that makes `<w:tblGrid>` hold `widths`.
-    fn set_grid(&self, widths: &[u32]) -> (Range<usize>, String) {
-        let at = self.tblpr_end.unwrap_or(self.open_end);
-        (self.grid.clone().unwrap_or(at..at), grid_xml(widths))
     }
 }
 
@@ -3393,11 +3297,9 @@ fn scan_table(xml: &str, part: &str, path: &str) -> Result<Table, DocxError> {
                     table.start(&at, name, e, span.clone());
                     names.push(name.to_string());
                 } else if matches!(mark, Mark::Table(found) if found == path) {
-                    let open_end = span.end;
                     table = Some((
                         Table {
                             start: span.start,
-                            open_end,
                             ..Table::default()
                         },
                         tracker.depth,
@@ -3423,7 +3325,7 @@ fn scan_table(xml: &str, part: &str, path: &str) -> Result<Table, DocxError> {
 }
 
 /// `n` column widths that add up to `total`; the last column takes the remainder.
-fn widths(total: u32, n: usize) -> Vec<u32> {
+pub(crate) fn widths(total: u32, n: usize) -> Vec<u32> {
     let count = u32::try_from(n).unwrap_or(u32::MAX).max(1);
     let each = (total / count).max(1);
     let mut widths = vec![each; n];
@@ -3443,13 +3345,19 @@ fn tcw(width: u32) -> String {
     format!(r#"<w:tcW w:w="{width}" w:type="dxa"/>"#)
 }
 
-/// `<w:tc>` holding one paragraph with `text` (`\t` as `<w:tab/>`, `\n` as `<w:br/>`).
-fn cell_xml(tcpr: &str, text: &str) -> String {
+/// `<w:tc>` holding one paragraph with `text` (`\t` as `<w:tab/>`, `\n` as `<w:br/>`), inside the
+/// `<w:ins>` start tag `ins` when the text is a tracked insertion.
+fn cell_xml(tcpr: &str, text: &str, ins: Option<&str>) -> String {
     let text = text.replace("\r\n", "\n");
     if text.is_empty() {
         return format!("<w:tc>{tcpr}<w:p/></w:tc>");
     }
-    format!("<w:tc>{tcpr}<w:p>{}</w:p></w:tc>", run_xml("", &text, "t"))
+    let run = run_xml("", &text, "t");
+    let run = match ins {
+        Some(open) => format!("{open}{run}</w:ins>"),
+        None => run,
+    };
+    format!("<w:tc>{tcpr}<w:p>{run}</w:p></w:tc>")
 }
 
 // ---- images ----

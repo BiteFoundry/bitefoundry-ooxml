@@ -330,6 +330,112 @@ pub enum CellVAlign {
     Bottom,
 }
 
+/// Which conditional formats of its table style a table shows (`<w:tblLook>`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct TableLook {
+    pub first_row: bool,
+    pub last_row: bool,
+    pub first_column: bool,
+    pub last_column: bool,
+    pub no_h_band: bool,
+    pub no_v_band: bool,
+}
+
+/// Cell margins in twips (`<w:tblCellMar>` of a table, `<w:tcMar>` of one cell). In an edit a
+/// side that is `None` stays as it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CellMargins {
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub top: Option<u32>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub bottom: Option<u32>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub left: Option<u32>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub right: Option<u32>,
+}
+
+/// How a row's height is meant (`<w:trHeight w:hRule>`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum RowHeightRule {
+    #[default]
+    Auto,
+    AtLeast,
+    Exact,
+}
+
+/// A row's height (`<w:trPr><w:trHeight>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RowHeight {
+    pub val_twips: u32,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub rule: RowHeightRule,
+}
+
+/// The direction text runs in a cell (`<w:tcPr><w:textDirection>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum TextDirection {
+    /// Left to right, lines top to bottom.
+    LrTb,
+    /// Top to bottom, lines right to left.
+    TbRl,
+    /// Bottom to top, lines left to right.
+    BtLr,
+}
+
+/// The direct formatting of one cell that [`TableCellData`] does not carry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CellFormat {
+    pub margins: Option<CellMargins>,
+    pub text_direction: Option<TextDirection>,
+    pub no_wrap: bool,
+}
+
+/// The direct formatting of one row that [`TableRowData`] does not carry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RowFormat {
+    pub height: Option<RowHeight>,
+    pub cells: Vec<CellFormat>,
+}
+
+/// The direct formatting of a table that [`TableData`] does not carry, read by
+/// [`crate::DocxDocument::table_format`]; rows and cells are the physical ones, in order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TableFormat {
+    pub look: Option<TableLook>,
+    /// Background fill (`<w:tblPr><w:shd w:fill>`, 6-hex RGB).
+    pub shading: Option<String>,
+    pub align: Option<ParagraphAlign>,
+    pub indent_dxa: Option<i32>,
+    pub cell_margins: Option<CellMargins>,
+    /// `<w:tblLayout w:type="fixed"/>`.
+    pub layout_fixed: bool,
+    pub rows: Vec<RowFormat>,
+}
+
 /// One OOXML border edge (`<w:top>`, `<w:bottom>`, `<w:left>`, `<w:right>`, `<w:insideH>`, `<w:insideV>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1972,6 +2078,9 @@ pub enum DocEdit {
         rows: usize,
         cols: usize,
     },
+    /// Adds a row that looks like the row before it (the first row when it goes first). A cell
+    /// above one that continues a vertical merge continues it too. With tracking on the row is a
+    /// tracked insertion (`<w:trPr><w:ins/>`) and the cell texts are inserted runs.
     TableAddRow {
         table_path: String,
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
@@ -1983,11 +2092,22 @@ pub enum DocEdit {
         table_path: String,
         row: usize,
     },
+    /// Adds a grid column before the 1-based grid column `at_col` (after the last one when
+    /// `None`). A cell that spans across that place gets wider, a row that skips it
+    /// (`<w:gridBefore>` / `<w:gridAfter>`) skips one column more, every other row gets a cell
+    /// that looks like its left neighbour. The table keeps its width: all columns share it
+    /// evenly. Never recorded as a tracked change; legacy `<w:hMerge>` tables are refused with
+    /// [`DocxError::MergedTableUnsupported`].
     TableAddCol {
         table_path: String,
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         at_col: Option<usize>,
     },
+    /// Deletes the 1-based grid column `col`: a cell that spans it gets narrower, a row that
+    /// skips it skips one column less, a cell that is only in it goes, and so does a row left
+    /// without cells. Deleting the only column deletes the table. The columns left share the
+    /// table's width evenly. Never recorded as a tracked change; legacy `<w:hMerge>` tables are
+    /// refused with [`DocxError::MergedTableUnsupported`].
     TableDeleteCol {
         table_path: String,
         col: usize,
@@ -2009,7 +2129,8 @@ pub enum DocEdit {
         /// 0-based `<w:drawing>` occurrence index inside `path`.
         drawing_index: usize,
     },
-    /// Styles one physical table cell (`w:shd`, `w:vAlign`, `w:tcBorders`).
+    /// Styles one physical table cell (`w:shd`, `w:vAlign`, `w:tcBorders`, `w:tcMar`,
+    /// `w:textDirection`, `w:noWrap`). `margins` sets the sides it names and keeps the others.
     TableStyleCell {
         cell_path: String,
         #[cfg_attr(feature = "serde", serde(default))]
@@ -2021,6 +2142,21 @@ pub enum DocEdit {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         borders: Option<Box<CellBorders>>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        margins: Option<PropChange<CellMargins>>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        text_direction: Option<PropChange<TextDirection>>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        no_wrap: Option<bool>,
     },
     /// Merges a rectangular 1-based inclusive grid region `(start_row..=end_row, start_col..=end_col)`.
     TableMergeCells {
@@ -2068,6 +2204,60 @@ pub enum DocEdit {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         tbl_header: Option<bool>,
+        /// `<w:trHeight>`.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        height: Option<PropChange<RowHeight>>,
+    },
+    /// Sets direct table properties (`<w:tblPr>`); `None` leaves a property as it is. `borders`
+    /// and `cell_margins` set the edges and sides they name and keep the others. A table aligns
+    /// left, center or right. Not recorded as a tracked change.
+    SetTableProps {
+        table_path: String,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        tbl_style: Option<PropChange<String>>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        tbl_look: Option<TableLook>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        borders: Option<PropChange<Box<CellBorders>>>,
+        /// Background fill, 6-hex RGB.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        shading: Option<PropChange<String>>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        align: Option<PropChange<ParagraphAlign>>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        indent_dxa: Option<PropChange<i32>>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        cell_margins: Option<PropChange<CellMargins>>,
+        /// `true` writes `<w:tblLayout w:type="fixed"/>`, `false` `autofit`.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        layout_fixed: Option<bool>,
     },
     AcceptRevision {
         id: String,

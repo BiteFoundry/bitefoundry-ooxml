@@ -442,8 +442,10 @@ fn added_row_takes_the_look_of_its_neighbour_but_none_of_its_content() {
     let like_first = format!("<w:tc><w:tcPr>{look}</w:tcPr>");
     let first = format!("<w:tblGrid><w:gridCol w:w=\"1500\"/><w:gridCol w:w=\"1500\"/></w:tblGrid><w:tr>{like_first}<w:p/></w:tc><w:tc><w:p/></w:tc></w:tr><w:tr><w:trPr><w:ins");
     assert!(xml.contains(&first), "before row 1, like row 1: {xml}");
+    // the row right below continues a vertical merge in its first cell: so does the new row
+    let merged = like_first.replacen("<w:tcBorders>", "<w:vMerge/><w:tcBorders>", 1);
     let second = format!(
-        r#"</w:tr><w:tr>{like_first}<w:p><w:r><w:t xml:space="preserve">가</w:t><w:tab/><w:t xml:space="preserve">나</w:t><w:br/><w:t xml:space="preserve">다</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:vMerge/>"#
+        r#"</w:tr><w:tr>{merged}<w:p><w:r><w:t xml:space="preserve">가</w:t><w:tab/><w:t xml:space="preserve">나</w:t><w:br/><w:t xml:space="preserve">다</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:vMerge/>"#
     );
     assert!(xml.contains(&second), "after row 1, like row 1: {xml}");
     let last = r#"</w:tr><w:tr><w:tc><w:p><w:r><w:t xml:space="preserve">끝 &amp; &lt;1&gt;</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="7" w:type="dxa"/></w:tcPr><w:p><w:r><w:t xml:space="preserve">x</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
@@ -460,7 +462,7 @@ fn added_row_takes_the_look_of_its_neighbour_but_none_of_its_content() {
         assert_eq!(n, expected, "{copied_once}");
     }
     assert_eq!(xml.matches("commentReference").count(), 1);
-    assert_eq!(xml.matches("<w:vMerge").count(), 2);
+    assert_eq!(xml.matches("<w:vMerge").count(), 3);
     let t = table(&out, T1);
     assert_eq!(t.rows.len(), 5);
     let text = |r: usize, c: usize| para(&out, &format!("{T1}/tr[{r}]/tc[{c}]/p[1]")).text;
@@ -670,7 +672,7 @@ fn a_table_without_grid_or_cell_properties_gets_them_with_a_new_column() {
 }
 
 #[test]
-fn column_edits_refuse_merged_or_ragged_tables_and_change_nothing() {
+fn column_edits_take_merged_or_ragged_tables_and_refuse_legacy_hmerge() {
     let cell = |tcpr: &str| format!("<w:tc><w:tcPr>{tcpr}</w:tcPr><w:p/></w:tc>");
     let plain = cell("");
     let merged = [
@@ -690,14 +692,23 @@ fn column_edits_refuse_merged_or_ragged_tables_and_change_nothing() {
         format!("<w:tr>{plain}{plain}</w:tr><w:tr>{plain}</w:tr>"),
     ];
     for rows in merged {
-        let doc = synth_doc(&format!("<w:tbl>{rows}</w:tbl>"));
+        let doc = synth_doc(&format!("<w:tbl>{rows}</w:tbl><w:p/>"));
         for edit in [add_col(T1, None), delete_col(T1, 1)] {
-            let err = fail(&doc, edit);
-            assert!(
-                matches!(&err, DocxError::MergedTableUnsupported { path, detail } if path == T1 && !detail.is_empty()),
-                "{rows}: {err:?}"
-            );
+            apply(&doc, &[edit]);
         }
+    }
+    let legacy = format!(
+        "<w:tr>{}{}</w:tr>",
+        cell(r#"<w:hMerge w:val="restart"/>"#),
+        cell("<w:hMerge/>")
+    );
+    let doc = synth_doc(&format!("<w:tbl>{legacy}</w:tbl>"));
+    for edit in [add_col(T1, None), delete_col(T1, 1)] {
+        let err = fail(&doc, edit);
+        assert!(
+            matches!(&err, DocxError::MergedTableUnsupported { path, detail } if path == T1 && detail.contains("hMerge")),
+            "{err:?}"
+        );
     }
     // a zero offset or a span of one is no merge
     let fine = format!(

@@ -473,6 +473,9 @@ fn generate_word_com_roundtrip_fixtures() {
             shading: PropChange::Set("DBEAFE".into()),
             v_align: PropChange::Set(CellVAlign::Center),
             borders: Some(Box::new(borders)),
+            margins: None,
+            text_direction: None,
+            no_wrap: None,
         },
         DocEdit::TableMergeCells {
             table_path: "/body/tbl[1]".into(),
