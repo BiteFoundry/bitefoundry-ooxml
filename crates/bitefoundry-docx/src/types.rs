@@ -1506,6 +1506,22 @@ pub enum NoteKind {
     Endnote,
 }
 
+/// A named range in a story. A marker outside a paragraph has no paragraph path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BookmarkItem {
+    pub id: String,
+    pub name: String,
+    /// OPC part containing the markers.
+    pub story: String,
+    pub note_kind: Option<NoteKind>,
+    pub note_id: Option<i32>,
+    pub start_path: Option<String>,
+    pub end_path: Option<String>,
+    /// Visible text, with a line feed between paragraphs.
+    pub text: String,
+}
+
 /// One user footnote or endnote parsed from `word/footnotes.xml` / `word/endnotes.xml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -2403,6 +2419,27 @@ pub enum DocEdit {
     },
     AcceptAllRevisions,
     RejectAllRevisions,
+    /// Bookmark a half-open Unicode scalar range. Omitted offsets mean paragraph
+    /// start and end. Equal offsets in the same paragraph make a point bookmark.
+    AddBookmark {
+        name: String,
+        start_path: String,
+        start_char: Option<usize>,
+        end_path: Option<String>,
+        end_char: Option<usize>,
+    },
+    /// Remove just the two markers in the active story.
+    DeleteBookmark {
+        name: String,
+    },
+    /// Insert a complex field at a Unicode scalar offset (default paragraph end).
+    /// With no cached result the field is marked dirty for the viewer.
+    InsertField {
+        path: String,
+        at_char: Option<usize>,
+        instruction: String,
+        cached_result: Option<String>,
+    },
     /// Anchors a new comment to a half-open Unicode scalar range in accepted text.
     AddComment {
         start_path: String,

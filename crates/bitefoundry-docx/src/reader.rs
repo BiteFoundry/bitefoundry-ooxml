@@ -67,8 +67,10 @@ pub(crate) fn load_document(
     }
     let even_and_odd_headers = crate::page_setup::parse_even_and_odd_headers(&package, &main_part)?;
     crate::headers_footers::load_headers_footers(&package, &main_part, &styles, &mut sections)?;
-    let fields = crate::fields::parse_document_fields(&package, &main_part, &main_xml, &sections)?;
-    let notes = crate::notes::load_notes(&package, &main_part, &styles, &mut blocks)?;
+    let (fields, mut bookmarks) =
+        crate::fields::parse_document_fields(&package, &main_part, &main_xml, &sections)?;
+    let notes =
+        crate::notes::load_notes(&package, &main_part, &styles, &mut blocks, &mut bookmarks)?;
     let default_tab_stop = crate::para_box::default_tab_stop(&package, &main_part)?;
     // quick-xml drops a leading BOM silently; controls are read from the text after it
     let body_xml = &main_xml[bitefoundry_opc::strip_utf8_bom(main_xml.as_bytes()).1..];
@@ -124,6 +126,7 @@ pub(crate) fn load_document(
         char_styles: styles.char_summaries(),
         doc_defaults: styles.doc_defaults(),
         fields,
+        bookmarks,
         sdts,
         watermark,
         no_column_balance,

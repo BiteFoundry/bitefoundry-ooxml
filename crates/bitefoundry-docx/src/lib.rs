@@ -53,16 +53,16 @@ pub use symbols::map_sym;
 pub use table_ops::{resolve_table_footprints, CellFootprint};
 pub use toc::{TocEntryInput, TocInfo};
 pub use types::{
-    BodyBlock, BorderSpec, CellBorders, CellFormat, CellMargins, CellVAlign, ChartSeries,
-    ChartSummary, ColumnSpec, CommentItem, CompareOutcome, CoreProperties, DiffEntry, DiffKind,
-    DocDefaults, DocDiff, DocEdit, DocOutline, DocStats, DocTarget, DocumentProtection, DocxError,
-    EditOptions, EditOutcome, FillChange, FillOutcome, FloatingAnchor, FloatingWrap, GetContent,
-    HeaderFooterAction, HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot, HeadingItem,
-    InlineSegment, ListKind, ListMarker, ListSpec, MathEquation, MathNode, NoteItem, NoteKind,
-    PageFieldKind, PageMargins, PageNumberStyle, ParagraphAlign, ParagraphBorders, ParagraphData,
-    ParagraphIndent, ParagraphSpacing, PropChange, ProtectionKind, RevisionItem, RevisionKind,
-    RowFormat, RowHeight, RowHeightRule, SdtControl, SdtInsertKind, SdtKind, SdtLock, SdtOption,
-    SdtValue, SectionBreakType, SectionColumns, SectionSetup, StoryRoot, StoryTarget,
+    BodyBlock, BookmarkItem, BorderSpec, CellBorders, CellFormat, CellMargins, CellVAlign,
+    ChartSeries, ChartSummary, ColumnSpec, CommentItem, CompareOutcome, CoreProperties, DiffEntry,
+    DiffKind, DocDefaults, DocDiff, DocEdit, DocOutline, DocStats, DocTarget, DocumentProtection,
+    DocxError, EditOptions, EditOutcome, FillChange, FillOutcome, FloatingAnchor, FloatingWrap,
+    GetContent, HeaderFooterAction, HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot,
+    HeadingItem, InlineSegment, ListKind, ListMarker, ListSpec, MathEquation, MathNode, NoteItem,
+    NoteKind, PageFieldKind, PageMargins, PageNumberStyle, ParagraphAlign, ParagraphBorders,
+    ParagraphData, ParagraphIndent, ParagraphSpacing, PropChange, ProtectionKind, RevisionItem,
+    RevisionKind, RowFormat, RowHeight, RowHeightRule, SdtControl, SdtInsertKind, SdtKind, SdtLock,
+    SdtOption, SdtValue, SectionBreakType, SectionColumns, SectionSetup, StoryRoot, StoryTarget,
     StyleParaProps, StyleSummary, StyledRunInput, SymbolItem, TabAlign, TabLeader, TabStop,
     TableCellData, TableCellResolvedStyle, TableCellStep, TableData, TableFormat, TableLook,
     TableRowData, TableWidth, TextDirection, TextboxBranch, TextboxItem, VMerge, VertAlign,
@@ -90,6 +90,7 @@ pub struct DocxDocument {
     pub(crate) char_styles: Vec<StyleSummary>,
     pub(crate) doc_defaults: DocDefaults,
     pub(crate) fields: Vec<FieldItem>,
+    pub(crate) bookmarks: Vec<BookmarkItem>,
     pub(crate) sdts: Vec<SdtControl>,
     pub(crate) watermark: Option<WatermarkSpec>,
     pub(crate) no_column_balance: bool,
@@ -247,6 +248,30 @@ impl DocxDocument {
     /// refer to: simple and complex, nested and spanning paragraphs, in document order.
     pub fn fields(&self) -> &[FieldItem] {
         &self.fields
+    }
+
+    /// Bookmarks in the main part, distinct headers and footers, and user notes.
+    pub fn bookmarks(&self) -> &[BookmarkItem] {
+        &self.bookmarks
+    }
+
+    /// Refresh editable DATE and text REF caches in the main part, headers and footers,
+    /// returning the package and number of fields updated. REF reads main-part bookmarks
+    /// after DATE refresh. Locked fields and results containing objects are preserved.
+    pub fn update_fields_bytes(&self, opts: &EditOptions) -> Result<(Vec<u8>, usize), DocxError> {
+        let (patch, count) = fields::update_patch(self, opts)?;
+        Ok((self.package.save_patched_to_bytes(&patch)?, count))
+    }
+
+    /// Write [`Self::update_fields_bytes`] atomically to `dst` and return the update count.
+    pub fn update_fields_save(
+        &self,
+        dst: impl AsRef<Path>,
+        opts: &EditOptions,
+    ) -> Result<usize, DocxError> {
+        let (patch, count) = fields::update_patch(self, opts)?;
+        self.package.save_patched(dst.as_ref(), &patch)?;
+        Ok(count)
     }
 
     /// Every content control (`<w:sdt>`) of the main part, in document order, each under a path

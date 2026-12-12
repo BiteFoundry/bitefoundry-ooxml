@@ -3,8 +3,8 @@
 //! to. Everything is checked before anything is written; only the replaced spans change, and
 //! parts with nothing to replace are copied as they are.
 
-use crate::fields::{evaluate_date, run_xml, scan_story, stories, switch_arg, tokenize};
-use crate::fields::{FieldKind, ParaScan, RawField, StoryScan};
+use crate::fields::{evaluate_date, result_edit, scan_story, stories, switch_arg, tokenize};
+use crate::fields::{Edit, FieldKind, ParaScan, StoryScan};
 use crate::fill::{illegal_xml_char, same_file};
 use crate::types::{DocxError, EditOptions};
 use crate::DocxDocument;
@@ -14,9 +14,6 @@ use std::ops::Range;
 use std::path::Path;
 
 type Vars = BTreeMap<String, String>;
-type Edit = (Range<usize>, String);
-
-const SEPARATE: &str = r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
 
 /// How one record is merged.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,11 +151,7 @@ impl Merge<'_> {
         // spans of the fields given a new result; an outer field comes before those inside it
         let mut patched: Vec<Range<usize>> = Vec::new();
         for field in &scan.fields {
-            let span = field.span(scan);
-            if patched
-                .iter()
-                .any(|p| p.start <= span.start && span.end <= p.end)
-            {
+            if field.is_contained(scan, &patched) {
                 continue;
             }
             let value = match (&field.kind, self.date) {
@@ -181,7 +174,7 @@ impl Merge<'_> {
                 _ => continue,
             };
             edits.push(result_edit(xml, scan, field, &value)?);
-            patched.push(span);
+            patched.push(field.span(scan));
         }
         for para in &scan.paras {
             self.placeholders(xml, para, &patched, &mut edits)?;
@@ -292,49 +285,4 @@ fn format_value(value: &str, switches: &str) -> String {
     }
     let (before, after) = (switch_arg(&toks, "\\b"), switch_arg(&toks, "\\f"));
     format!("{}{out}{}", before.unwrap_or(""), after.unwrap_or(""))
-}
-
-/// The edit giving field the result value: the content of a simple field, or what lies between
-/// the separate and end runs of a complex one. The begin, instruction, separate and end runs
-/// stay as they are, and the new run takes the run properties of the old result (of the
-/// instruction when there was none).
-fn result_edit(
-    xml: &str,
-    scan: &StoryScan,
-    field: &RawField,
-    value: &str,
-) -> Result<Edit, DocxError> {
-    let rpr = |run: Option<usize>| {
-        let range = run.and_then(|r| scan.runs[r].rpr.clone());
-        range.map_or("", |r| &xml[r])
-    };
-    if let Some(simple) = &field.simple {
-        let run = run_xml(rpr(field.result_run), value);
-        if !simple.empty {
-            return Ok((simple.open.end..simple.close_start, run));
-        }
-        let open = xml[simple.open.clone()].trim_end_matches("/>").trim_end();
-        let name = open[1..].split_whitespace().next().unwrap_or("w:fldSimple");
-        return Ok((simple.open.clone(), format!("{open}>{run}</{name}>")));
-    }
-    let (begin, end) = (&scan.runs[field.begin], &scan.runs[field.end]);
-    let run = run_xml(rpr(field.result_run.or(field.instr_run)), value);
-    let unsupported = || {
-        let path = field.start_para.map(|p| scan.paras[p].path.as_str());
-        DocxError::InvalidEdit(format!(
-            "{}: the field {:?} does not keep its begin, separate and end marks in separate sibling runs; nothing written",
-            path.unwrap_or_default(),
-            field.instr.trim()
-        ))
-    };
-    match field.sep.map(|s| &scan.runs[s]) {
-        Some(sep) if sep.parent == end.parent && sep.span.end <= end.span.start => {
-            Ok((sep.span.end..end.span.start, run))
-        }
-        None if begin.span.end <= end.span.start => {
-            let at = end.span.start;
-            Ok((at..at, format!("{SEPARATE}{run}")))
-        }
-        _ => Err(unsupported()),
-    }
 }
