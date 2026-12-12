@@ -865,6 +865,16 @@ impl Styles {
         props
     }
 
+    /// The look a run with direct formatting `direct` would have without it: its character style
+    /// chain over `base` ([`Self::para_props`]), which is what direct formatting is written against.
+    pub(crate) fn char_base(&self, direct: &RunProps, base: &RunProps) -> RunProps {
+        let styled = RunProps {
+            char_style: direct.char_style.clone(),
+            ..RunProps::default()
+        };
+        self.run_props(&styled, base)
+    }
+
     /// Whether any style, of whatever type, has this id.
     pub(crate) fn has_id(&self, id: &str) -> bool {
         self.map.contains_key(id) || self.chars.contains_key(id)

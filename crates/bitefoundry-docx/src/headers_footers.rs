@@ -16,8 +16,9 @@ use quick_xml::events::Event;
 const WML: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const CT: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml";
 
-/// The `CT_Settings` children that come before `<w:evenAndOddHeaders>` in schema order.
-const SETTINGS_BEFORE_EVEN_ODD: &[&str] = &[
+/// ECMA-376 Transitional `CT_Settings` child order, up to the last child that comes before
+/// `<w:evenAndOddHeaders>`.
+pub(crate) const SETTINGS_ORDER: &[&str] = &[
     "writeProtection",
     "view",
     "zoom",
@@ -196,8 +197,7 @@ fn enable_even_and_odd(batch: &mut Batch<'_>) -> Result<(), DocxError> {
         Some(kid) if on(kid.attr("val")) => return Ok(()),
         Some(kid) => kid.range.clone(),
         None => {
-            let later =
-                |k: &&crate::page_setup::Kid| !SETTINGS_BEFORE_EVEN_ODD.contains(&k.name.as_str());
+            let later = |k: &&crate::page_setup::Kid| !SETTINGS_ORDER.contains(&k.name.as_str());
             let at = match kids.iter().find(later) {
                 Some(kid) => kid.range.start,
                 None => (settings.xml.rfind("</"))

@@ -296,7 +296,27 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
             HeaderFooterAction::Set { text_runs, .. } => (text_runs, None),
             HeaderFooterAction::Clear | HeaderFooterAction::Inherit => return Ok(()),
         },
-        _ => return Ok(()),
+        // nothing to check before the edit runs; a new variant has to be placed here or above
+        DocEdit::DeleteParagraph { .. }
+        | DocEdit::InsertTable { .. }
+        | DocEdit::TableDeleteRow { .. }
+        | DocEdit::TableAddCol { .. }
+        | DocEdit::TableDeleteCol { .. }
+        | DocEdit::DeleteImage { .. }
+        | DocEdit::TableStyleCell { .. }
+        | DocEdit::TableMergeCells { .. }
+        | DocEdit::TableSplitCell { .. }
+        | DocEdit::SetTableLayout { .. }
+        | DocEdit::SetTableRowProps { .. }
+        | DocEdit::AcceptRevision { .. }
+        | DocEdit::RejectRevision { .. }
+        | DocEdit::AcceptAllRevisions
+        | DocEdit::RejectAllRevisions
+        | DocEdit::ResolveComment { .. }
+        | DocEdit::DeleteComment { .. }
+        | DocEdit::DeleteNote { .. }
+        | DocEdit::SetSdtValue { .. }
+        | DocEdit::SetWatermark { .. } => return Ok(()),
     };
     if let Some(n) = level.filter(|n| !(1..=9).contains(n)) {
         return invalid(format!("heading level {n} is not 1..=9"));
@@ -525,6 +545,50 @@ pub(crate) const PPR_ORDER: &[&str] = &[
     "rPr",
     "sectPr",
     "pPrChange",
+];
+
+/// Full ECMA-376 Transitional `CT_RPr` (`EG_RPrBase`) child order.
+pub(crate) const RPR_ORDER: &[&str] = &[
+    "rStyle",
+    "rFonts",
+    "b",
+    "bCs",
+    "i",
+    "iCs",
+    "caps",
+    "smallCaps",
+    "strike",
+    "dstrike",
+    "outline",
+    "shadow",
+    "emboss",
+    "imprint",
+    "noProof",
+    "snapToGrid",
+    "vanish",
+    "webHidden",
+    "color",
+    "spacing",
+    "w",
+    "kern",
+    "position",
+    "sz",
+    "szCs",
+    "highlight",
+    "u",
+    "effect",
+    "bdr",
+    "shd",
+    "fitText",
+    "vertAlign",
+    "rtl",
+    "cs",
+    "em",
+    "lang",
+    "eastAsianLayout",
+    "specVanish",
+    "oMath",
+    "rPrChange",
 ];
 
 impl Para {
@@ -1227,6 +1291,133 @@ pub(crate) fn gen_rpr(run: &StyledRunInput, base: &RunProps) -> String {
         out
     } else {
         format!("<w:rPr>{out}</w:rPr>")
+    }
+}
+
+/// What to do with a property `run` gives as `want`, on a run that shows `now` and would show
+/// `base` without direct formatting: `None` leaves it as written, `Some(None)` takes the direct
+/// formatting away, `Some(Some(v))` writes `v`. An unset one is left alone, or taken away when the
+/// run is to look `exact`ly as asked.
+fn change<T: PartialEq>(
+    want: Option<T>,
+    now: Option<T>,
+    base: Option<T>,
+    exact: bool,
+) -> Option<Option<T>> {
+    match want {
+        Some(w) if now.as_ref() != Some(&w) => Some(Some(w).filter(|w| base.as_ref() != Some(w))),
+        None if exact => Some(None),
+        _ => None,
+    }
+}
+
+/// `live`, a run's `<w:rPr>` without its `<w:rPrChange>`, made to look like `run`. The run shows
+/// `now` and would show `base` without direct formatting ([`Styles::char_base`]). Only the
+/// properties whose look changes are written, removed where `base` already gives the look, in
+/// [`RPR_ORDER`]; every other child (`<w:rStyle>`, `<w:lang>`, `<w:bCs>`, `<w14:ligatures>`, ...)
+/// and every other `<w:rFonts>` attribute stays as it is. With `exact`, a font, size, color,
+/// highlight, shading or vertical alignment `run` leaves unset goes back to `base`.
+fn restyle_rpr(
+    live: &str,
+    run: &StyledRunInput,
+    now: &RunProps,
+    base: &RunProps,
+    exact: bool,
+) -> String {
+    let kids = crate::page_setup::children(live, "").unwrap_or_default();
+    let mut sets: Vec<(&str, String)> = Vec::new();
+    let flags = [
+        (0, run.bold, "b"),
+        (1, run.italic, "i"),
+        (3, run.strike, "strike"),
+        (4, run.caps, "caps"),
+        (5, run.small_caps, "smallCaps"),
+    ];
+    for (i, want, name) in flags.into_iter().filter(|f| f.1 != now.flag(f.0)) {
+        let (_, set) = on_off(name, want);
+        sets.push((
+            name,
+            if want == base.flag(i) {
+                String::new()
+            } else {
+                set
+            },
+        ));
+        if name == "strike" {
+            // the reader takes a double strike for a strike, so it goes with the look
+            sets.push(("dstrike", String::new()));
+        }
+    }
+    let text = |s: &str| Some(s.to_string());
+    let font = run.font.as_deref();
+    let fonts = |p: &RunProps| Some(p.fonts.clone());
+    let named = font.filter(|f| now.fonts != [text(f), text(f)]);
+    let all = |f: &str| [text(f), text(f)];
+    let asked = change(named.map(all), None, fonts(base), exact && font.is_none());
+    let old = kids.iter().find(|k| k.name == "rFonts");
+    let themed = ["asciiTheme", "hAnsiTheme", "eastAsiaTheme"];
+    let plain = ["ascii", "hAnsi", "eastAsia"];
+    let written =
+        |k: &crate::page_setup::Kid| plain.iter().chain(&themed).any(|a| k.attr(a).is_some());
+    if asked
+        .as_ref()
+        .is_some_and(|f| f.is_some() || old.is_some_and(written))
+    {
+        let value = asked.flatten().and(font).map(|f| escape(f).to_string());
+        let changes = plain.iter().map(|a| (*a, value.clone()));
+        let changes = changes.chain(themed.iter().map(|a| (*a, None)));
+        sets.push((
+            "rFonts",
+            crate::page_setup::with_attrs("rFonts", old, changes.collect()),
+        ));
+    }
+    if let Some(size) = change(run.font_size_half_pt, now.size, base.size, exact) {
+        let val = |name: &str| size.map(|s| format!(r#"<w:{name} w:val="{s}"/>"#));
+        sets.push(("sz", val("sz").unwrap_or_default()));
+        sets.push(("szCs", val("szCs").unwrap_or_default()));
+    }
+    let color = run.color.as_deref().and_then(hex_color);
+    let (was, plain_color) = (now.color().and_then(text), base.color().and_then(text));
+    if let Some(color) = change(color, was, plain_color, exact) {
+        let xml = color.map(|c| format!(r#"<w:color w:val="{c}"/>"#));
+        sets.push(("color", xml.unwrap_or_default()));
+    }
+    let (was, plain_mark) = (
+        now.highlight().and_then(text),
+        base.highlight().and_then(text),
+    );
+    if let Some(mark) = change(run.highlight.clone(), was, plain_mark, exact) {
+        let xml = mark.map(|h| format!(r#"<w:highlight w:val="{h}"/>"#));
+        sets.push(("highlight", xml.unwrap_or_default()));
+    }
+    if run.underline != now.flag(2) {
+        let val = if run.underline { "single" } else { "none" };
+        let xml = format!(r#"<w:u w:val="{val}"/>"#);
+        let inherited = run.underline == base.flag(2);
+        sets.push(("u", if inherited { String::new() } else { xml }));
+    }
+    let shading = run.shading.as_deref().and_then(hex_color);
+    let (was, plain_fill) = (now.shading().and_then(text), base.shading().and_then(text));
+    if let Some(fill) = change(shading, was, plain_fill, exact) {
+        let xml = fill.map(|f| crate::para_box::shd_xml(&f));
+        sets.push(("shd", xml.unwrap_or_default()));
+    }
+    let raised = |p: &RunProps| Some(p.vert_align.unwrap_or_default());
+    if let Some(v) = change(run.vert_align, raised(now), raised(base), exact) {
+        let val = v.map(|v| match v {
+            VertAlign::Baseline => "baseline",
+            VertAlign::Superscript => "superscript",
+            VertAlign::Subscript => "subscript",
+        });
+        let xml = val.map(|v| format!(r#"<w:vertAlign w:val="{v}"/>"#));
+        sets.push(("vertAlign", xml.unwrap_or_default()));
+    }
+    let raw = Some(live).filter(|l| !l.is_empty());
+    let rpr = splice_props_container(raw, "w:rPr", RPR_ORDER, &sets);
+    if rpr == "<w:rPr></w:rPr>" {
+        String::new()
+    } else {
+        rpr
     }
 }
 
@@ -2618,12 +2809,13 @@ impl Batch<'_> {
             Some(LinkOut::New(url.to_string()))
         };
         // New text takes the `<w:rPr>` of the run it lands in when it asks for that run's look.
-        type Host<'h> = Option<(&'h dyn Fn(usize) -> bool, &'h str, Option<usize>)>;
+        type Host<'h> = Option<(&'h dyn Fn(usize) -> Option<String>, Option<usize>)>;
         let insert = |emit: &mut Emit, range: &Range<usize>, host: Host| -> Result<(), DocxError> {
             for &(c, r) in &new[range.clone()] {
                 let (rpr, orig_link) = match host {
-                    Some((same_look, raw, orig)) if same_look(r) => (raw.to_string(), orig),
-                    Some((_, _, orig)) => (gen_rpr(&runs[r], &base), orig),
+                    Some((hosted, orig)) => {
+                        (hosted(r).unwrap_or_else(|| gen_rpr(&runs[r], &base)), orig)
+                    }
                     None => (gen_rpr(&runs[r], &base), None),
                 };
                 let link = if p.edit_hyperlinks {
@@ -2673,7 +2865,18 @@ impl Batch<'_> {
                 continue;
             }
             let (live_rpr, _) = split_change(raw_rpr);
-            let host: Host = Some((&same_look, &live_rpr, unit.link));
+            // what the run's direct formatting is written against: its character style, if any
+            let char_base = emit.batch.styles.char_base(&run.props, &base);
+            // the run's own properties for new text that asks for its look: as written with
+            // `preserve`, else as the text it keeps gets them
+            let hosted = |r: usize| {
+                if same_look(r) {
+                    return Some(live_rpr.clone());
+                }
+                let fits = !preserve && same_link(r) && !differs(&now, &runs[r]);
+                fits.then(|| restyle_rpr(&live_rpr, &runs[r], &now, &char_base, true))
+            };
+            let host: Host = Some((&hosted, unit.link));
             for piece in &run.pieces {
                 let (k, raw) = match piece {
                     Piece::Raw(raw) => {
@@ -2688,14 +2891,14 @@ impl Batch<'_> {
                 match keep[k] {
                     Some(j) if restyled(j) => {
                         let r_idx = new[j].1;
-                        let rpr = gen_rpr(&runs[r_idx], &base);
+                        let (live, change) = split_change(raw_rpr);
+                        let rpr = restyle_rpr(&live, &runs[r_idx], &now, &char_base, !preserve);
                         let link = if p.edit_hyperlinks {
                             link_for(unit.link, runs[r_idx].hyperlink.as_deref())
                         } else {
                             orig_link.clone()
                         };
                         // a tracked restyle of text that was already there records its old look
-                        let (live, change) = split_change(raw_rpr);
                         let prev = match change {
                             _ if !tracked || unit.ins.is_some() => None,
                             "" if live == rpr => None,

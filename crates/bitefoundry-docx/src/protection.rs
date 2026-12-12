@@ -131,7 +131,37 @@ fn formats(edit: &DocEdit) -> bool {
             list,
             ..
         } => styled(runs) || align.is_some() || style_id.is_some() || list.is_some(),
-        _ => false,
+        DocEdit::DeleteParagraph { .. }
+        | DocEdit::DeleteTable { .. }
+        | DocEdit::InsertTable { .. }
+        | DocEdit::TableAddRow { .. }
+        | DocEdit::TableDeleteRow { .. }
+        | DocEdit::TableAddCol { .. }
+        | DocEdit::TableDeleteCol { .. }
+        | DocEdit::InsertImage { .. }
+        | DocEdit::DeleteImage { .. }
+        | DocEdit::TableMergeCells { .. }
+        | DocEdit::TableSplitCell { .. }
+        | DocEdit::AcceptRevision { .. }
+        | DocEdit::RejectRevision { .. }
+        | DocEdit::AcceptAllRevisions
+        | DocEdit::RejectAllRevisions
+        | DocEdit::AddComment { .. }
+        | DocEdit::ReplyComment { .. }
+        | DocEdit::ResolveComment { .. }
+        | DocEdit::DeleteComment { .. }
+        | DocEdit::ResizeImage { .. }
+        | DocEdit::SetHeaderFooter { .. }
+        | DocEdit::AddNote { .. }
+        | DocEdit::EditNote { .. }
+        | DocEdit::DeleteNote { .. }
+        | DocEdit::SetSdtValue { .. }
+        | DocEdit::SetWatermark { .. }
+        | DocEdit::SetTextboxText { .. }
+        | DocEdit::InsertEquation { .. }
+        | DocEdit::SetEquation { .. }
+        | DocEdit::InsertToc { .. }
+        | DocEdit::InsertSdt { .. } => false,
     }
 }
 

@@ -1,13 +1,14 @@
 //! DrawingML chart parts: what a chart shows, read from the caches its part carries.
 
-use crate::reader::{attr, decode_ref, next, xml_reader};
+use crate::reader::{attr, decode_ref, internal_targets, next, xml_reader};
 use crate::types::{ChartSeries, ChartSummary};
 use bitefoundry_opc::OpcPackage;
 use quick_xml::events::Event;
 use std::mem::take;
 
-/// `chart` with the type, title, categories and series its chart `part` gives. A part that is
-/// missing gives none, and one that is not well-formed gives what precedes the fault.
+/// `chart` with the type, title, categories and series its chart `part` gives, the path of that
+/// part and of the workbook its `<c:externalData>` embeds. A part that is missing gives none, and
+/// one that is not well-formed gives what precedes the fault.
 pub(crate) fn summary(
     package: &OpcPackage,
     part: Option<&str>,
@@ -21,6 +22,7 @@ pub(crate) fn summary(
     let (mut kinds, mut title, mut text) = (Vec::<String>::new(), String::new(), String::new());
     // the points of the open cache, the `idx` of the open point, the open `<c:lvl>` from 1
     let (mut pts, mut idx, mut lvl) = (Vec::<String>::new(), 0usize, 0usize);
+    let mut data_rel: Option<String> = None;
     while let Ok((_, event)) = next(&mut reader, "") {
         match event {
             Event::Start(ref e) | Event::Empty(ref e) => {
@@ -38,6 +40,7 @@ pub(crate) fn summary(
                         kinds.pop();
                         kinds.push("bar".to_string());
                     }
+                    "externalData" => data_rel = attr(e, "id"),
                     "ser" => chart.series.push(ChartSeries::default()),
                     "strCache" | "numCache" | "strLit" | "numLit" | "multiLvlStrCache" => {
                         (pts, lvl) = (Vec::new(), 0);
@@ -101,5 +104,8 @@ pub(crate) fn summary(
     kinds.retain(|k| !seen.contains(k) && (seen.push(k.clone()), true).1);
     chart.chart_type = kinds.join("+");
     chart.title = Some(title).filter(|t| !t.is_empty());
+    let embedded = |part: &str| internal_targets(package, part).ok()?.remove(&data_rel?);
+    chart.embedded_xlsx_path = part.and_then(embedded);
+    chart.part_path = part.map(str::to_string);
     chart
 }
