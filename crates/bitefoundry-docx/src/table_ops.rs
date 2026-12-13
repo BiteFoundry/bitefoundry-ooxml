@@ -311,7 +311,7 @@ fn span_xml(span: usize) -> String {
 
 /// The direct rows and cells of one table, never a nested table's.
 #[derive(Default)]
-struct Grid {
+pub(crate) struct Grid {
     /// `<w:tblGrid>` column widths
     cols: Vec<u32>,
     rows: Vec<Tr>,
@@ -321,7 +321,7 @@ struct Grid {
     tblgrid: Option<Range<usize>>,
     /// direct children of `<w:tblPr>`
     props: Vec<(String, Range<usize>)>,
-    format: TableFormat,
+    pub(crate) format: TableFormat,
 }
 
 fn is_on(e: &BytesStart, name: &str) -> Option<bool> {
@@ -343,7 +343,7 @@ fn parse_look(e: &BytesStart) -> TableLook {
 }
 
 /// Takes one side of `<w:tblCellMar>` / `<w:tcMar>` given in twips.
-fn parse_margin(margins: &mut Option<CellMargins>, side: &str, e: &BytesStart) {
+pub(crate) fn parse_margin(margins: &mut Option<CellMargins>, side: &str, e: &BytesStart) {
     let dxa = matches!(attr(e, "type").as_deref(), None | Some("dxa"));
     let Some(w) = attr(e, "w").and_then(|w| w.parse().ok()).filter(|_| dxa) else {
         return;
@@ -359,8 +359,14 @@ fn parse_margin(margins: &mut Option<CellMargins>, side: &str, e: &BytesStart) {
 }
 
 impl Grid {
-    /// Takes an element that starts inside the table; `at` names its ancestors below the table.
-    fn start(&mut self, at: &[&str], name: &str, e: &BytesStart, span: Range<usize>) {
+    /// Reads a grid element for both story formatting and single-table edits.
+    pub(crate) fn scan_grid(
+        &mut self,
+        at: &[&str],
+        name: &str,
+        e: &BytesStart,
+        span: Range<usize>,
+    ) {
         let number = || attr(e, "val").and_then(|v| v.parse::<usize>().ok());
         match (at, name) {
             (["tblGrid"], "gridCol") => {
@@ -443,6 +449,14 @@ impl Grid {
             (["tr", "tc"], "tcPr") => cell.tcpr = Some(span),
             (["tr", "tc", "tcPr"], _) => {
                 match name {
+                    "tcW" => {
+                        let w = attr(e, "w").and_then(|w| w.parse().ok());
+                        format.width = match attr(e, "type").as_deref() {
+                            Some("pct") => w.map(TableWidth::Pct),
+                            None | Some("dxa") => w.map(TableWidth::Dxa),
+                            _ => None,
+                        };
+                    }
                     "gridSpan" => cell.grid_span = number().unwrap_or(1).max(1),
                     "noWrap" => format.no_wrap = is_on(e, "val").unwrap_or(true),
                     "textDirection" => {
@@ -468,7 +482,7 @@ impl Grid {
         }
     }
 
-    /// Takes the end tag (or the whole empty element) of an element [`Grid::start`] saw.
+    /// Takes the end tag (or the whole empty element) of an element [`Grid::scan_grid`] saw.
     fn end(&mut self, at: &[&str], name: &str, span: Range<usize>) {
         let closed = |r: Option<Range<usize>>| r.map(|r| r.start..span.end);
         match (at, name) {
@@ -610,7 +624,7 @@ fn scan_grid(
                 let mark = tracker.open(ns, local.as_ref());
                 if base.is_some() {
                     let at: Vec<&str> = names.iter().map(String::as_str).collect();
-                    grid.start(&at, name, e, span.clone());
+                    grid.scan_grid(&at, name, e, span.clone());
                     names.push(name.to_string());
                 } else if wanted(&mark, span.start) {
                     base = Some(tracker.depth);

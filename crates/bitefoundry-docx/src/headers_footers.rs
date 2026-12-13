@@ -1,11 +1,13 @@
 //! Header/footer story loader, surgical slot writer (`Set` / `Clear` / `Inherit`), and dynamic
 //! page field (`PAGE`, `NUMPAGES`, `SECTIONPAGES`) instruction parser.
 
+use crate::edit::EditRoot;
 use crate::edit::{gen_rpr, jc, run_xml, splice, splice_props_container, Batch, StagedXml, REL};
 use crate::orphan_gc::DetachedCandidate;
 use crate::page_setup::{children, find_section_spans, on, resolve_target_section, SECT_ORDER};
 use crate::reader::{internal_targets, next, parse_story_blocks, xml_err, xml_reader};
 use crate::reader::{RunProps, Styles};
+use crate::table_styles::{load_table_styles, resolve_part};
 use crate::types::{
     DocxError, HeaderFooterAction, HeaderFooterKind, HeaderFooterSlot, PageFieldKind,
     PageNumberStyle, ParagraphAlign, SectionSetup,
@@ -92,6 +94,8 @@ pub(crate) fn load_headers_footers(
     sections: &mut [SectionSetup],
 ) -> Result<(), DocxError> {
     let targets = internal_targets(package, main_part)?;
+    let mut tables = None;
+    let theme = &styles.theme;
     for section in sections {
         let refs = section.header_refs.iter_mut();
         for hf in refs.chain(section.footer_refs.iter_mut()) {
@@ -101,11 +105,22 @@ pub(crate) fn load_headers_footers(
             hf.part_path = part.clone();
             if package.has_part(part) {
                 let root = match hf.kind {
-                    HeaderFooterKind::Header => "hdr",
-                    HeaderFooterKind::Footer => "ftr",
+                    Header => EditRoot::Header,
+                    Footer => EditRoot::Footer,
                 };
                 let xml = package.read_part_xml_utf8(part)?;
-                hf.blocks = parse_story_blocks(package, part, &xml, styles, root)?;
+                hf.blocks = parse_story_blocks(package, part, &xml, styles, root.container())?;
+                if hf
+                    .blocks
+                    .iter()
+                    .any(|b| matches!(b, crate::BodyBlock::Table(_)))
+                {
+                    let defs = match &tables {
+                        Some(defs) => defs,
+                        None => tables.insert(load_table_styles(package, main_part, theme)?),
+                    };
+                    hf.table_formats = resolve_part(part, &xml, root, &mut hf.blocks, theme, defs)?;
+                }
             }
         }
     }
