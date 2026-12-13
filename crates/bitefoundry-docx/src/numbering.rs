@@ -18,12 +18,15 @@ const GANADA: &str = "가나다라마바사아자차카타파하";
 const CHOSUNG: &str = "ㄱㄴㄷㄹㅁㅂㅅㅇㅈㅊㅋㅌㅍㅎ";
 const KOREAN_DIGITS: [&str; 10] = ["영", "일", "이", "삼", "사", "오", "육", "칠", "팔", "구"];
 
-/// One `<w:lvl>`: its first counter value, `w:numFmt` and `w:lvlText`.
+/// One `<w:lvl>`: its first counter value, format, marker text and paragraph indents.
 #[derive(Debug, Clone, Default)]
 struct Level {
     start: i32,
     fmt: String,
     text: String,
+    left_twips: Option<i32>,
+    hanging_twips: Option<i32>,
+    first_line_twips: Option<i32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -98,9 +101,9 @@ impl NumberingTable {
             ilvl,
             marker,
             ordered,
-            left_twips: None,
-            hanging_twips: None,
-            first_line_twips: None,
+            left_twips: level.left_twips,
+            hanging_twips: level.hanging_twips,
+            first_line_twips: level.first_line_twips,
         })
     }
 }
@@ -129,6 +132,7 @@ fn parse_xml(
 ) -> Result<(NumberingTable, Option<usize>, Option<usize>), DocxError> {
     let (mut reader, mut table) = (xml_reader(xml), NumberingTable::default());
     let (mut first_num, mut tail) = (None, None);
+    let mut ppr_depth = 0;
     let (mut abs, mut num, mut over, mut lvl) = (None::<i32>, None::<i32>, None::<u8>, None::<u8>);
     loop {
         let at = reader.buffer_position() as usize;
@@ -157,6 +161,13 @@ fn parse_xml(
                     "lvl" => {
                         lvl = over.or_else(ilvl);
                         open_level(&mut table, (abs, num, lvl));
+                    }
+                    "ind" if ppr_depth == 1 => {
+                        if let Some(level) = open_level(&mut table, (abs, num, lvl)) {
+                            level.left_twips = int("left");
+                            level.hanging_twips = int("hanging");
+                            level.first_line_twips = int("firstLine");
+                        }
                     }
                     name => {
                         let (definition, instance) = (
@@ -195,6 +206,13 @@ fn parse_xml(
                 _ => {}
             },
             Event::Eof => return Ok((table, first_num, tail)),
+            _ => {}
+        }
+        // Only direct children of the current pPr apply, not the old pPr inside pPrChange.
+        match event {
+            Event::Start(_) if ppr_depth > 0 => ppr_depth += 1,
+            Event::End(_) if ppr_depth > 0 => ppr_depth -= 1,
+            Event::Start(e) if ns == Ns::W && e.local_name().as_ref() == "pPr" => ppr_depth = 1,
             _ => {}
         }
     }

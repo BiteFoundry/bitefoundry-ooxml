@@ -498,16 +498,8 @@ impl Walk {
         }
         if let Some((_, i)) = self.anchor.take_if(|a| a.0 == depth) {
             let a = &mut self.anchors[i];
-            // Retain the existing image readback contract; text boxes expose the editable wraps.
-            match (&a.wrap, a.textbox_target.is_some()) {
-                (FloatingWrap::None, true) if a.behind_doc => a.wrap = FloatingWrap::BehindText,
-                (FloatingWrap::Tight { .. }, false) => {
-                    a.wrap = FloatingWrap::Other("wrapTight".into())
-                }
-                (FloatingWrap::Through { .. }, false) => {
-                    a.wrap = FloatingWrap::Other("wrapThrough".into())
-                }
-                _ => {}
+            if a.textbox_target.is_some() && a.behind_doc && a.wrap == FloatingWrap::None {
+                a.wrap = FloatingWrap::BehindText;
             }
         }
         if self.txbx.pop_if(|d| *d == depth).is_some() && self.txbx.is_empty() {

@@ -7,10 +7,10 @@ use crate::reader::{
     hex_color, next, parse_border, related_part, xml_err, xml_reader, Mark, Ns, Tracker,
 };
 use crate::types::{
-    BorderSpec, ColumnSpec, DocxError, HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot,
-    LineNumberRestart, LineNumbering, PageBorderDisplay, PageBorderOffset, PageBorderZOrder,
-    PageBorders, PageMargins, PageVerticalAlign, PropChange, SectionBreakType, SectionColumns,
-    SectionSetup,
+    BorderSpec, ColumnSpec, DocGrid, DocxError, HeaderFooterKind, HeaderFooterRef,
+    HeaderFooterSlot, LineNumberRestart, LineNumbering, PageBorderDisplay, PageBorderOffset,
+    PageBorderZOrder, PageBorders, PageMargins, PageVerticalAlign, PropChange, SectionBreakType,
+    SectionColumns, SectionSetup,
 };
 use bitefoundry_opc::{strip_utf8_bom, OpcPackage};
 use quick_xml::escape::escape;
@@ -287,6 +287,12 @@ fn parse_sect_pr(
                     _ => SectionBreakType::NextPage,
                 }
             }
+            "docGrid" => {
+                s.doc_grid = Some(DocGrid {
+                    grid_type: k.attr("type").map(str::to_string),
+                    line_pitch: num(&k, "linePitch"),
+                });
+            }
             "pgSz" => {
                 s.width_twips = num(&k, "w").unwrap_or(s.width_twips);
                 s.height_twips = num(&k, "h").unwrap_or(s.height_twips);
@@ -389,11 +395,11 @@ pub(crate) fn parse_even_and_odd_headers(
     Ok(even.is_some_and(|k| on(k.attr("val"))))
 }
 
-/// Whether `<w:compat><w:noColumnBalance/>` of the settings part is on: the columns of a
-/// continuous section are then filled one after the other instead of being evened out.
-pub(crate) fn parse_no_column_balance(
+/// Apply document-wide pagination settings to each section and return `w:noColumnBalance`.
+pub(crate) fn parse_compat(
     package: &OpcPackage,
     main_part: &str,
+    sections: &mut [SectionSetup],
 ) -> Result<bool, DocxError> {
     let Some(part) = related_part(package, main_part, "/settings")? else {
         return Ok(false);
@@ -408,8 +414,19 @@ pub(crate) fn parse_no_column_balance(
         return Ok(false);
     };
     let flags = children(&xml[compat.range.clone()], &part)?;
-    let flag = flags.iter().find(|k| k.name == "noColumnBalance");
-    Ok(flag.is_some_and(|k| on(k.attr("val"))))
+    let enabled = |name: &str| {
+        flags
+            .iter()
+            .find(|k| k.name == name)
+            .is_some_and(|k| on(k.attr("val")))
+    };
+    let split = enabled("splitPgBreakAndParaMark");
+    let adjust = enabled("adjustLineHeightInTable");
+    for section in sections {
+        section.split_pg_break_and_para_mark = split;
+        section.adjust_line_height_in_table = adjust;
+    }
+    Ok(enabled("noColumnBalance"))
 }
 
 /// `<w:{name} .../>` carrying `old`'s attributes with `changes` applied (`None` removes one);

@@ -76,7 +76,7 @@ pub(crate) fn load_document(
     let body_xml = &main_xml[bitefoundry_opc::strip_utf8_bom(main_xml.as_bytes()).1..];
     let sdts = crate::sdt::controls(body_xml, &main_part)?;
     let watermark = crate::watermark::read(&package, &sections)?;
-    let no_column_balance = crate::page_setup::parse_no_column_balance(&package, &main_part)?;
+    let no_column_balance = crate::page_setup::parse_compat(&package, &main_part, &mut sections)?;
     let (floating_anchors, textboxes) =
         crate::floating::parse_floating_and_textboxes(&package, &main_part, &main_xml)?;
     let equations = crate::math::equations(body_xml, &main_part)?;
