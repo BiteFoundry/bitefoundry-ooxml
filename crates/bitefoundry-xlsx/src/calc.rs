@@ -21,7 +21,7 @@ pub(crate) fn recalculate_after_edit(
     if wb.info.date1904 {
         return Err(XlsxError::Date1904RecalcUnsupported);
     }
-    let engine_err = |e: String| reader::xml_err(reader::WORKBOOK, format!("IronCalc: {e}"));
+    let engine_err = |e: String| reader::xml_err(&wb.workbook_part, format!("IronCalc: {e}"));
     let src = wb.package.source_bytes();
     let workbook = ironcalc::import::load_from_xlsx_bytes(src, "workbook", "en", "UTC")
         .map_err(|e| engine_err(e.to_string()))?;
@@ -34,6 +34,14 @@ pub(crate) fn recalculate_after_edit(
         EditValue::Number(n) => model.update_cell_with_number(index, row, col, *n),
         EditValue::Text(s) => model.update_cell_with_text(index, row, col, s),
         EditValue::Bool(b) => model.update_cell_with_bool(index, row, col, *b),
+        EditValue::Empty => model.workbook.worksheets[index as usize].cell_clear_contents(row, col),
+        EditValue::Formula(_) => {
+            return Err(XlsxError::UncomputableFormula {
+                sheet: sheet.into(),
+                coord: coord.to_a1(),
+                detail: "set_cell accepts scalar values only".into(),
+            })
+        }
     }
     .map_err(engine_err)?;
     model.evaluate();
@@ -46,10 +54,7 @@ pub(crate) fn recalculate_after_edit(
             .iter()
             .find(|w| w.name == info.name);
         let ws = ws.ok_or_else(|| XlsxError::SheetNotFound(info.name.clone()))?;
-        let cells = reader::parse_cells(
-            &info.part_path,
-            &wb.package.read_part_xml_utf8(&info.part_path)?,
-        )?;
+        let cells = &wb.parsed[&info.part_path].cells;
         for c in cells.iter().filter(|c| c.formula.is_some()) {
             // The internal cell, not `get_cell_value`, which turns errors into text.
             let Some(cell) = ws.cell(c.coord.row as i32, c.coord.col as i32) else {

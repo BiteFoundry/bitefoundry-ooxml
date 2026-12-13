@@ -5,6 +5,7 @@ pub mod format;
 pub mod patch;
 pub mod reader;
 pub mod types;
+pub mod xml_util;
 
 #[cfg(feature = "calc")]
 pub mod calc;
@@ -13,10 +14,8 @@ pub mod calc;
 pub mod tui;
 
 pub use format::format_excel_date;
-pub use types::{
-    col_to_letters, letters_to_col, CellChange, CellCoord, CellData, CellRange, CellValue,
-    EditValue, SetCellOutcome, SheetGridData, SheetInfo, SheetTarget, WorkbookInfo, XlsxError,
-};
+use std::collections::BTreeMap;
+pub use types::*;
 
 use bitefoundry_opc::{OpcConfig, OpcPackage};
 use std::path::Path;
@@ -26,10 +25,47 @@ pub struct XlsxWorkbook {
     pub(crate) package: OpcPackage,
     pub(crate) info: WorkbookInfo,
     pub(crate) shared_strings: Vec<String>,
+    pub(crate) workbook_part: String,
+    pub(crate) parsed: BTreeMap<String, reader::ParsedSheet>,
+    pub(crate) protection: WorkbookProtection,
+    pub(crate) has_importer_incompatible_layout: bool,
     pub(crate) styles: reader::StylesTable,
 }
 
 impl XlsxWorkbook {
+    /// Creates an empty workbook containing Sheet1.
+    pub fn create_blank() -> Result<Self, XlsxError> {
+        reader::load_workbook(reader::create_blank_package()?)
+    }
+
+    /// Original ZIP bytes, including any protected content.
+    pub fn source_bytes(&self) -> &[u8] {
+        self.package.source_bytes()
+    }
+
+    pub fn workbook_protection(&self) -> WorkbookProtection {
+        self.protection
+    }
+
+    pub fn sheet_protection(&self, sheet: &str) -> Result<SheetProtection, XlsxError> {
+        let (info, _) = reader::sheet_cells(self, sheet)?;
+        Ok(self.parsed[&info.part_path].protection)
+    }
+
+    /// Whether sheet protection currently restricts edits at this address.
+    pub fn is_cell_locked(&self, sheet: &str, coord: CellCoord) -> Result<bool, XlsxError> {
+        let cell = self.get_cell(sheet, coord)?;
+        Ok(self.sheet_protection(sheet)?.protected && self.styles.locked(cell.style_index))
+    }
+
+    pub fn has_importer_incompatible_layout(&self) -> bool {
+        self.has_importer_incompatible_layout
+    }
+
+    pub(crate) fn read_sheet_internal(&self, sheet: &str) -> Result<SheetGridData, XlsxError> {
+        reader::read_sheet_internal(self, sheet)
+    }
+
     /// Opens a workbook at `path` with [`OpcConfig::default`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self, XlsxError> {
         Self::open_with_config(path, OpcConfig::default())
@@ -59,17 +95,23 @@ impl XlsxWorkbook {
 
     /// Reads all populated cells of `sheet` as a sparse grid for TUI or inspection.
     pub fn read_sheet(&self, sheet: &str) -> Result<SheetGridData, XlsxError> {
-        reader::read_sheet_grid(self, sheet)
+        let mut grid = self.read_sheet_internal(sheet)?;
+        grid.cells.values_mut().for_each(mask_formula);
+        Ok(grid)
     }
 
     /// Reads all cells inside `target` in row-major order (empty cells omitted unless populated).
     pub fn get_range(&self, target: &SheetTarget) -> Result<Vec<CellData>, XlsxError> {
-        reader::read_range(self, target)
+        let mut cells = reader::read_range(self, target)?;
+        cells.iter_mut().for_each(mask_formula);
+        Ok(cells)
     }
 
     /// Reads one cell (`CellValue::Empty` if not present in sheet XML).
     pub fn get_cell(&self, sheet: &str, coord: CellCoord) -> Result<CellData, XlsxError> {
-        reader::read_cell(self, sheet, coord)
+        let mut cell = reader::read_cell(self, sheet, coord)?;
+        mask_formula(&mut cell);
+        Ok(cell)
     }
 
     /// Edits one existing cell and returns patched `.xlsx` bytes + change summary.
@@ -94,5 +136,11 @@ impl XlsxWorkbook {
         value: EditValue,
     ) -> Result<SetCellOutcome, XlsxError> {
         patch::set_cell_save(self, dst, sheet, coord, value)
+    }
+}
+
+fn mask_formula(cell: &mut CellData) {
+    if cell.formula_hidden {
+        cell.formula = None;
     }
 }

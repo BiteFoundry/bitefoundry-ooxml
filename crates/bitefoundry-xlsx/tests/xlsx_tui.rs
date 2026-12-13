@@ -13,6 +13,7 @@ fn cell(row: u32, col: u32, value: CellValue, display: &str, formula: Option<&st
         value,
         display: display.to_string(),
         formula: formula.map(str::to_string),
+        formula_hidden: false,
         style_index: None,
         num_fmt: None,
     }
