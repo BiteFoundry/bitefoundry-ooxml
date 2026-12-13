@@ -11,39 +11,28 @@ pub struct CellCoord {
 }
 
 impl CellCoord {
-    /// Creates a coordinate, returning `None` if `row == 0` or `col == 0`.
+    pub const MAX_ROW: u32 = 1_048_576;
+    pub const MAX_COL: u32 = 16_384;
+
     pub fn new(row: u32, col: u32) -> Option<Self> {
-        if row == 0 || col == 0 {
-            return None;
-        }
-        Some(Self { row, col })
+        let coord = Self { row, col };
+        coord.is_valid().then_some(coord)
     }
 
-    /// Parses an A1-style reference such as `"B2"` or `"$AA$15"`.
+    pub fn is_valid(self) -> bool {
+        (1..=Self::MAX_ROW).contains(&self.row) && (1..=Self::MAX_COL).contains(&self.col)
+    }
+
+    /// Parses A1 syntax with optional absolute column and row markers.
     pub fn from_a1(s: &str) -> Option<Self> {
         let s = s.trim();
-        let mut letters = String::new();
-        let mut digits = String::new();
-        let mut in_digits = false;
-        for ch in s.chars() {
-            if ch == '$' {
-                continue;
-            }
-            if !in_digits && ch.is_ascii_alphabetic() {
-                letters.push(ch.to_ascii_uppercase());
-            } else if ch.is_ascii_digit() {
-                in_digits = true;
-                digits.push(ch);
-            } else {
-                return None;
-            }
-        }
-        if letters.is_empty() || digits.is_empty() {
+        let s = s.strip_prefix('$').unwrap_or(s);
+        let (letters, row) = s.split_at(s.find(|c: char| !c.is_ascii_alphabetic())?);
+        let row = row.strip_prefix('$').unwrap_or(row);
+        if !row.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        let col = letters_to_col(&letters)?;
-        let row: u32 = digits.parse().ok()?;
-        Self::new(row, col)
+        Self::new(row.parse().ok()?, letters_to_col(letters)?)
     }
 
     /// Formats as A1 notation (e.g. `"B2"`).
@@ -122,6 +111,23 @@ impl CellRange {
         }
     }
 
+    pub fn is_valid(self) -> bool {
+        self.start.is_valid()
+            && self.end.is_valid()
+            && self.start.row <= self.end.row
+            && self.start.col <= self.end.col
+    }
+
+    /// Invalid ranges have no cells, including reversed deserialized bounds.
+    pub fn cell_count(self) -> u64 {
+        if !self.is_valid() {
+            return 0;
+        }
+        let rows = u64::from(self.end.row - self.start.row + 1);
+        let cols = u64::from(self.end.col - self.start.col + 1);
+        rows.checked_mul(cols).expect("Excel grid fits u64")
+    }
+
     pub fn is_single(self) -> bool {
         self.start == self.end
     }
@@ -156,13 +162,21 @@ impl SheetTarget {
                 range,
             });
         }
-        if let Some((sheet_raw, addr)) = raw.split_once('!') {
-            let sheet = sheet_raw
-                .trim()
-                .strip_prefix('\'')
-                .and_then(|s| s.strip_suffix('\''))
-                .map(|s| s.replace("''", "'"))
-                .unwrap_or_else(|| sheet_raw.trim().to_string());
+        if let Some((sheet_raw, addr)) = raw.rsplit_once('!') {
+            let invalid = || XlsxError::InvalidAddress(input.to_string());
+            let name = sheet_raw.trim();
+            let sheet = if let Some(quoted) = name.strip_prefix('\'') {
+                let inner = quoted.strip_suffix('\'').ok_or_else(invalid)?;
+                if inner.replace("''", "").contains('\'') {
+                    return Err(invalid());
+                }
+                inner.replace("''", "'")
+            } else {
+                if name.contains(['\'', '!']) {
+                    return Err(invalid());
+                }
+                name.to_string()
+            };
             let range = CellRange::parse(addr)
                 .ok_or_else(|| XlsxError::InvalidAddress(input.to_string()))?;
             if sheet.is_empty() {
@@ -202,6 +216,11 @@ pub struct CellData {
     pub value: CellValue,
     pub display: String,
     pub formula: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub formula_hidden: bool,
     pub style_index: Option<u32>,
     pub num_fmt: Option<String>,
 }
@@ -239,13 +258,118 @@ pub struct SheetGridData {
     pub cells: BTreeMap<(u32, u32), CellData>,
 }
 
-/// New scalar value written to an existing cell in `v0.1.0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+pub enum ClearKind {
+    Contents,
+    Formats,
+    All,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum XlsxEdit {
+    Set {
+        sheet_id: u32,
+        coord: CellCoord,
+        value: EditValue,
+    },
+    Clear {
+        sheet_id: u32,
+        range: CellRange,
+        kind: ClearKind,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct EditOptions {
+    pub strip_signatures: bool,
+    pub force_unprotect: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct EditOutcome {
+    pub edited: Vec<CellChange>,
+    pub recalculated: Vec<CellChange>,
+    pub calc_chain_removed: bool,
+    pub deferred_recalc: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormulaWriteMode {
+    PreserveExisting,
+    WriteNormalized(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalcCellUpdate {
+    pub sheet_id: u32,
+    pub coord: CellCoord,
+    /// `None` = strip stale `<v>` cache (deferred/uncalculated); `Some(CellValue::Empty)` = empty value.
+    pub value: Option<CellValue>,
+    pub owner_anchor: Option<CellCoord>,
+    pub array_range: Option<CellRange>,
+    pub dynamic_array: bool,
+    pub formula_write: FormulaWriteMode,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CalcDiff {
+    pub updates: Vec<CalcCellUpdate>,
+    pub cleared_spills: Vec<(u32, CellCoord)>,
+    pub deferred: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormulaKind {
+    Normal,
+    SharedMaster {
+        si: u32,
+        ref_range: Option<CellRange>,
+    },
+    SharedFollower {
+        si: u32,
+    },
+    ArrayCse {
+        ref_range: Option<CellRange>,
+    },
+    DynamicArray {
+        ref_range: Option<CellRange>,
+        cm: Option<u32>,
+    },
+}
+
+/// Raw sheetProtection flags (true means the operation is restricted).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SheetProtection {
+    pub protected: bool,
+    pub select_locked_cells: bool,
+    pub select_unlocked_cells: bool,
+    pub format_cells: bool,
+    pub insert_rows: bool,
+    pub delete_rows: bool,
+    pub sort: bool,
+    pub auto_filter: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkbookProtection {
+    pub lock_structure: bool,
+    pub lock_windows: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(tag = "type", content = "value"))]
 pub enum EditValue {
     Number(f64),
     Text(String),
     Bool(bool),
+    Formula(String),
+    Empty,
 }
 
 impl EditValue {
@@ -306,6 +430,35 @@ pub enum XlsxError {
         part: String,
         message: String,
     },
+    InvalidXmlChar {
+        address: String,
+        code_point: u32,
+    },
+    NonFiniteNumber {
+        address: String,
+    },
+    ProtectedSheet {
+        sheet: String,
+        coord: Option<String>,
+    },
+    ProtectedWorkbook,
+    SharedFormulaError {
+        sheet: String,
+        si: u32,
+        coord: String,
+        detail: String,
+    },
+    ArrayFormulaOverlap {
+        sheet: String,
+        coord: String,
+        range: String,
+    },
+    BatchError {
+        index: usize,
+        sheet: String,
+        coord: String,
+        message: String,
+    },
     CalcUnavailable,
 }
 
@@ -328,6 +481,14 @@ impl fmt::Display for XlsxError {
                 detail,
             } => write!(f, "{sheet}!{coord}: uncomputable formula ({detail})"),
             Self::Xml { part, message } => write!(f, "{part}: {message}"),
+            Self::InvalidXmlChar { address, code_point } => write!(f, "{address}: invalid XML 1.0 character U+{code_point:04X}"),
+            Self::NonFiniteNumber { address } => write!(f, "{address}: number must be finite"),
+            Self::ProtectedSheet { sheet, coord: Some(c) } => write!(f, "{sheet}!{c}: cell is protected"),
+            Self::ProtectedSheet { sheet, coord: None } => write!(f, "sheet {sheet:?} is protected"),
+            Self::ProtectedWorkbook => write!(f, "workbook structure is protected"),
+            Self::SharedFormulaError { sheet, si, coord, detail } => write!(f, "{sheet}!{coord}: shared formula {si}: {detail}"),
+            Self::ArrayFormulaOverlap { sheet, coord, range } => write!(f, "{sheet}!{coord}: overlaps array formula {range}"),
+            Self::BatchError { index, sheet, coord, message } => write!(f, "edit {index} ({sheet}!{coord}): {message}"),
             Self::CalcUnavailable => {
                 write!(f, "formula recalculation requires the `calc` feature")
             }
@@ -340,5 +501,42 @@ impl std::error::Error for XlsxError {}
 impl From<OpcError> for XlsxError {
     fn from(e: OpcError) -> Self {
         Self::Opc(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn e2_addresses_and_grid_bounds() {
+        for bad in [
+            "A0", "XFE1", "A1048577", "A$B1", "$$A1", "A1$", "A$1$", "A+1",
+        ] {
+            assert!(CellCoord::from_a1(bad).is_none(), "{bad}");
+        }
+        let mut r = CellRange::parse("$A$1:XFD1048576").unwrap();
+        assert_eq!(r.cell_count(), 17_179_869_184);
+        r.start.row = u32::MAX;
+        assert!(!r.is_valid());
+        assert_eq!(r.cell_count(), 0);
+        for (input, sheet) in [
+            ("'Q1!Plan'!A1", "Q1!Plan"),
+            ("'O''Brien'!C4", "O'Brien"),
+            ("/Sheet/A1:B2", "Sheet"),
+        ] {
+            assert_eq!(SheetTarget::parse(input, None).unwrap().sheet, sheet);
+        }
+        for bad in ["'Q1!A1", "Q1'!A1", "'O'Brien'!A1", "'Q1'junk!A1", "A!B!A1"] {
+            assert!(SheetTarget::parse(bad, None).is_err(), "{bad}");
+        }
+        assert_eq!(
+            EditValue::parse_user_input("=1+1"),
+            EditValue::Text("=1+1".into())
+        );
+        assert_eq!(
+            EditValue::parse_user_input("inf"),
+            EditValue::Text("inf".into())
+        );
     }
 }

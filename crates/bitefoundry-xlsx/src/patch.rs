@@ -58,6 +58,14 @@ fn build_patch(
         EditValue::Number(n) => CellValue::Number(n),
         EditValue::Text(s) => CellValue::Text(s),
         EditValue::Bool(b) => CellValue::Bool(b),
+        EditValue::Empty => CellValue::Empty,
+        EditValue::Formula(_) => {
+            return Err(XlsxError::UncomputableFormula {
+                sheet: sheet.into(),
+                coord: coord.to_a1(),
+                detail: "set_cell accepts scalar values only".into(),
+            })
+        }
     };
 
     // part -> coord -> (new value, is the edited cell)
@@ -84,18 +92,18 @@ fn build_patch(
             .map(|s| &s.name);
         let xml = wb.package.read_part_xml_utf8(part)?;
         let (mut out, mut copied) = (String::with_capacity(xml.len() + 64), 0);
-        for c in reader::parse_cells(part, &xml)? {
+        for c in &wb.parsed[part].cells {
             let Some(&(value, edited)) = edits.get(&c.coord) else {
                 continue;
             };
             out.push_str(&xml[copied..c.span.start]);
-            out.push_str(&rewrite_cell(part, &xml, &c, value, !edited)?);
+            out.push_str(&rewrite_cell(part, &xml, c, value, !edited)?);
             copied = c.span.end;
             if !edited {
                 recalculated.push(CellChange {
                     sheet: name.cloned().unwrap_or_default(),
                     coord: c.coord,
-                    before: reader::cell_value(wb, part, &c)?,
+                    before: reader::cell_value(wb, part, c)?,
                     after: value.clone(),
                 });
             }
@@ -109,7 +117,7 @@ fn build_patch(
         wb.package.has_part(CALC_CHAIN) && wb.info.sheets.iter().any(|s| s.formula_count > 0);
     if calc_chain_removed {
         patch.remove(CALC_CHAIN);
-        let rels_part = rels_path_for(reader::WORKBOOK);
+        let rels_part = rels_path_for(&wb.workbook_part);
         let rels_xml = wb.package.read_part(&rels_part)?;
         let rels = parse_relationships(&rels_part, &rels_xml)?;
         if let Some(rel) = rels.iter().find(|r| r.rel_type.ends_with("/calcChain")) {
@@ -157,7 +165,7 @@ fn rewrite_cell(
             Some("inlineStr"),
             format!(
                 "<is><t xml:space=\"preserve\">{}</t></is>",
-                xml_escape_text(s)
+                xml_escape_text(&crate::xml_util::escape_xstring(s))
             ),
         ),
         CellValue::Text(s) => (Some("str"), format!("<v>{}</v>", xml_escape_text(s))),
