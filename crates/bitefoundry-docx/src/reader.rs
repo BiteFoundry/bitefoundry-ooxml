@@ -560,6 +560,7 @@ impl Tracker {
 pub(crate) struct RunProps {
     /// `w:ascii` / `w:hAnsi`, then `w:eastAsia`
     pub(crate) fonts: [Option<String>; 2],
+    hangul_font: Option<String>,
     pub(crate) size: Option<u16>,
     /// 6-digit uppercase hex; `""` is an explicit `auto`
     color: Option<String>,
@@ -680,6 +681,11 @@ impl RunProps {
     /// the plain one written next to it; a theme colour that cannot be resolved leaves the
     /// cached hex value in place.
     fn themed(mut self, theme: &Theme) -> RunProps {
+        if self.fonts[1].is_none() {
+            self.hangul_font = self.theme_fonts[1]
+                .as_deref()
+                .and_then(|n| theme.hangul_font(n));
+        }
         for (slot, name) in self.fonts.iter_mut().zip(&mut self.theme_fonts) {
             *slot = name.take().and_then(|n| theme.font(&n)).or(slot.take());
         }
@@ -694,6 +700,9 @@ impl RunProps {
 
     /// `self` with everything it leaves unset taken from `base`.
     pub(crate) fn or(mut self, base: &RunProps) -> RunProps {
+        if self.fonts[1].is_none() && self.hangul_font.is_none() {
+            self.hangul_font.clone_from(&base.hangul_font);
+        }
         for (slot, font) in self.fonts.iter_mut().zip(&base.fonts) {
             *slot = slot.take().or_else(|| font.clone());
         }
@@ -729,21 +738,33 @@ impl RunProps {
         self.shd.as_ref().and_then(Shd::fill)
     }
 
-    /// East Asian font first for CJK / Hangul text, Latin font first otherwise.
-    fn font_for(&self, text: &str) -> Option<String> {
+    /// Keep both faces for mixed text and the East Asian display name for pure CJK.
+    fn font_for(&self, text: &str) -> (Option<String>, Option<String>) {
         let [latin, east] = &self.fonts;
-        let (first, second) = if text.chars().any(is_cjk) {
-            (east, latin)
-        } else {
-            (latin, east)
-        };
-        first.clone().or_else(|| second.clone())
+        let hangul =
+            |c: char| matches!(c as u32, 0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF);
+        let east = self
+            .hangul_font
+            .as_ref()
+            .filter(|_| text.chars().any(hangul))
+            .or(east.as_ref());
+        let pure_east =
+            text.chars().any(is_cjk) && !text.chars().any(|c| !is_cjk(c) && c.is_alphanumeric());
+        if pure_east {
+            return (east.or(latin.as_ref()).cloned(), None);
+        }
+        let font = latin.as_ref().or(east);
+        (font.cloned(), east.filter(|e| Some(*e) != font).cloned())
     }
 }
 
 /// Paragraph spacing and indentation as written in one `<w:pPr>`; a `None` field inherits.
 #[derive(Default)]
 struct ParaFmt {
+    before_lines: Option<i32>,
+    after_lines: Option<i32>,
+    contextual_spacing: Option<bool>,
+    snap_to_grid: Option<bool>,
     spacing: ParagraphSpacing,
     indent: ParagraphIndent,
     align: Option<ParagraphAlign>,
@@ -763,6 +784,8 @@ impl ParaFmt {
         }
         match local {
             "spacing" => {
+                self.before_lines = num(e, "beforeLines");
+                self.after_lines = num(e, "afterLines");
                 self.spacing = ParagraphSpacing {
                     before_twips: num(e, "before"),
                     after_twips: num(e, "after"),
@@ -786,10 +809,13 @@ impl ParaFmt {
                     _ => ParagraphAlign::Left,
                 })
             }
-            "pageBreakBefore" | "keepNext" | "keepLines" | "widowControl" => {
+            "pageBreakBefore" | "keepNext" | "keepLines" | "widowControl" | "contextualSpacing"
+            | "snapToGrid" => {
                 let off = |v: String| matches!(v.as_str(), "0" | "false" | "off");
                 let on = Some(attr(e, "val").is_none_or(|v| !off(v)));
                 match local {
+                    "contextualSpacing" => self.contextual_spacing = on,
+                    "snapToGrid" => self.snap_to_grid = on,
                     "keepNext" => self.keep_next = on,
                     "keepLines" => self.keep_lines = on,
                     "widowControl" => self.widow_control = on,
@@ -805,8 +831,13 @@ impl ParaFmt {
         let (s, b) = (&mut self.spacing, &base.spacing);
         s.before_twips = s.before_twips.or(b.before_twips);
         s.after_twips = s.after_twips.or(b.after_twips);
-        s.line = s.line.or(b.line);
-        s.line_rule = s.line_rule.take().or_else(|| b.line_rule.clone());
+        if s.line.is_none() {
+            (s.line, s.line_rule) = (b.line, b.line_rule.clone());
+        }
+        self.before_lines = self.before_lines.or(base.before_lines);
+        self.after_lines = self.after_lines.or(base.after_lines);
+        self.contextual_spacing = self.contextual_spacing.or(base.contextual_spacing);
+        self.snap_to_grid = self.snap_to_grid.or(base.snap_to_grid);
         let (i, b) = (&mut self.indent, &base.indent);
         i.left_twips = i.left_twips.or(b.left_twips);
         i.right_twips = i.right_twips.or(b.right_twips);
@@ -1021,7 +1052,12 @@ impl Styles {
             fmt = fmt.or(&def.ppr);
             cur = def.based_on.as_deref();
         }
-        fmt.or(&self.para_defaults)
+        fmt = fmt.or(&self.para_defaults);
+        let spacing = &mut fmt.spacing;
+        spacing.line_rule = spacing
+            .line
+            .map(|_| spacing.line_rule.take().unwrap_or_else(|| "auto".into()));
+        fmt
     }
 
     /// Numbering `(num_id, ilvl)` inherited from the paragraph style's `basedOn` chain.
@@ -1249,6 +1285,7 @@ struct Para {
     direct_ilvl: Option<u8>,
     /// active `<w:hyperlink>` (depth, resolved URL or `#anchor`)
     hyperlink: Option<(usize, String)>,
+    mark: Option<RunProps>,
     /// direct formatting of the current run
     run: RunProps,
     /// formatting inherited from the paragraph style, resolved at the first text run
@@ -1273,6 +1310,11 @@ impl Para {
             style: None,
             heading_level: None,
             align: ParagraphAlign::Left,
+            para_mark_style: None,
+            before_lines: None,
+            after_lines: None,
+            contextual_spacing: None,
+            snap_to_grid: None,
             spacing: None,
             indent: None,
             list: None,
@@ -1296,6 +1338,7 @@ impl Para {
             direct_num_id: None,
             direct_ilvl: None,
             hyperlink: None,
+            mark: None,
             run: RunProps::default(),
             base: None,
             wraps: Vec::new(),
@@ -1334,6 +1377,13 @@ impl Para {
             return;
         }
         let deleted = del_text || self.deleted();
+        let mut formatted = || {
+            let style = self.data.style.as_deref();
+            let base = self.base.get_or_insert_with(|| styles.para_props(style));
+            let run = styles.run_props(&self.run, base);
+            let (font, east_asia_font) = run.font_for(&text);
+            (run, font, east_asia_font)
+        };
         let segment = match self.wraps.last() {
             Some(w) => {
                 if let Some(i) = w.rev {
@@ -1349,7 +1399,13 @@ impl Para {
                         text,
                     }
                 } else {
+                    let (run, font, east_asia_font) = formatted();
                     InlineSegment::Inserted {
+                        font,
+                        east_asia_font,
+                        font_size_half_pt: run.size,
+                        bold: run.flag(0),
+                        italic: run.flag(1),
                         id,
                         author,
                         date,
@@ -1359,17 +1415,14 @@ impl Para {
             }
             None if deleted => return,
             None => {
-                let style = self.data.style.as_deref();
-                let base = self.base.get_or_insert_with(|| styles.para_props(style));
-                let run = styles.run_props(&self.run, base);
-                let font = run.font_for(&text);
+                let (run, font, east_asia_font) = formatted();
                 InlineSegment::Text {
                     text: text.clone(),
                     bold: run.flag(0),
                     italic: run.flag(1),
                     underline: run.flag(2),
                     strike: run.flag(3),
-                    font: font.clone(),
+                    font,
                     font_size_half_pt: run.size,
                     color: run.color().map(str::to_string),
                     highlight: run.highlight().map(str::to_string),
@@ -1385,7 +1438,7 @@ impl Para {
                         .filter(|u| run.flag(2) && u != "single"),
                     double_strike: run.dstrike.filter(|on| *on),
                     letter_spacing_twips: run.spacing.filter(|s| *s != 0),
-                    east_asia_font: run.fonts[1].clone().filter(|e| Some(e) != font.as_ref()),
+                    east_asia_font,
                 }
             }
         };
@@ -1683,6 +1736,27 @@ impl BodyWalk {
                         None => p.data.style.as_deref().and_then(|s| style_level(styles, s)),
                     };
                     let fmt = styles.para_fmt(p.fmt, p.data.style.as_deref());
+                    p.data.before_lines = fmt.before_lines;
+                    p.data.after_lines = fmt.after_lines;
+                    p.data.contextual_spacing = fmt.contextual_spacing;
+                    p.data.snap_to_grid = fmt.snap_to_grid;
+                    if p.data.text.is_empty() || p.mark.is_some() {
+                        let base = p
+                            .base
+                            .unwrap_or_else(|| styles.para_props(p.data.style.as_deref()));
+                        let mark = styles.run_props(&p.mark.unwrap_or_default(), &base);
+                        let style = crate::ParagraphMarkStyle {
+                            font: mark.fonts[0].clone(),
+                            east_asia_font: mark.fonts[1].clone(),
+                            size_half_pt: mark.size,
+                            bold: mark.flag(0),
+                            italic: mark.flag(1),
+                            color: mark.color().map(str::to_owned),
+                        };
+                        if style != crate::ParagraphMarkStyle::default() {
+                            p.data.para_mark_style = Some(Box::new(style));
+                        }
+                    }
                     p.data.align = fmt.align.unwrap_or_default();
                     p.data.page_break_before = fmt.page_break.unwrap_or(false);
                     p.data.keep_next = fmt.keep_next.unwrap_or(false);
@@ -1967,7 +2041,7 @@ impl BodyWalk {
                 p.outline = attr(e, "val").and_then(|v| v.parse().ok());
             }
             "spacing" | "ind" | "jc" | "pageBreakBefore" | "keepNext" | "keepLines"
-            | "widowControl"
+            | "widowControl" | "contextualSpacing" | "snapToGrid"
                 if (parent, grand) == ("pPr", "p") =>
             {
                 p.fmt.apply(local, e)
@@ -2071,6 +2145,9 @@ impl BodyWalk {
                     &p.data.path,
                     "",
                 ));
+            }
+            _ if (parent, grand, up(3)) == ("rPr", "pPr", "p") => {
+                p.mark.get_or_insert_default().apply(local, e)
             }
             "ins" | "del" | "moveFrom" | "moveTo" if !matches!(parent, "rPr" | "numPr") => {
                 let mut wrap = Wrap::new(e, depth, matches!(local, "del" | "moveFrom"));

@@ -365,6 +365,7 @@ fn parse_sect_pr(
                     rel_id: k.attr("id").unwrap_or_default().to_string(),
                     part_path: String::new(),
                     blocks: Vec::new(),
+                    table_formats: Default::default(),
                 });
             }
             _ => {}

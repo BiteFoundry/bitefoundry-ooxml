@@ -98,6 +98,9 @@ impl NumberingTable {
             ilvl,
             marker,
             ordered,
+            left_twips: None,
+            hanging_twips: None,
+            first_line_twips: None,
         })
     }
 }
