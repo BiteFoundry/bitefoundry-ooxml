@@ -1,14 +1,17 @@
 //! Word MS-OI29500 `tblLook` / `cnfStyle` / `tblStylePr` table style resolution into rendering-only
 //! [`crate::types::TableCellResolvedStyle`].
 
-use crate::reader::{attr, hex_color, next, related_part, xml_reader, Mark, Ns, Tracker};
+use crate::edit::EditRoot;
+use crate::reader::{attr, hex_color, next, related_part, xml_reader, Mark, Ns};
+use crate::table_ops::{parse_margin, Grid};
 use crate::theme::Theme;
 use crate::types::{
-    BodyBlock, BorderSpec, CellBorders, CellVAlign, DocxError, TableCellResolvedStyle, TableData,
+    BodyBlock, BorderSpec, CellBorders, CellMargins, CellVAlign, DocxError, ParagraphAlign,
+    ParagraphIndent, ParagraphSpacing, TableCellResolvedStyle, TableData, TableFormat,
 };
 use bitefoundry_opc::OpcPackage;
 use quick_xml::events::{BytesStart, Event};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Conditional formats by `cnfStyle` bit position (ECMA-376 `ST_Cnf`), then `wholeTable`.
 const LAYERS: [&str; 13] = [
@@ -60,6 +63,8 @@ const DEFAULT_LOOK: u16 = 0x04A0;
 /// Formatting written by one layer; `None` means "inherit".
 #[derive(Clone, Default)]
 struct Props {
+    margins: Option<CellMargins>,
+    para: CellPara,
     /// `Some(None)` clears the fill of lower layers
     shading: Option<Option<String>>,
     v_align: Option<CellVAlign>,
@@ -69,6 +74,76 @@ struct Props {
     color: Option<String>,
     font: Option<String>,
     size: Option<u16>,
+}
+
+#[derive(Clone, Default)]
+struct CellPara {
+    align: Option<ParagraphAlign>,
+    spacing: ParagraphSpacing,
+    indent: ParagraphIndent,
+    before_lines: Option<i32>,
+    after_lines: Option<i32>,
+    contextual_spacing: Option<bool>,
+    snap_to_grid: Option<bool>,
+}
+
+impl CellPara {
+    fn read(&mut self, name: &str, e: &BytesStart) {
+        fn num<T: std::str::FromStr>(e: &BytesStart, name: &str) -> Option<T> {
+            attr(e, name)?.parse().ok()
+        }
+        let val = || attr(e, "val");
+        match name {
+            "spacing" => {
+                self.before_lines = num(e, "beforeLines");
+                self.after_lines = num(e, "afterLines");
+                self.spacing.before_twips = num(e, "before");
+                self.spacing.after_twips = num(e, "after");
+                if let Some(line) = num(e, "line") {
+                    self.spacing.line = Some(line);
+                    self.spacing.line_rule =
+                        Some(attr(e, "lineRule").unwrap_or_else(|| "auto".into()));
+                }
+            }
+            "ind" => {
+                self.indent.left_twips = num(e, "left").or_else(|| num(e, "start"));
+                self.indent.right_twips = num(e, "right").or_else(|| num(e, "end"));
+                self.indent.first_line_twips = num(e, "firstLine");
+                self.indent.hanging_twips = num(e, "hanging");
+            }
+            "jc" => {
+                self.align = Some(match val().as_deref() {
+                    Some("center") => ParagraphAlign::Center,
+                    Some("right" | "end") => ParagraphAlign::Right,
+                    Some("both" | "distribute") => ParagraphAlign::Justify,
+                    _ => ParagraphAlign::Left,
+                })
+            }
+            "contextualSpacing" => self.contextual_spacing = Some(on(val().as_deref())),
+            "snapToGrid" => self.snap_to_grid = Some(on(val().as_deref())),
+            _ => {}
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        lay(&mut self.align, &other.align);
+        lay(&mut self.before_lines, &other.before_lines);
+        lay(&mut self.after_lines, &other.after_lines);
+        lay(&mut self.contextual_spacing, &other.contextual_spacing);
+        lay(&mut self.snap_to_grid, &other.snap_to_grid);
+        let (s, src) = (&mut self.spacing, &other.spacing);
+        lay(&mut s.before_twips, &src.before_twips);
+        lay(&mut s.after_twips, &src.after_twips);
+        if src.line.is_some() {
+            (s.line, s.line_rule) = (src.line, src.line_rule.clone());
+        }
+        let (i, src) = (&mut self.indent, &other.indent);
+        lay(&mut i.left_twips, &src.left_twips);
+        lay(&mut i.right_twips, &src.right_twips);
+        if src.first_line_twips.is_some() || src.hanging_twips.is_some() {
+            (i.first_line_twips, i.hanging_twips) = (src.first_line_twips, src.hanging_twips);
+        }
+    }
 }
 
 fn lay<T: Clone>(dst: &mut Option<T>, src: &Option<T>) {
@@ -112,8 +187,20 @@ fn outline(layer: usize, edge: [bool; 4]) -> [bool; 4] {
 }
 
 impl Props {
+    fn merge_margins(&mut self, margins: &Option<CellMargins>) {
+        if let Some(src) = margins {
+            let dst = self.margins.get_or_insert_with(CellMargins::default);
+            lay(&mut dst.top, &src.top);
+            lay(&mut dst.bottom, &src.bottom);
+            lay(&mut dst.left, &src.left);
+            lay(&mut dst.right, &src.right);
+        }
+    }
+
     /// Overlays `other`, taking its borders from `borders`.
     fn merge(&mut self, other: &Props, borders: &CellBorders) {
+        self.merge_margins(&other.margins);
+        self.para.merge(&other.para);
         lay(&mut self.shading, &other.shading);
         lay(&mut self.v_align, &other.v_align);
         lay_borders(&mut self.borders, borders);
@@ -125,7 +212,16 @@ impl Props {
     }
 
     fn finish(self) -> Option<Box<TableCellResolvedStyle>> {
+        let p = self.para;
         let style = TableCellResolvedStyle {
+            cell_margins: self.margins,
+            align: p.align,
+            spacing: Some(p.spacing).filter(|s| *s != ParagraphSpacing::default()),
+            indent: Some(p.indent).filter(|i| *i != ParagraphIndent::default()),
+            before_lines: p.before_lines,
+            after_lines: p.after_lines,
+            contextual_spacing: p.contextual_spacing,
+            snap_to_grid: p.snap_to_grid,
             shading: self.shading.flatten(),
             borders: Some(self.borders).filter(|b| *b != CellBorders::default()),
             v_align: self.v_align,
@@ -134,7 +230,6 @@ impl Props {
             color: self.color,
             font: self.font,
             font_size_half_pt: self.size,
-            ..TableCellResolvedStyle::default()
         };
         (style != TableCellResolvedStyle::default()).then(|| Box::new(style))
     }
@@ -211,7 +306,7 @@ fn cnf(e: &BytesStart) -> u16 {
 }
 
 #[derive(Clone, Default)]
-struct Style {
+pub(crate) struct Style {
     based_on: Option<String>,
     row_band: Option<usize>,
     col_band: Option<usize>,
@@ -238,6 +333,10 @@ impl Style {
         let props = &mut self.layers[layer];
         match path {
             ["basedOn"] => self.based_on = val,
+            ["tblPr", "tblCellMar", side] | ["tcPr", "tcMar", side] => {
+                parse_margin(&mut props.margins, side, e)
+            }
+            ["pPr", name] => props.para.read(name, e),
             ["tblPr", "tblStyleRowBandSize"] => self.row_band = val.and_then(|v| v.parse().ok()),
             ["tblPr", "tblStyleColBandSize"] => self.col_band = val.and_then(|v| v.parse().ok()),
             ["tblPr" | "tcPr", "shd"] => lay(&mut props.shading, &shading(e, theme)),
@@ -331,9 +430,11 @@ fn flatten(styles: &HashMap<String, Style>, id: &str) -> Style {
     flat
 }
 
-/// What the main part says per table and cell beyond what `BodyBlock`s carry.
+/// Direct properties in one story, keyed by the same paths as its blocks.
 #[derive(Default)]
 struct Scan {
+    formats: BTreeMap<String, TableFormat>,
+    paragraphs: HashMap<String, CellPara>,
     /// `tblLook` bits by table path
     look: HashMap<String, u16>,
     /// `cnfStyle` bits by cell path and by row path (`<table>/tr[N]`)
@@ -342,14 +443,16 @@ struct Scan {
     cleared: HashSet<String>,
 }
 
-fn scan(part: &str, xml: &str, theme: &Theme) -> Result<Scan, DocxError> {
+fn scan(part: &str, xml: &str, theme: &Theme, root: EditRoot) -> Result<Scan, DocxError> {
     let mut reader = xml_reader(xml);
-    let (mut out, mut tracker) = (Scan::default(), Tracker::default());
+    let (mut out, mut tracker) = (Scan::default(), root.tracker());
     let mut parents = Vec::<String>::new();
-    // open tables as (path, depth, rows so far, depth of the latest row); open cells as (path, depth)
-    let mut tables = Vec::<(String, usize, usize, usize)>::new();
+    // Open tables hold the path, depth, row count, latest row depth and direct grid.
+    let mut tables = Vec::<(String, usize, usize, usize, Grid)>::new();
+    let mut para = None;
     let mut cells = Vec::<(String, usize)>::new();
     loop {
+        let start = reader.buffer_position() as usize;
         let (ns, event) = next(&mut reader, part)?;
         let closed = match &event {
             Event::Start(e) | Event::Empty(e) => {
@@ -358,7 +461,8 @@ fn scan(part: &str, xml: &str, theme: &Theme) -> Result<Scan, DocxError> {
                 let mark = tracker.open(ns, local);
                 let depth = tracker.depth;
                 match mark {
-                    Mark::Table(path) => tables.push((path, depth, 0, 0)),
+                    Mark::Table(path) => tables.push((path, depth, 0, 0, Grid::default())),
+                    Mark::Para(path) if !cells.is_empty() => para = Some((path, depth)),
                     Mark::Row => {
                         if let Some(table) = tables.last_mut() {
                             (table.2, table.3) = (table.2 + 1, depth);
@@ -367,10 +471,24 @@ fn scan(part: &str, xml: &str, theme: &Theme) -> Result<Scan, DocxError> {
                     Mark::Cell(path) => cells.push((path, depth)),
                     _ => {}
                 }
+                let name = if ns == Ns::W { local } else { "" };
+                let active = tables.last_mut().filter(|t| t.1 < depth && para.is_none());
+                if let Some((_, base, _, _, grid)) = active {
+                    let at: Vec<_> = parents[*base..].iter().map(String::as_str).collect();
+                    grid.scan_grid(&at, name, e, start..reader.buffer_position() as usize);
+                }
                 let parent = parents.last().map_or("", String::as_str);
                 let (table, cell) = (tables.last(), cells.last());
                 match (parent, local) {
                     _ if ns != Ns::W => {}
+                    ("pPr", name) => {
+                        if let Some((path, _)) = para.as_ref().filter(|p| p.1 + 2 == depth) {
+                            out.paragraphs
+                                .entry(path.clone())
+                                .or_default()
+                                .read(name, e);
+                        }
+                    }
                     ("tblPr", "tblLook") => {
                         if let Some(t) = table.filter(|t| t.1 + 2 == depth) {
                             out.look.insert(t.0.clone(), look(e));
@@ -395,7 +513,7 @@ fn scan(part: &str, xml: &str, theme: &Theme) -> Result<Scan, DocxError> {
                     }
                     _ => {}
                 }
-                parents.push(if ns == Ns::W { local } else { "" }.to_string());
+                parents.push(name.to_string());
                 matches!(event, Event::Empty(_))
             }
             Event::End(_) => true,
@@ -405,7 +523,12 @@ fn scan(part: &str, xml: &str, theme: &Theme) -> Result<Scan, DocxError> {
         if closed {
             parents.pop();
             match tracker.close() {
-                Mark::TableEnd => drop(tables.pop()),
+                Mark::TableEnd => {
+                    if let Some((path, _, _, _, grid)) = tables.pop() {
+                        out.formats.insert(path, grid.format);
+                    }
+                }
+                Mark::ParaEnd => para = None,
                 Mark::CellEnd => drop(cells.pop()),
                 _ => {}
             }
@@ -442,6 +565,7 @@ fn auto_mask(look: u16, [r, rows]: [usize; 2], [c0, c1, cols]: [usize; 3], style
 }
 
 fn resolve_table(table: &mut TableData, styles: &HashMap<String, Style>, scan: &Scan) {
+    let format = &scan.formats[&table.path];
     let style = table.style.as_deref().map(|id| flatten(styles, id));
     let look = scan.look.get(&table.path).copied();
     let look = look.unwrap_or(DEFAULT_LOOK);
@@ -455,7 +579,7 @@ fn resolve_table(table: &mut TableData, styles: &HashMap<String, Style>, scan: &
     for (r, row) in table.rows.iter_mut().enumerate() {
         let row_cnf = scan.cnf.get(&format!("{}/tr[{}]", table.path, r + 1));
         let mut c0 = usize::from(row.grid_before);
-        for cell in &mut row.cells {
+        for (c, cell) in row.cells.iter_mut().enumerate() {
             let c1 = c0 + usize::from(cell.grid_span);
             let edge = [r == 0, r + 1 == rows, c0 == 0, c1 == cols];
             let mut props = Props::default();
@@ -471,6 +595,18 @@ fn resolve_table(table: &mut TableData, styles: &HashMap<String, Style>, scan: &
                 for layer in ORDER.into_iter().filter(|layer| mask & 1 << layer != 0) {
                     let cond = &style.layers[layer];
                     props.merge(cond, &place(&cond.borders, outline(layer, edge)));
+                }
+            }
+            props.merge_margins(&format.cell_margins);
+            props.merge_margins(&format.rows[r].cells[c].margins);
+            // Multiple paragraphs keep their own overrides, never a sibling's.
+            let mut paragraphs = cell.blocks.iter().filter_map(|b| match b {
+                BodyBlock::Paragraph(p) => Some(p),
+                BodyBlock::Table(_) => None,
+            });
+            if let (Some(p), None) = (paragraphs.next(), paragraphs.next()) {
+                if let Some(direct) = scan.paragraphs.get(&p.path) {
+                    props.para.merge(direct);
                 }
             }
             lay_borders(&mut props.borders, &place(&table_borders, edge));
@@ -503,10 +639,31 @@ pub(crate) fn resolve_table_styles(
     blocks: &mut [BodyBlock],
     theme: &Theme,
 ) -> Result<(), DocxError> {
-    let styles = match related_part(package, main_part, "/styles")? {
-        Some(part) => parse_styles(&part, &package.read_part_xml_utf8(&part)?, theme)?,
-        None => HashMap::new(),
-    };
-    resolve_blocks(blocks, &styles, &scan(main_part, main_xml, theme)?);
+    let styles = load_table_styles(package, main_part, theme)?;
+    resolve_part(main_part, main_xml, EditRoot::Body, blocks, theme, &styles)?;
     Ok(())
+}
+
+pub(crate) fn load_table_styles(
+    package: &OpcPackage,
+    main_part: &str,
+    theme: &Theme,
+) -> Result<HashMap<String, Style>, DocxError> {
+    match related_part(package, main_part, "/styles")? {
+        Some(part) => parse_styles(&part, &package.read_part_xml_utf8(&part)?, theme),
+        None => Ok(HashMap::new()),
+    }
+}
+
+pub(crate) fn resolve_part(
+    part: &str,
+    xml: &str,
+    root: EditRoot,
+    blocks: &mut [BodyBlock],
+    theme: &Theme,
+    styles: &HashMap<String, Style>,
+) -> Result<BTreeMap<String, TableFormat>, DocxError> {
+    let scan = scan(part, xml, theme, root)?;
+    resolve_blocks(blocks, styles, &scan);
+    Ok(scan.formats)
 }
