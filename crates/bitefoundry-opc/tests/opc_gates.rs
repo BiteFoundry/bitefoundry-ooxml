@@ -5,7 +5,7 @@
 use bitefoundry_opc::{
     parse_relationships, reject_doctype, rels_path_for, remove_content_type_override,
     remove_relationship_by_target, resolve_rel_target, xml_escape_text, OpcConfig, OpcError,
-    OpcPackage, PackagePatch, DEFAULT_MAX_UNPACKED_BYTES,
+    OpcPackage, PackagePatch, DEFAULT_MAX_COMPRESSED_BYTES, DEFAULT_MAX_UNPACKED_BYTES,
 };
 use std::fs;
 use std::io::{Cursor, Read, Write};
@@ -387,6 +387,57 @@ fn unsafe_entry_paths_are_refused() {
 }
 
 #[test]
+fn compressed_budget_rejects_oversized_file_with_path() {
+    let path = fixture("budget_kr.xlsx");
+    let cfg = OpcConfig {
+        max_compressed_bytes: fs::metadata(&path).unwrap().len() - 1,
+        ..OpcConfig::default()
+    };
+    let err = open_err(OpcPackage::open_with_config(&path, cfg));
+    assert!(
+        matches!(&err, OpcError::CompressedBudgetExceeded { path: Some(p), limit }
+            if p == &path && *limit == cfg.max_compressed_bytes),
+        "{err}"
+    );
+}
+
+#[test]
+fn compressed_budget_rejects_oversized_bytes_before_zip_parsing() {
+    let cfg = OpcConfig {
+        max_compressed_bytes: 3,
+        ..OpcConfig::default()
+    };
+    let err = open_err(OpcPackage::from_bytes(vec![0; 4], cfg));
+    assert!(
+        matches!(
+            err,
+            OpcError::CompressedBudgetExceeded {
+                path: None,
+                limit: 3
+            }
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn compressed_budget_accepts_exact_limit_on_disk_and_in_memory() {
+    assert_eq!(DEFAULT_MAX_COMPRESSED_BYTES, 512 * 1024 * 1024);
+    assert_eq!(
+        OpcConfig::default().max_compressed_bytes,
+        DEFAULT_MAX_COMPRESSED_BYTES
+    );
+    let path = fixture("budget_kr.xlsx");
+    let bytes = fs::read(&path).unwrap();
+    let cfg = OpcConfig {
+        max_compressed_bytes: bytes.len() as u64,
+        ..OpcConfig::default()
+    };
+    OpcPackage::open_with_config(&path, cfg).unwrap();
+    OpcPackage::from_bytes(bytes, cfg).unwrap();
+}
+
+#[test]
 fn zip_bomb_is_refused_while_streaming() {
     let path = scratch("bomb").join("bomb.xlsx");
     let mut writer = ZipWriter::new(fs::File::create(&path).unwrap());
@@ -421,6 +472,7 @@ fn zip_bomb_is_refused_while_streaming() {
     // The budget is shared by all entries: no single part of this workbook reaches 4 KiB.
     let small = OpcConfig {
         max_unpacked_bytes: 4096,
+        ..OpcConfig::default()
     };
     let err = open_err(OpcPackage::open_with_config(
         fixture("budget_kr.xlsx"),

@@ -43,6 +43,10 @@ use zip::{ZipArchive, ZipWriter};
 /// Default total number of bytes all entries of one package may inflate to (512 MiB).
 pub const DEFAULT_MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Default maximum compressed package size accepted by [`OpcPackage::open_with_config`] and
+/// [`OpcPackage::from_bytes`] (512 MiB).
+pub const DEFAULT_MAX_COMPRESSED_BYTES: u64 = DEFAULT_MAX_UNPACKED_BYTES;
+
 const SIGNATURE_PREFIX: &str = "_xmlsignatures/";
 const SIGNATURE_ORIGIN_SUFFIX: &str = "/digital-signature/origin";
 const SIGNATURE_SIG_SUFFIX: &str = "/digital-signature/signature";
@@ -63,12 +67,15 @@ pub fn strip_utf8_bom(bytes: &[u8]) -> (&[u8], usize) {
 pub struct OpcConfig {
     /// Total bytes all entries may inflate to. Counted while streaming; nothing is buffered.
     pub max_unpacked_bytes: u64,
+    /// Maximum compressed archive size read from disk or accepted in memory.
+    pub max_compressed_bytes: u64,
 }
 
 impl Default for OpcConfig {
     fn default() -> Self {
         Self {
             max_unpacked_bytes: DEFAULT_MAX_UNPACKED_BYTES,
+            max_compressed_bytes: DEFAULT_MAX_COMPRESSED_BYTES,
         }
     }
 }
@@ -87,6 +94,8 @@ pub enum OpcError {
     UnsafeEntryPath(String),
     /// Two entries name the same part (OPC compares part names case-insensitively).
     DuplicatePart(String),
+    /// The compressed archive exceeds `limit` bytes. In-memory input has no path.
+    CompressedBudgetExceeded { path: Option<PathBuf>, limit: u64 },
     /// The package inflates to more than `limit` bytes; `entry` is where the budget ran out.
     UnpackedBudgetExceeded { entry: String, limit: u64 },
     /// The package is digitally signed; any edit would invalidate the signature.
@@ -115,6 +124,12 @@ impl fmt::Display for OpcError {
             Self::Zip(e) => write!(f, "invalid ZIP package: {e}"),
             Self::UnsafeEntryPath(name) => write!(f, "unsafe entry path {name:?}"),
             Self::DuplicatePart(name) => write!(f, "duplicate part: {name}"),
+            Self::CompressedBudgetExceeded { path, limit } => {
+                if let Some(path) = path {
+                    write!(f, "{}: ", path.display())?;
+                }
+                write!(f, "compressed package exceeds the {limit}-byte budget")
+            }
             Self::UnpackedBudgetExceeded { entry, limit } => {
                 write!(
                     f,
@@ -169,13 +184,36 @@ impl OpcPackage {
     /// Opens and checks the package at `path`.
     pub fn open_with_config(path: impl AsRef<Path>, cfg: OpcConfig) -> Result<Self, OpcError> {
         let path = path.as_ref();
-        let bytes = fs::read(path).map_err(|e| io_error(path, e))?;
+        let file = File::open(path).map_err(|e| io_error(path, e))?;
+        let limit = cfg.max_compressed_bytes;
+        let too_large = || OpcError::CompressedBudgetExceeded {
+            path: Some(path.to_path_buf()),
+            limit,
+        };
+        if file.metadata().map_err(|e| io_error(path, e))?.len() > limit {
+            return Err(too_large());
+        }
+
+        // The file can grow after the metadata check. One extra byte detects overflow.
+        let mut bytes = Vec::new();
+        file.take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| io_error(path, e))?;
+        if bytes.len() as u64 > limit {
+            return Err(too_large());
+        }
         Self::from_bytes(bytes, cfg)
     }
 
     /// Checks every entry: a safe name, no duplicate part, and the total inflated size streamed
     /// through `cfg.max_unpacked_bytes` (reading each entry to its end also verifies its CRC32).
     pub fn from_bytes(bytes: Vec<u8>, cfg: OpcConfig) -> Result<Self, OpcError> {
+        if bytes.len() as u64 > cfg.max_compressed_bytes {
+            return Err(OpcError::CompressedBudgetExceeded {
+                path: None,
+                limit: cfg.max_compressed_bytes,
+            });
+        }
         let bytes = Arc::<[u8]>::from(bytes);
         let mut zip = ZipArchive::new(Cursor::new(Arc::clone(&bytes)))?;
         if zip.has_duplicate_names() {
