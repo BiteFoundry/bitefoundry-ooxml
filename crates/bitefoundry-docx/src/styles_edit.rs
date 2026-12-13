@@ -11,9 +11,9 @@ use crate::edit::{
 };
 use crate::page_setup::{children, on, with_attrs, Kid};
 use crate::reader::{parse_styles, xml_err, RunProps};
-use crate::types::{DocEdit, DocxError};
+use crate::types::{DocEdit, DocxError, StyleRunPatch};
 use bitefoundry_opc::{resolve_rel_target, strip_utf8_bom};
-use quick_xml::escape::escape;
+use quick_xml::escape::{escape, unescape};
 
 const STYLES_CT: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml";
 const EMPTY_STYLES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"></w:styles>"#;
@@ -372,6 +372,118 @@ pub(crate) fn upsert_style(batch: &mut Batch<'_>, edit: &DocEdit) -> Result<(), 
         staged.xml = append_style(&staged.xml, &staged.part, &style)?;
     }
     commit(batch, staged)
+}
+
+fn style_run<'a>(
+    xml: &'a str,
+    part: &str,
+    id: &str,
+    character: bool,
+) -> Result<(Kid, Option<&'a str>), DocxError> {
+    let kind = if character { "character" } else { "paragraph" };
+    let style = children(xml, part)?.into_iter().find(|k| {
+        k.name == "style"
+            && k.attr("type").unwrap_or("paragraph") == kind
+            && k.attr("styleId").and_then(|s| unescape(s).ok()).as_deref() == Some(id)
+    });
+    let Some(style) = style else {
+        return invalid(format!("{kind} style {id:?} not found"));
+    };
+    let raw = &xml[style.range.clone()];
+    let rpr = children(raw, part)?.into_iter().find(|k| k.name == "rPr");
+    Ok((style, rpr.map(|k| &raw[k.range])))
+}
+
+pub(crate) fn own_run_props(
+    xml: &str,
+    part: &str,
+    id: &str,
+    character: bool,
+) -> Result<StyleRunPatch, DocxError> {
+    let (_, rpr) = style_run(xml, part, id, character)?;
+    let kids = children(rpr.unwrap_or_default(), part)?;
+    let child = |name: &str| kids.iter().find(|k| k.name == name);
+    let flag = |name| child(name).map(|k| on(k.attr("val")) && k.attr("val") != Some("none"));
+    let value = |name| child(name)?.attr("val");
+    let font = |attr| Some(unescape(child("rFonts")?.attr(attr)?).ok()?.into_owned());
+    Ok(StyleRunPatch {
+        bold: flag("b"),
+        italic: flag("i"),
+        underline: flag("u"),
+        strikethrough: flag("strike"),
+        font: font("ascii").or_else(|| font("hAnsi")),
+        east_asia_font: font("eastAsia"),
+        font_size_half_pt: value("sz").and_then(|v| v.parse().ok()),
+        color: value("color").map(str::to_owned),
+        highlight: value("highlight").map(str::to_owned),
+    })
+}
+
+pub(crate) fn patch_style_run(
+    batch: &mut Batch<'_>,
+    id: &str,
+    character: bool,
+    props: &StyleRunPatch,
+) -> Result<(), DocxError> {
+    let mut staged = editable_styles(batch)?;
+    let (style, rpr) = style_run(&staged.xml, &staged.part, id, character)?;
+    let raw = &staged.xml[style.range.clone()];
+    let rpr = patch_rpr(rpr, &staged.part, props)?;
+    let updated = splice_props_container(Some(raw), "w:style", STYLE_ORDER, &[("rPr", rpr)]);
+    staged.xml.replace_range(style.range, &updated);
+    commit(batch, staged)
+}
+
+fn patch_rpr(raw: Option<&str>, part: &str, p: &StyleRunPatch) -> Result<String, DocxError> {
+    let kids = children(raw.unwrap_or_default(), part)?;
+    let old = |name: &str| kids.iter().find(|k| k.name == name);
+    let mut sets = Vec::new();
+    let mut fonts = Vec::new();
+    for (key, theme, face) in [
+        ("ascii", "asciiTheme", &p.font),
+        ("hAnsi", "hAnsiTheme", &p.font),
+        ("eastAsia", "eastAsiaTheme", &p.east_asia_font),
+    ] {
+        if let Some(face) = face {
+            let value = escape(face.as_str()).into_owned();
+            fonts.extend([(key, Some(value)), (theme, None)]);
+        }
+    }
+    if !fonts.is_empty() {
+        sets.push(("rFonts", with_attrs("rFonts", old("rFonts"), fonts)));
+    }
+    let mut set = |name, value: &str| {
+        let mut attrs = vec![("val", Some(escape(value).into_owned()))];
+        if name == "color" {
+            attrs.extend(["themeColor", "themeTint", "themeShade"].map(|key| (key, None)));
+        }
+        sets.push((name, with_attrs(name, old(name), attrs)));
+    };
+    if let Some(c) = p.color.as_deref().and_then(crate::reader::hex_color) {
+        set("color", &c);
+    }
+    if let Some(size) = p.font_size_half_pt.map(|n| n.to_string()) {
+        set("sz", &size);
+        set("szCs", &size);
+    }
+    if let Some(mark) = &p.highlight {
+        set("highlight", mark);
+    }
+    if let Some(on) = p.underline {
+        set("u", if on { "single" } else { "none" });
+    }
+    for (name, flag) in [("b", p.bold), ("i", p.italic), ("strike", p.strikethrough)] {
+        if let Some(on) = flag {
+            let attrs = vec![("val", (!on).then(|| "0".to_string()))];
+            let xml = with_attrs(name, old(name), attrs);
+            sets.push(if xml.is_empty() {
+                crate::edit::on_off(name, on)
+            } else {
+                (name, xml)
+            });
+        }
+    }
+    Ok(splice_props_container(raw, "w:rPr", RPR_ORDER, &sets))
 }
 
 pub(crate) fn set_doc_defaults(batch: &mut Batch<'_>, edit: &DocEdit) -> Result<(), DocxError> {

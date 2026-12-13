@@ -2215,6 +2215,58 @@ pub struct StyledRunInput {
     pub east_asia_font: Option<String>,
 }
 
+/// Direct run formatting of a style. In [`DocEdit::PatchStyleRun`], `None` keeps
+/// the existing setting or inheritance and `Some(false)` writes an explicit off.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct StyleRunPatch {
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub bold: Option<bool>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub italic: Option<bool>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub underline: Option<bool>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub strikethrough: Option<bool>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub font: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub east_asia_font: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub font_size_half_pt: Option<u16>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub color: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub highlight: Option<String>,
+}
+
 /// Paragraph formatting of a style, for [`DocEdit::UpsertStyle`]; a `None` field is left as the
 /// style has it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -3077,6 +3129,13 @@ pub enum DocEdit {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         run_props: Option<Box<StyledRunInput>>,
+    },
+    /// Updates only the supplied run properties of an existing paragraph or character style.
+    PatchStyleRun {
+        style_id: String,
+        #[cfg_attr(feature = "serde", serde(default))]
+        is_character: bool,
+        props: Box<StyleRunPatch>,
     },
     /// Sets document defaults (`<w:docDefaults>`, the first child of the styles part): what is
     /// `None` stays as it is. `font` names the Latin font and `east_asia_font` the East Asian

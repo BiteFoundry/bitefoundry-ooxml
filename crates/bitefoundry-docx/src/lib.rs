@@ -65,10 +65,10 @@ pub use types::{
     ParagraphIndent, ParagraphMarkStyle, ParagraphSpacing, PropChange, ProtectionKind,
     RevisionItem, RevisionKind, RowFormat, RowHeight, RowHeightRule, SdtControl, SdtInsertKind,
     SdtKind, SdtLock, SdtOption, SdtValue, SectionBreakType, SectionColumns, SectionSetup,
-    StoryRoot, StoryTarget, StyleParaProps, StyleSummary, StyledRunInput, SymbolItem, TabAlign,
-    TabLeader, TabStop, TableCellData, TableCellResolvedStyle, TableCellStep, TableData,
-    TableFormat, TableLook, TableRowData, TableWidth, TextDirection, TextboxBranch, TextboxItem,
-    VMerge, VertAlign, WatermarkAction, WatermarkSpec, WrapSide,
+    StoryRoot, StoryTarget, StyleParaProps, StyleRunPatch, StyleSummary, StyledRunInput,
+    SymbolItem, TabAlign, TabLeader, TabStop, TableCellData, TableCellResolvedStyle, TableCellStep,
+    TableData, TableFormat, TableLook, TableRowData, TableWidth, TextDirection, TextboxBranch,
+    TextboxItem, VMerge, VertAlign, WatermarkAction, WatermarkSpec, WrapSide,
 };
 
 use bitefoundry_opc::OpcPackage;
@@ -245,6 +245,13 @@ impl DocxDocument {
     /// look of a run of that style in a paragraph of the default style.
     pub fn char_styles(&self) -> &[StyleSummary] {
         &self.char_styles
+    }
+
+    /// Direct run properties only. An existing style with no settings returns an empty patch.
+    pub fn style_own_run_props(&self, style_id: &str, is_character: bool) -> Option<StyleRunPatch> {
+        let part = reader::related_part(&self.package, &self.main_part, "/styles").ok()??;
+        let xml = self.package.read_part_xml_utf8(&part).ok()?;
+        styles_edit::own_run_props(&xml, &part, style_id, is_character).ok()
     }
 
     /// The fonts, size, color, paragraph spacing and alignment `<w:docDefaults>` sets.

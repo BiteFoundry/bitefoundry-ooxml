@@ -189,6 +189,7 @@ fn classify(edit: &DocEdit) -> (Access, bool) {
         | DocEdit::SetPageSetup { .. }
         | DocEdit::SetSectionColumns { .. }
         | DocEdit::UpsertStyle { .. }
+        | DocEdit::PatchStyleRun { .. }
         | DocEdit::SetDocDefaults { .. } => (Other, true),
         DocEdit::SetParagraph {
             runs,

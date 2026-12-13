@@ -205,6 +205,7 @@ fn is_story_edit_allowed(edit: &DocEdit) -> bool {
         | DocEdit::InsertToc { .. }
         | DocEdit::InsertSdt { .. }
         | DocEdit::UpsertStyle { .. }
+        | DocEdit::PatchStyleRun { .. }
         | DocEdit::SetDocDefaults { .. } => false,
     }
 }
@@ -528,6 +529,16 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
                 return invalid("the run properties of a style name no character style".into());
             }
             return run_props.as_ref().map_or(Ok(()), |r| check_run(r));
+        }
+        DocEdit::PatchStyleRun { props, .. } => {
+            return check_run(&StyledRunInput {
+                font: props.font.clone(),
+                east_asia_font: props.east_asia_font.clone(),
+                font_size_half_pt: props.font_size_half_pt,
+                color: props.color.clone(),
+                highlight: props.highlight.clone(),
+                ..StyledRunInput::default()
+            });
         }
         DocEdit::SetDocDefaults {
             font,
@@ -2665,6 +2676,14 @@ impl Batch<'_> {
             }
             DocEdit::UpsertStyle { .. } => {
                 crate::styles_edit::upsert_style(self, edit)?;
+                Ok(xml.to_string())
+            }
+            DocEdit::PatchStyleRun {
+                style_id,
+                is_character,
+                props,
+            } => {
+                crate::styles_edit::patch_style_run(self, style_id, *is_character, props)?;
                 Ok(xml.to_string())
             }
             DocEdit::SetDocDefaults { .. } => {
