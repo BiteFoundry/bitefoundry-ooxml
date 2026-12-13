@@ -373,8 +373,16 @@ fn floating_anchors_report_position_size_and_wrap() {
         anchor(r#"behindDoc="0""#, &offset(1), &offset(2), &wrap)
     };
     let tight = anchor(r#"behindDoc="0""#, &offset(1), &offset(2), TIGHT);
+    let through = anchor(
+        r#"behindDoc="0""#,
+        &offset(1),
+        &offset(2),
+        &TIGHT
+            .replace("wrapTight", "wrapThrough")
+            .replace("bothSides", "largest"),
+    );
     let body = format!(
-        "{}<w:p><w:r><w:t>beside</w:t></w:r>{behind}{aligned}</w:p><w:tbl><w:tr><w:tc><w:p>{}{}{}{}{tight}</w:p></w:tc></w:tr></w:tbl>",
+        "{}<w:p><w:r><w:t>beside</w:t></w:r>{behind}{aligned}</w:p><w:tbl><w:tr><w:tc><w:p>{}{}{}{}{tight}{through}</w:p></w:tc></w:tr></w:tbl>",
         para("first"),
         square("left"),
         square("right"),
@@ -383,7 +391,7 @@ fn floating_anchors_report_position_size_and_wrap() {
     );
     let doc = doc(&body);
     let anchors = doc.floating_anchors();
-    assert_eq!(anchors.len(), 7);
+    assert_eq!(anchors.len(), 8);
 
     let a = &anchors[0];
     assert_eq!(
@@ -434,7 +442,15 @@ fn floating_anchors_report_position_size_and_wrap() {
     }
     assert_eq!(
         anchors[6].wrap,
-        FloatingWrap::Other("wrapTight".to_string())
+        FloatingWrap::Tight {
+            side: WrapSide::BothSides
+        }
+    );
+    assert_eq!(
+        anchors[7].wrap,
+        FloatingWrap::Through {
+            side: WrapSide::Largest
+        }
     );
     // the body reader still sees these drawings as the pictures they are, and no extra text
     assert_eq!(body_text(&doc), ["first", "beside"]);
@@ -446,6 +462,7 @@ fn floating_anchors_report_position_size_and_wrap() {
     };
     let bytes = try_apply(&doc, set_columns(None, two)).unwrap();
     assert!(main_xml(&bytes).contains(&tight));
+    assert!(main_xml(&bytes).contains(&through));
     assert_eq!(open(bytes).floating_anchors(), anchors);
 }
 
