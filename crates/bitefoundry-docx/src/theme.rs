@@ -223,6 +223,19 @@ impl Theme {
         self.color(&attr(e, name)?, byte(tint), byte(shade))
     }
 
+    /// With no East Asian language hint, defer script selection to the run text.
+    pub(crate) fn hangul_font(&self, name: &str) -> Option<String> {
+        let scheme = match name {
+            "majorEastAsia" => &self.major,
+            "minorEastAsia" => &self.minor,
+            _ => return None,
+        };
+        if self.ea_lang.as_deref().is_some_and(|lang| !lang.is_empty()) || scheme.ea.is_some() {
+            return None;
+        }
+        scheme.scripts.get("Hang").cloned()
+    }
+
     /// The typeface of an `ST_Theme` font `name` (`minorHAnsi`, `majorEastAsia`, `minorBidi`, ...).
     /// An empty `<a:ea>` / `<a:cs>` falls back to the `<a:font>` of the `w:themeFontLang` script.
     pub(crate) fn font(&self, name: &str) -> Option<String> {

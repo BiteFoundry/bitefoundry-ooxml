@@ -387,6 +387,12 @@ pub struct ListMarker {
     pub ilvl: u8,
     pub marker: String,
     pub ordered: bool,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub left_twips: Option<i32>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub hanging_twips: Option<i32>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub first_line_twips: Option<i32>,
 }
 
 /// Specification for assigning or continuing a list on a paragraph via [`DocEdit::SetParagraphList`].
@@ -500,6 +506,8 @@ pub enum TextDirection {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CellFormat {
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub width: Option<TableWidth>,
     pub margins: Option<CellMargins>,
     pub text_direction: Option<TextDirection>,
     pub no_wrap: bool,
@@ -603,6 +611,11 @@ impl<T> PropChange<T> {
     pub fn is_keep(&self) -> bool {
         matches!(self, PropChange::Keep)
     }
+}
+
+#[cfg(feature = "serde")]
+fn is_none<T>(value: &Option<T>) -> bool {
+    value.is_none()
 }
 
 #[cfg(feature = "serde")]
@@ -913,6 +926,16 @@ pub enum InlineSegment {
         #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
         date: Option<String>,
         text: String,
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+        font: Option<String>,
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+        east_asia_font: Option<String>,
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+        font_size_half_pt: Option<u16>,
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+        bold: bool,
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+        italic: bool,
     },
     Deleted {
         id: String,
@@ -1124,6 +1147,12 @@ pub struct HeaderFooterRef {
     pub rel_id: String,
     pub part_path: String,
     pub blocks: Vec<BodyBlock>,
+    /// Formats keyed by table path within this part.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")
+    )]
+    pub table_formats: std::collections::BTreeMap<String, TableFormat>,
 }
 
 /// Mutation to apply to a section's header or footer slot.
@@ -1152,10 +1181,26 @@ pub enum HeaderFooterAction {
     Inherit,
 }
 
+/// Section line grid, with pitch in twips.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DocGrid {
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub grid_type: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub line_pitch: Option<i32>,
+}
+
 /// Parsed `<w:sectPr>` page geometry, numbering, and header/footer references for one section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SectionSetup {
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub doc_grid: Option<DocGrid>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+    pub split_pg_break_and_para_mark: bool,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+    pub adjust_line_height_in_table: bool,
     #[cfg_attr(feature = "serde", serde(default))]
     pub break_type: SectionBreakType,
     pub width_twips: u32,
@@ -1219,6 +1264,9 @@ impl Default for SectionSetup {
     fn default() -> Self {
         Self {
             break_type: SectionBreakType::NextPage,
+            doc_grid: None,
+            split_pg_break_and_para_mark: false,
+            adjust_line_height_in_table: false,
             width_twips: 11906,
             height_twips: 16838,
             landscape: false,
@@ -1669,6 +1717,22 @@ pub struct NoteItem {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TableCellResolvedStyle {
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub cell_margins: Option<CellMargins>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub align: Option<ParagraphAlign>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub spacing: Option<ParagraphSpacing>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub indent: Option<ParagraphIndent>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub before_lines: Option<i32>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub after_lines: Option<i32>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub contextual_spacing: Option<bool>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub snap_to_grid: Option<bool>,
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Option::is_none")
@@ -1711,10 +1775,40 @@ pub struct TableCellResolvedStyle {
     pub font_size_half_pt: Option<u16>,
 }
 
+/// Resolved formatting of the paragraph mark, independent of text runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ParagraphMarkStyle {
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub font: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub east_asia_font: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub size_half_pt: Option<u16>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+    pub bold: bool,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+    pub italic: bool,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub color: Option<String>,
+}
+
 /// Parsed paragraph with current visible text and inline attribution segments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ParagraphData {
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub para_mark_style: Option<Box<ParagraphMarkStyle>>,
+    /// Space before the paragraph in hundredths of a line.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub before_lines: Option<i32>,
+    /// Space after the paragraph in hundredths of a line.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub after_lines: Option<i32>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub contextual_spacing: Option<bool>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
+    pub snap_to_grid: Option<bool>,
     pub path: String,
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub style: Option<String>,
@@ -1878,6 +1972,13 @@ pub struct TableData {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(tag = "kind", rename_all = "snake_case"))]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::large_enum_variant,
+        reason = "Keep the public paragraph payload by value"
+    )
+)]
 pub enum BodyBlock {
     Paragraph(ParagraphData),
     Table(TableData),
@@ -1887,6 +1988,13 @@ pub enum BodyBlock {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(tag = "kind", rename_all = "snake_case"))]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::large_enum_variant,
+        reason = "Keep the public paragraph payload by value"
+    )
+)]
 pub enum GetContent {
     Body { blocks: Vec<BodyBlock> },
     Paragraph(ParagraphData),

@@ -134,6 +134,7 @@ impl Props {
             color: self.color,
             font: self.font,
             font_size_half_pt: self.size,
+            ..TableCellResolvedStyle::default()
         };
         (style != TableCellResolvedStyle::default()).then(|| Box::new(style))
     }

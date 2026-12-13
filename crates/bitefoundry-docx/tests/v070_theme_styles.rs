@@ -236,15 +236,17 @@ fn relocated_theme_gives_latin_and_korean_runs_their_own_faces() {
             pair("Hello", "Calibri"),
             // <a:ea typeface=""/> falls back to the Hang font of the w:themeFontLang language
             pair("안녕", "맑은 고딕"),
-            // a run that mixes both is shown in the East Asian face; the Latin runs next to it
-            // keep theirs
-            pair("Hello 안녕", "맑은 고딕"),
+            pair("Hello 안녕", "Calibri"),
             pair("bye", "Calibri"),
         ]
     );
     assert_eq!(
         fonts("/body/p[2]"),
         [pair("Title", "Cambria"), pair("제목", "바탕")]
+    );
+    let mixed = &para(&doc, "/body/p[1]").segments[2];
+    assert!(
+        matches!(mixed, InlineSegment::Text { east_asia_font: Some(face), .. } if face == "맑은 고딕")
     );
     // the paragraph style's theme colour reaches its runs
     assert_eq!(colors(&doc, "/body/p[2]"), hex(&["366091", "366091"]));
