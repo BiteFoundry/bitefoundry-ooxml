@@ -163,6 +163,357 @@ fn payload(kind: ChartKind, n: u8) -> ChartEditPayload {
         ..Default::default()
     }
 }
+const CHART_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+
+fn chart_kind(kind: ChartKind) -> ChartEditPayload {
+    ChartEditPayload {
+        kind: Some(kind),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn chart_sparse_budget_and_leaf_labels() -> Result<()> {
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    let path = "ppt/charts/chart1.xml";
+    let plot = |content: &str| {
+        format!(
+            r#"<chartSpace xmlns="{CHART_NS}"><chart><plotArea>{content}</plotArea></chart></chartSpace>"#
+        )
+    };
+    for content in [
+        r#"<barChart><ser><val><numLit><ptCount val="1048576"/></numLit></val></ser></barChart>"#,
+        r#"<barChart><ser><cat><strLit><pt idx="65536"><v>x</v></pt></strLit></cat></ser></barChart>"#,
+        r#"<barChart><ser><val><numLit><pt idx="18446744073709551616"/></numLit></val></ser></barChart>"#,
+        r#"<barChart><ser><val><numLit><ptCount val="32768"/></numLit></val></ser><ser><val><numLit><pt idx="32768"/></numLit></val></ser></barChart>"#,
+        r#"<barChart><ser><cat><strLit><ptCount val="65536"/></strLit></cat></ser></barChart><lineChart><ser><val><numLit><pt idx="0"/></numLit></val></ser></lineChart>"#,
+    ] {
+        w.stage(path, plot(content));
+        assert!(
+            matches!(
+                parse_chart(&w, path, 2, "rId1"),
+                Err(PptxError::InvalidPptx(_))
+            ),
+            "{content}"
+        );
+    }
+    w.stage(
+        path,
+        plot(
+            r#"<barChart><ser><cat><multiLvlStrRef><f>S!A1:B3</f><multiLvlStrCache>
+        <ptCount val="3"/><lvl><pt idx="0"><v>Jan</v></pt><pt idx="2"><v>Mar</v></pt></lvl>
+        <lvl><pt idx="0"><v>Q1</v></pt></lvl></multiLvlStrCache></multiLvlStrRef></cat>
+        <val><numLit><ptCount val="65533"/><pt idx="65532"><v>7</v></pt></numLit></val>
+        </ser></barChart>"#,
+        ),
+    );
+    let c = parse_chart(&w, path, 2, "rId1")?;
+    assert_eq!(c.series[0].categories, ["Jan", "", "Mar"]);
+    assert_eq!(c.series[0].values.len(), 65533);
+    assert_eq!(c.series[0].values[65532], Some(7.));
+    Ok(())
+}
+
+#[test]
+fn chart_default_namespace_conversion_changes_only_element_names() -> Result<()> {
+    use ChartKind::*;
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    let id = Some(upsert_chart(&mut w, S, None, None, &chart_kind(Col))?);
+    let path = target(&w, S, REL_CHART);
+    w.stage(&path,format!(r#"<chartSpace xmlns="{CHART_NS}"><chart><plotArea>
+        <barChart xmlns:z="urn:test" z:keep="1"><barDir val="col"/><ser><idx val="0"/><order val="0"/>
+        <invertIfNegative val="1"/><trendline/><errBars/>
+        <cat><strRef><f>strRef!$A$1:$A$3</f><strCache><ptCount val="3"/><pt idx="0"><v>2</v></pt></strCache></strRef></cat>
+        <val z:key="val"><numRef><f>val!$B$1:$B$3</f><numCache><ptCount val="3"/><pt idx="2"><v>5</v></pt></numCache></numRef></val>
+        <extLst><z:val>strCache</z:val></extLst></ser><extLst><z:keep/></extLst></barChart>
+        </plotArea></chart></chartSpace>"#));
+    upsert_chart(&mut w, S, id, None, &chart_kind(Scatter))?;
+    let xml = w.read_utf8(&path)?;
+    assert_eq!(xml.matches(r#"<ptCount val="3"/>"#).count(), 2);
+    assert!(xml.contains(r#"<yVal z:key="val"><numRef><f>val!$B$1:$B$3</f>"#));
+    assert!(xml.contains("<xVal><numRef><f>strRef!$A$1:$A$3</f><numCache>"));
+    assert!(xml.contains("<z:val>strCache</z:val>"));
+    assert!(xml.contains("<extLst><z:keep/></extLst>"));
+    assert!(!xml.contains("invertIfNegative"));
+    let scatter = read_charts(&w, S)?.remove(0);
+    assert_eq!(scatter.series[0].x_values, [Some(2.), None, None]);
+    assert_eq!(scatter.series[0].values, [None, None, Some(5.)]);
+    add_xml(&mut w, &path, "</ser>", "<smooth/>");
+    upsert_chart(&mut w, S, id, None, &chart_kind(Pie))?;
+    let xml = w.read_utf8(&path)?;
+    for tag in [
+        "smooth",
+        "trendline",
+        "errBars",
+        "axId",
+        "valAx",
+        "xVal",
+        "yVal",
+    ] {
+        assert!(!xml.contains(tag), "{tag}");
+    }
+    add_xml(&mut w, &path, "</ser>", "<explosion/>");
+    upsert_chart(&mut w, S, id, None, &chart_kind(Area))?;
+    assert!(!w.read_utf8(&path)?.contains("explosion"));
+    let d = reopen(&d, w)?;
+    let a = read_charts(&WorkingParts::new(d.package()), S)?.remove(0);
+    assert_eq!(a.series[0].categories, ["2", "", ""]);
+    assert_eq!(a.series[0].values, scatter.series[0].values);
+    Ok(())
+}
+
+#[test]
+fn chart_combo_keeps_shared_and_secondary_axes() -> Result<()> {
+    use ChartKind::*;
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    let id = Some(upsert_chart(&mut w, S, None, None, &chart_kind(Col))?);
+    let path = target(&w, S, REL_CHART);
+    let shared = r#"<ch:lineChart><ch:axId val="1"/><ch:axId val="2"/></ch:lineChart>"#;
+    let secondary = r#"<ch:lineChart><ch:axId val="3"/><ch:axId val="4"/></ch:lineChart>"#;
+    let primary_axes = r#"<ch:catAx><ch:axId val="1"/><ch:axPos val="b"/><ch:crossAx val="2"/></ch:catAx><ch:valAx><ch:axId val="2"/><ch:axPos val="l"/><ch:crossAx val="1"/></ch:valAx>"#;
+    let secondary_axes = r#"<ch:dateAx><ch:axId val="3"/><ch:axPos val="t"/><ch:crossAx val="4"/></ch:dateAx><ch:valAx><ch:axId val="4"/><ch:axPos val="r"/><ch:crossAx val="3"/></ch:valAx>"#;
+    let fixture = |line: &str| {
+        format!(
+            r#"<ch:chartSpace xmlns:ch="{CHART_NS}" xmlns:c="urn:wrong" xmlns:a="urn:wrong"><ch:chart><ch:plotArea>
+        <ch:barChart><ch:barDir val="col"/><ch:axId val="1"/><ch:axId val="2"/></ch:barChart>
+        {line}{secondary}{primary_axes}{secondary_axes}<ch:extLst/></ch:plotArea></ch:chart></ch:chartSpace>"#
+        )
+    };
+    w.stage(&path, fixture(shared));
+    upsert_chart(&mut w, S, id, None, &chart_kind(Area))?;
+    let xml = w.read_utf8(&path)?;
+    let root = parse(&xml)?;
+    assert_eq!(root.namespaces["c"], CHART_NS);
+    assert_eq!(root.namespaces["a"], NS_DML);
+    assert!(xml.contains(r#"<c:axId val="1"/><c:axId val="2"/></ch:areaChart>"#));
+    assert!(!xml.contains("<c:valAx>"));
+    upsert_chart(&mut w, S, id, None, &chart_kind(Scatter))?;
+    let xml = w.read_utf8(&path)?;
+    for raw in [shared, secondary, primary_axes, secondary_axes] {
+        assert!(xml.contains(raw), "{raw}");
+    }
+    assert!(xml.contains(r#"<c:axId val="5"/><c:axId val="6"/></ch:scatterChart>"#));
+    assert_eq!(xml.matches("<c:valAx>").count(), 2);
+    assert!(xml.contains(r#"<c:crossAx val="5"/>"#));
+    assert!(xml.contains(r#"<c:crossAx val="6"/>"#));
+    assert!(xml.rfind("</ch:lineChart>").unwrap() < xml.find("<c:valAx>").unwrap());
+    upsert_chart(&mut w, S, id, None, &chart_kind(Pie))?;
+    let xml = w.read_utf8(&path)?;
+    assert!(!xml.contains("<c:valAx>"));
+    assert!(xml.contains(primary_axes) && xml.contains(secondary_axes));
+    // Only the category axis is shared, but it still crosses the original value axis.
+    let partial = r#"<ch:lineChart><ch:axId val="1"/><ch:axId val="4"/></ch:lineChart>"#;
+    w.stage(&path, fixture(partial));
+    upsert_chart(&mut w, S, id, None, &chart_kind(Pie))?;
+    let xml = w.read_utf8(&path)?;
+    assert!(xml.contains(partial) && xml.contains(primary_axes));
+    w.stage(&path, fixture(""));
+    upsert_chart(&mut w, S, id, None, &payload(Doughnut, 1))?;
+    let xml = w.read_utf8(&path)?;
+    assert!(!xml.contains(primary_axes));
+    assert!(xml.contains(secondary) && xml.contains(secondary_axes));
+    upsert_chart(&mut w, S, id, None, &chart_kind(Line))?;
+    let xml = w.read_utf8(&path)?;
+    assert!(xml.contains(r#"<c:axId val="3"/><c:axId val="4"/></ch:lineChart>"#));
+    assert!(xml.contains(secondary_axes));
+    w.stage(
+        &path,
+        format!(
+            r#"<ch:chartSpace xmlns:ch="{CHART_NS}"><ch:chart><ch:plotArea>
+        <ch:pieChart xmlns:z="urn:test" z:keep="1"/>{secondary}{secondary_axes}
+        </ch:plotArea></ch:chart></ch:chartSpace>"#
+        ),
+    );
+    upsert_chart(&mut w, S, id, None, &chart_kind(Bar))?;
+    let xml = w.read_utf8(&path)?;
+    assert!(xml.contains(r#"<ch:barChart xmlns:z="urn:test" z:keep="1">"#));
+    assert!(xml.contains(r#"<c:axId val="1"/><c:axId val="2"/></ch:barChart>"#));
+    assert!(xml.contains(r#"<c:axPos val="l"/><c:crossAx val="2"/></c:catAx>"#));
+    reopen(&d, w)?;
+    Ok(())
+}
+
+#[test]
+fn chart_unsupported_siblings_and_direct_edit_guards() -> Result<()> {
+    use ChartKind::*;
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    let id = upsert_chart(&mut w, S, None, None, &chart_kind(Bar))?;
+    let other = upsert_chart(&mut w, S, None, None, &chart_kind(Col))?;
+    let charts = read_charts(&w, S)?;
+    let path = &charts[1].part_path;
+    for family in [
+        "pie3DChart",
+        "line3DChart",
+        "area3DChart",
+        "ofPieChart",
+        "radarChart",
+        "bubbleChart",
+        "stockChart",
+        "surfaceChart",
+        "surface3DChart",
+        "bar3DChart",
+    ] {
+        w.stage(path,format!(r#"<chartSpace xmlns="{CHART_NS}"><chart><plotArea><{family}/></plotArea></chart></chartSpace>"#));
+        let summary = read_charts(&w, S)?.pop().unwrap();
+        assert_eq!(summary.kind, Unsupported);
+        assert_eq!(summary.raw_family.as_deref(), Some(family));
+    }
+    let ex = "ppt/charts/chartEx1.xml";
+    let rid = w.ensure_rel(
+        S,
+        "http://schemas.microsoft.com/office/2014/relationships/chartEx",
+        "../charts/chartEx1.xml",
+        false,
+    )?;
+    w.stage(
+        ex,
+        format!(r#"<cx:chartSpace xmlns:cx="{NS_CHART_EX}"><cx:chart/></cx:chartSpace>"#),
+    );
+    add_xml(
+        &mut w,
+        S,
+        "</p:spTree>",
+        &format!(
+            r#"<mc:AlternateContent xmlns:mc="{NS_MC}"><mc:Choice Requires="cx" xmlns:cx="{NS_CHART_EX}">
+        <p:graphicFrame xmlns:r="{NS_REL}" xmlns:a="{NS_DML}"><p:nvGraphicFramePr><p:cNvPr id="99"/></p:nvGraphicFramePr>
+        <a:graphic><a:graphicData uri="{NS_CHART_EX}"><cx:chart r:id="{rid}"/></a:graphicData></a:graphic></p:graphicFrame>
+        </mc:Choice><mc:Fallback/></mc:AlternateContent>"#
+        ),
+    );
+    let summaries = read_charts(&w, S)?;
+    assert_eq!(summaries.len(), 3);
+    assert_eq!(summaries[2].kind, Unsupported);
+    assert_eq!(summaries[2].raw_family.as_deref(), Some("chartEx"));
+    let before = (w.read(S)?, w.read(path)?, w.read(ex)?);
+    for target in [Some(id), None] {
+        assert!(matches!(
+            upsert_chart(&mut w, S, target, None, &chart_kind(Unsupported)),
+            Err(PptxError::Unsupported(_))
+        ));
+    }
+    for target in [other, 99] {
+        assert!(matches!(
+            upsert_chart(&mut w, S, Some(target), None, &chart_kind(Line)),
+            Err(PptxError::Unsupported(_))
+        ));
+    }
+    upsert_chart(&mut w, S, Some(id), None, &payload(Bar, 3))?;
+    assert_eq!(read_charts(&w, S)?[0].series[0].values[2], Some(3.));
+    assert_eq!(before, (w.read(S)?, w.read(path)?, w.read(ex)?));
+    // An unreadable sibling would still break a slide-wide lookup.
+    w.stage(path, "<broken>");
+    assert!(read_charts(&w, S).is_err());
+    upsert_chart(&mut w, S, Some(id), None, &chart_kind(Line))?;
+    assert_eq!(
+        parse_chart(&w, &charts[0].part_path, id, &charts[0].rel_id)?.kind,
+        Line
+    );
+    Ok(())
+}
+
+#[test]
+fn chart_series_distinguish_fill_and_stroke() -> Result<()> {
+    use ChartKind::*;
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    let fill = r#"<a:solidFill><a:srgbClr val="112233"/></a:solidFill>"#;
+    let stroke = r#"<a:ln w="100"><a:solidFill><a:srgbClr val="445566"/></a:solidFill></a:ln>"#;
+    for kind in [Bar, Col, Area, Pie, Doughnut, Line, Scatter] {
+        let p = payload(kind, 7);
+        let id = upsert_chart(&mut w, S, None, None, &p)?;
+        let summary = read_charts(&w, S)?.pop().unwrap();
+        let path = &summary.part_path;
+        let xml = w.read_utf8(path)?;
+        let line = matches!(kind, Line | Scatter);
+        for both in [true, false] {
+            let mut fixture = xml.clone();
+            let start = fixture.find("<c:spPr>").unwrap() + "<c:spPr>".len();
+            let end = fixture.find("</c:spPr>").unwrap();
+            let keep = if line { fill } else { stroke };
+            let props = if both {
+                format!("{fill}{stroke}")
+            } else {
+                keep.into()
+            };
+            fixture.replace_range(start..end, &props);
+            w.stage(path, fixture);
+            let summary = read_charts(&w, S)?.pop().unwrap();
+            let expected = if line {
+                [0x44, 0x55, 0x66]
+            } else {
+                [0x11, 0x22, 0x33]
+            };
+            assert_eq!(
+                summary.series[0].color,
+                both.then_some(ColorSpec::Srgb(expected, vec![]))
+            );
+            upsert_chart(&mut w, S, Some(id), None, &p)?;
+            let edited = w.read_utf8(path)?;
+            assert!(edited.contains(keep));
+            assert_eq!(edited.matches("<a:solidFill>").count(), 2);
+            if both || !line {
+                assert!(edited.contains(r#"<a:ln w="100">"#));
+            }
+            assert_eq!(
+                read_charts(&w, S)?.pop().unwrap().series,
+                *p.series.as_ref().unwrap()
+            );
+        }
+    }
+    reopen(&d, w)?;
+    Ok(())
+}
+
+#[test]
+fn chart_finite_values_multiline_title_and_frame_update() -> Result<()> {
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    let mut p = payload(ChartKind::Scatter, 4);
+    let s = &mut p.series.as_mut().unwrap()[0];
+    s.x_values = vec![Some(f64::NEG_INFINITY), Some(4.), Some(f64::NAN)];
+    s.values = vec![Some(f64::INFINITY), Some(f64::NAN), Some(7.)];
+    let id = upsert_chart(&mut w, S, None, None, &p)?;
+    let path = target(&w, S, REL_CHART);
+    let xml = w.read_utf8(&path)?;
+    assert!(!xml.contains("NaN") && !xml.contains("inf"));
+    let c = read_charts(&w, S)?.remove(0);
+    assert_eq!(c.series[0].values, [None, None, Some(7.)]);
+    assert_eq!(c.series[0].x_values, [None, Some(4.), None]);
+    let xml = xml
+        .replace("<c:v>7</c:v>", "<c:v>NaN</c:v>")
+        .replace(
+            "</a:r></a:p>",
+            "</a:r><a:r><a:t>!</a:t></a:r></a:p><a:p><a:r><a:t>Second</a:t></a:r></a:p>",
+        )
+        .replace("</c:title>", "<c:txPr><a:p/></c:txPr></c:title>");
+    w.stage(&path, xml);
+    let c = read_charts(&w, S)?.remove(0);
+    assert_eq!(c.title.as_deref(), Some("Chart <1>!\nSecond"));
+    assert_eq!(c.series[0].values, [None, None, None]);
+    let x = Transform2D {
+        off_x: 42,
+        off_y: 77,
+        ext_cx: 888,
+        ext_cy: 999,
+        rot_60k: 90000,
+        flip_h: true,
+        flip_v: false,
+    };
+    upsert_chart(&mut w, S, Some(id), Some(x), &p)?;
+    let xml = w.read_utf8(&path)?;
+    assert!(!xml.contains("NaN") && !xml.contains("inf"));
+    let d = reopen(&d, w)?;
+    let summary = read_charts(&WorkingParts::new(d.package()), S)?.remove(0);
+    assert_eq!(summary.title, p.title);
+    let shape = d.shapes(256)?.into_iter().find(|s| s.id == id).unwrap();
+    assert_eq!(shape.raw_xfrm, Some(x));
+    Ok(())
+}
+
 #[test]
 fn chart_families_and_workbook_sync() -> Result<()> {
     use ChartKind::*;
