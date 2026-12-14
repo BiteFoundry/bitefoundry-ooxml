@@ -1,4 +1,4 @@
-use crate::{XlsxError, XlsxWorkbook};
+use crate::{charts, review, XlsxError, XlsxWorkbook};
 
 impl XlsxWorkbook {
     /// Return an unused sheet ID, accounting for non-worksheet tabs.
@@ -199,6 +199,8 @@ fn names(tabs: &[Tab]) -> Vec<String> {
 
 /// One overlay per batch. Discard the overlay on failure.
 pub(crate) struct WorkingParts<'a> {
+    pub(crate) refresh_charts: BTreeSet<String>,
+    pub(crate) shifted_refs: BTreeMap<String, BTreeSet<String>>,
     pub package: &'a OpcPackage,
     pub parts: BTreeMap<String, Option<Vec<u8>>>,
 }
@@ -207,6 +209,8 @@ impl<'a> WorkingParts<'a> {
     pub(crate) fn new(package: &'a OpcPackage) -> Self {
         Self {
             package,
+            refresh_charts: BTreeSet::new(),
+            shifted_refs: BTreeMap::new(),
             parts: BTreeMap::new(),
         }
     }
@@ -544,6 +548,15 @@ pub(crate) fn apply_axis_edit(
             }
             check_arrays(t, &d, affected, insert)?;
             w.put(&t.path, x);
+            if !insert {
+                clear_notes(w, &t.path, affected)?;
+                for link in review::read_links(&t.path, &w.xml(&t.path)?)? {
+                    let r = link.info.range;
+                    if contains(affected, r.start) && contains(affected, r.end) {
+                        review::subtract_range_from_hyperlinks(w, &t.path, r)?;
+                    }
+                }
+            }
             return shift_parts(w, &tabs, &k);
         }
         Resize { size, .. } => {
@@ -906,7 +919,11 @@ fn shift_parts(w: &mut WorkingParts, tabs: &[Tab], k: &TransformKind) -> Result 
                     || transform_formula(f, &sheet, &all, k) != f
             });
         }
-        y = rewrite(&y, &sheet, &all, k, &BTreeMap::new())?;
+        let mut refs = BTreeSet::new();
+        y = rewrite_tracking(&y, &sheet, &all, k, &BTreeMap::new(), &mut refs)?;
+        if !refs.is_empty() {
+            w.shifted_refs.entry(path.clone()).or_default().extend(refs);
+        }
         if y.is_empty() && !x.is_empty() {
             let t = tabs
                 .iter()
@@ -972,6 +989,17 @@ fn rewrite(
     k: &TransformKind,
     tables: &BTreeMap<String, String>,
 ) -> Result<String> {
+    rewrite_tracking(x, sheet, all, k, tables, &mut BTreeSet::new())
+}
+
+fn rewrite_tracking(
+    x: &str,
+    sheet: &str,
+    all: &[String],
+    k: &TransformKind,
+    tables: &BTreeMap<String, String>,
+    shifted: &mut BTreeSet<String>,
+) -> Result<String> {
     let ns = namespaced_elements(x)?;
     let axis = match k {
         AxisInsert {
@@ -1002,6 +1030,20 @@ fn rewrite(
     let mut anchor = "";
     let mut from = true;
     let mut movement = 0i64;
+    let chart = if ns.first().is_some_and(|n| n.name == "chartSpace") {
+        charts::Node::root(x, &ns)?
+            .child("chart")
+            .and_then(|n| n.child("plotArea"))
+    } else {
+        None
+    };
+    let external: BTreeSet<_> = chart
+        .into_iter()
+        .flat_map(charts::Node::children)
+        .flat_map(charts::Node::children)
+        .filter(|s| s.e.name == "ser" && charts::external(*s).is_some())
+        .map(|s| s.e.start)
+        .collect();
     let mut cache = false;
     let mut internal = k.clone();
     if let MoveRange {
@@ -1021,6 +1063,28 @@ fn rewrite(
         let mut tag = open.to_string();
         let text = &x[n.body..n.close];
         let mut drop = false;
+        if external.contains(&n.start) {
+            skip = n.end;
+            continue;
+        }
+        if name == "shape" {
+            // Controls share Row, Column and Anchor with notes. Legacy minimal
+            // shapes consist entirely of those direct Excel children.
+            let inside = &ns[ns.partition_point(|m| m.start < n.body)
+                ..ns.partition_point(|m| m.start < n.close)];
+            let note = n
+                .children(inside, "ClientData")
+                .any(|d| d.uri == EXCEL && attr(d.open(x), "ObjectType") == Some("Note"));
+            let minimal = inside.iter().all(|m| {
+                m.depth == n.depth + 1
+                    && m.uri == EXCEL
+                    && matches!(m.name.as_str(), "Row" | "Column" | "Anchor" | "Visible")
+            });
+            if !note && !minimal {
+                skip = n.end;
+                continue;
+            }
+        }
         if name == "c" {
             cell = attr(open, "r").and_then(CellCoord::from_a1)
         }
@@ -1043,7 +1107,16 @@ fn rewrite(
             {
                 let old = decode(text);
                 let new = formula(&old);
-                cache = new != old && !sheet_node;
+                if let Some(area) = chart.filter(|_| new != old && !sheet_node) {
+                    if charts::unsupported(area).is_some() {
+                        return Err(error(
+                            "cannot shift a reference in an unsupported or mixed chart",
+                        ));
+                    }
+                    shifted.insert(new.clone());
+                }
+                // Preserve formatCode, extensions and point metadata for final sync.
+                cache = new != old && !sheet_node && (chart.is_none() || new.contains("#REF!"));
                 if new != old {
                     changes.push((n.body..n.close, xml_escape_text(&new).into_owned()))
                 }
@@ -1250,6 +1323,24 @@ fn rewrite(
                         drop = true
                     }
                 }
+                "brk" => {
+                    let limit = if row {
+                        CellCoord::MAX_ROW
+                    } else {
+                        CellCoord::MAX_COL
+                    };
+                    let lo = number(open, "min").unwrap_or(0);
+                    let hi = number(open, "max").unwrap_or(limit - 1);
+                    if (lo, hi) != (0, limit - 1) {
+                        if let Some((a, b)) = span(lo.saturating_add(1), hi.saturating_add(1))
+                            .filter(|v| v.0 <= limit)
+                        {
+                            tag = set(&set(open, "min", a - 1), "max", b.min(limit) - 1);
+                        } else {
+                            drop = true
+                        }
+                    }
+                }
                 "twoCellAnchor" | "oneCellAnchor" => {
                     anchor = attr(open, "editAs").unwrap_or("twoCell")
                 }
@@ -1331,7 +1422,11 @@ fn rewrite(
         } else if !matches!(child, "hyperlink" | "col") {
             let mut tag = set(n.open(&y), "count", count);
             if child == "brk" {
-                tag = set(&tag, "manualBreakCount", count)
+                let manual = n
+                    .children(&nodes, child)
+                    .filter(|b| matches!(attr(b.open(&y), "man"), Some("1" | "true")))
+                    .count();
+                tag = set(&tag, "manualBreakCount", manual)
             }
             changes.push((n.start..n.body, tag))
         }
@@ -1458,6 +1553,9 @@ fn copy_tree(w: &mut WorkingParts, t: &Tab, new: &Tab) -> Result {
             }
             x.replace_range(n.start..n.body, &tag);
         }
+        if root_element(&x)?.name == "chartSpace" {
+            w.refresh_charts.insert(dst.clone());
+        }
         w.put(dst, x);
         for n in &overrides {
             let tag = n.open(&ct);
@@ -1480,6 +1578,16 @@ fn copy_tree(w: &mut WorkingParts, t: &Tab, new: &Tab) -> Result {
                 }
             }
             w.put(&rels_path_for(dst), splice(&links, changes))
+        }
+    }
+    if let Some(thread) = review::related(w, &new.path, "threadedComment")? {
+        let notes = review::related(w, &new.path, "comments")?;
+        let xml = notes.as_ref().map(|p| w.xml(p)).transpose()?;
+        let (threads, compat) =
+            review::remap_duplicated_threaded_comments(&w.xml(&thread)?, xml.as_deref())?;
+        w.put(&thread, threads);
+        if let (Some(p), Some(x)) = (notes, compat) {
+            w.put(&p, x);
         }
     }
     Ok(())
@@ -1786,6 +1894,281 @@ pub(crate) fn apply_sheet_edit(w: &mut WorkingParts, e: &SheetEdit, force: bool)
     Ok(())
 }
 
+const REVIEW_PARTS: [&str; 3] = ["comments", "threadedComment", "vmlDrawing"];
+
+pub(crate) fn clear_notes(w: &mut WorkingParts, owner: &str, r: CellRange) -> Result {
+    for kind in REVIEW_PARTS {
+        let Some(path) = review::related(w, owner, kind)? else {
+            continue;
+        };
+        let x = w.xml(&path)?;
+        let y = crate::sort_filter::clear_notes(&x, kind, r)?;
+        if y == x {
+            continue;
+        }
+        let nodes = namespaced_elements(&y)?;
+        let empty = !nodes.iter().any(|e| match kind {
+            "comments" => e.name == "comment",
+            "threadedComment" => matches!(e.name.as_str(), "threadedComment" | "ThreadedComment"),
+            _ => {
+                e.name == "shape"
+                    || e.uri == VML
+                        && e.depth == 1
+                        && !matches!(e.name.as_str(), "shapetype" | "stroke" | "path")
+            }
+        });
+        // Only collect declared comment parts. Some producers link generic
+        // XML without a content type override, whose container must survive.
+        if !empty
+            || kind == "comments"
+                && opc::remove_content_type_override(w.xml(CT)?.as_bytes(), &path)?.is_none()
+        {
+            w.put(&path, y);
+            continue;
+        }
+        let rel = w
+            .rels(owner)?
+            .into_iter()
+            .find(|r| resolve_rel_target(owner, &r.target).is_ok_and(|p| p == path))
+            .ok_or_else(|| error(&path))?;
+        remove_tree(w, owner, &path, &rel.id)?;
+        if kind == "vmlDrawing" {
+            let sheet = w.xml(owner)?;
+            if let Some(n) = find(&elements(&sheet)?, "legacyDrawing") {
+                w.put(owner, splice(&sheet, vec![(n.start..n.end, String::new())]));
+            }
+        }
+    }
+    Ok(())
+}
+
+// Carry inherited namespaces with transplanted subtrees, including extension
+// prefixes used only by rich text, mentions or compatibility attributes.
+fn inherited(x: &str, ns: &[Element], start: usize, mut tag: String) -> Result<String> {
+    for parent in ns
+        .iter()
+        .rev()
+        .filter(|n| n.start < start && start < n.close)
+    {
+        let mut rd = quick_xml::Reader::from_str(parent.open(x));
+        if let quick_xml::events::Event::Start(e) =
+            rd.read_event().map_err(|e| error(e.to_string()))?
+        {
+            for a in e.attributes().flatten() {
+                let key = a.key.as_ref();
+                if (key == "xmlns" || key.starts_with("xmlns:")) && attr(&tag, key).is_none() {
+                    tag = attribute(&tag, key, Some(&a.value));
+                }
+            }
+        }
+    }
+    Ok(tag)
+}
+
+fn move_shape(
+    x: &str,
+    ns: &[Element],
+    n: &Element,
+    coord: CellCoord,
+    c: CellCoord,
+    mut y: String,
+) -> Result<(String, String, String)> {
+    let mut tag = inherited(x, ns, n.start, n.open(x).into())?;
+    let mut body = x[n.body..n.end].to_string();
+    if n.depth == 0 {
+        tag = inherited(
+            x,
+            ns,
+            n.body,
+            format!(r#"<v:shape xmlns:v="{VML}" xmlns:x="{EXCEL}">"#),
+        )?;
+        body = x[n.body..n.close].to_string();
+    }
+    if attr(&tag, "id").is_none_or(|id| y.contains(id)) {
+        let id = (1025..)
+            .map(|i| format!("_x0000_s{i}"))
+            .find(|v| !y.contains(v))
+            .unwrap();
+        tag = set(&tag, "id", id);
+    }
+    let mut changes = vec![];
+    for e in ns
+        .iter()
+        .filter(|e| e.start >= n.body && e.end <= n.close && e.uri == EXCEL)
+    {
+        let v = match local(e) {
+            "Row" => (c.row - 1).to_string(),
+            "Column" => (c.col - 1).to_string(),
+            "Anchor" => x[e.body..e.close]
+                .split(',')
+                .enumerate()
+                .map(|(i, v)| {
+                    let delta = match i {
+                        0 | 4 => i64::from(c.col) - i64::from(coord.col),
+                        2 | 6 => i64::from(c.row) - i64::from(coord.row),
+                        _ => return v.trim().into(),
+                    };
+                    (v.trim().parse::<i64>().unwrap_or_default() + delta)
+                        .max(0)
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+            _ => continue,
+        };
+        changes.push((e.body - n.body..e.close - n.body, v));
+    }
+    body = splice(&body, changes);
+    if n.depth == 0 {
+        body = format!(r#"<x:ClientData ObjectType="Note">{body}</x:ClientData></v:shape>"#);
+    }
+    for ty in ns.iter().filter(|t| t.uri == VML && t.name == "shapetype") {
+        if attr(ty.open(x), "id").is_some_and(|id| !y.contains(id)) {
+            let def = inherited(x, ns, ty.start, ty.open(x).into())? + &x[ty.body..ty.end];
+            y = splice(&y, vec![review::append(&y, &root_element(&y)?, def)]);
+        }
+    }
+
+    Ok((y, tag, body))
+}
+
+fn move_author(
+    x: &str,
+    ns: &[Element],
+    mut y: String,
+    mut tag: String,
+) -> Result<(String, String)> {
+    let author = ns
+        .iter()
+        .filter(|e| local(e) == "author")
+        .nth(number(&tag, "authorId").unwrap_or(0) as usize)
+        .ok_or_else(|| error("missing note author"))?;
+    let dst = elements(&y)?;
+    let authors = find(&dst, "authors").ok_or_else(|| error("missing authors"))?;
+    let existing: Vec<_> = authors.children(&dst, "author").collect();
+    let id = existing
+        .iter()
+        .position(|e| y[e.body..e.close] == x[author.body..author.close])
+        .unwrap_or(existing.len());
+    if id == existing.len() {
+        let item =
+            inherited(x, ns, author.start, author.open(x).into())? + &x[author.body..author.end];
+        y = splice(&y, vec![review::append(&y, authors, item)]);
+    }
+    tag = set(&tag, "authorId", id);
+
+    Ok((y, tag))
+}
+
+fn move_review(
+    w: &mut WorkingParts,
+    a: &Tab,
+    b: &Tab,
+    r: CellRange,
+    dest: CellRange,
+    k: &TransformKind,
+) -> Result {
+    // Snapshot before clearing either end, since a cut can overlap its paste.
+    let sheet = w.xml(&a.path)?;
+    let links = review::read_links(&a.path, &sheet)?;
+    let external = review::external_links(w, &a.path)?;
+    let mut parts = vec![];
+    for kind in REVIEW_PARTS {
+        if let Some(path) = review::related(w, &a.path, kind)? {
+            parts.push((kind, w.xml(&path)?));
+        }
+    }
+    for (t, area) in [(a, r), (b, dest)] {
+        clear_notes(w, &t.path, area)?;
+        review::subtract_range_from_hyperlinks(w, &t.path, area)?;
+    }
+    let moved =
+        |range| transform_range(range, k, &a.name).ok_or_else(|| error("invalid cut range"));
+    let sns = elements(&sheet)?;
+    for l in links.into_iter().filter(|l| intersects(l.info.range, r)) {
+        let mut clip = l.info.range;
+        clip.start.row = clip.start.row.max(r.start.row);
+        clip.start.col = clip.start.col.max(r.start.col);
+        clip.end.row = clip.end.row.min(r.end.row);
+        clip.end.col = clip.end.col.min(r.end.col);
+        let mut tag = set(
+            &sheet[l.span.start..l.body],
+            "ref",
+            range_text(moved(clip)?),
+        );
+        if let Some(id) = l.info.rel_id {
+            let url = external
+                .get(&id)
+                .ok_or_else(|| error("missing external link target"))?;
+            let rid = review::add_rel(w, &b.path, "hyperlink", url)?;
+            let mut rd = quick_xml::Reader::from_str(&tag);
+            if let quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e) =
+                rd.read_event().map_err(|e| error(e.to_string()))?
+            {
+                if let Some(key) = e
+                    .attributes()
+                    .flatten()
+                    .find(|v| v.key.0.ends_with(":id") && v.value == id)
+                    .map(|v| v.key.0.to_string())
+                {
+                    tag = set(&tag, &key, rid);
+                }
+            }
+        }
+        let raw = inherited(&sheet, &sns, l.span.start, tag)? + &sheet[l.body..l.span.end];
+        let y = w.xml(&b.path)?;
+        let p = prefix(root_element(&y)?.open(&y));
+        w.put(
+            &b.path,
+            splice_container_child(&y, "hyperlinks", &format!("<{p}hyperlinks>"), &raw)?,
+        );
+    }
+    for (kind, x) in parts {
+        let ns = namespaced_elements(&x)?;
+        let entries: Vec<_> = if kind == "vmlDrawing" {
+            review::note_shapes(&x, &ns)
+                .map(|v| (v.shape, v.coord))
+                .collect()
+        } else {
+            ns.iter()
+                .filter(|n| matches!(local(n), "comment" | "threadedComment" | "ThreadedComment"))
+                .filter_map(|n| Some((n, CellCoord::from_a1(attr(n.open(&x), "ref")?)?)))
+                .collect()
+        };
+        let mut path = review::related(w, &b.path, kind)?;
+        for (n, coord) in entries.into_iter().filter(|(_, c)| contains(r, *c)) {
+            let c = moved(CellRange::single(coord))?.start;
+            if path.is_none() {
+                path = Some(review::create_part(w, &b.path, kind)?);
+            }
+            let path = path.as_ref().unwrap();
+            let mut y = w.xml(path)?;
+            let (mut tag, body);
+            let mut parent = None;
+            if kind == "vmlDrawing" {
+                (y, tag, body) = move_shape(&x, &ns, n, coord, c, y)?;
+            } else {
+                tag = inherited(&x, &ns, n.start, set(n.open(&x), "ref", c))?;
+                body = x[n.body..n.end].to_string();
+                if kind == "comments" {
+                    parent = Some("commentList");
+                    (y, tag) = move_author(&x, &ns, y, tag)?;
+                }
+            }
+            let dst = namespaced_elements(&y)?;
+            let container = match parent {
+                Some(key) => find(&dst, key).ok_or_else(|| error(key))?,
+                None => &dst[0],
+            };
+            w.put(
+                path,
+                splice(&y, vec![review::append(&y, container, tag + &body)]),
+            );
+        }
+    }
+    Ok(())
+}
+
 // Cut from a snapshot. A missing cell in the snapshot also clears its destination.
 pub(crate) fn apply_move_range(
     w: &mut WorkingParts,
@@ -1830,6 +2213,7 @@ pub(crate) fn apply_move_range(
         }
     }
     shift_parts(w, &tabs, &k)?;
+    move_review(w, a, b, r, dest, &k)?;
     let source = w.xml(&a.path)?;
     let mut cells = BTreeMap::new();
     for c in a

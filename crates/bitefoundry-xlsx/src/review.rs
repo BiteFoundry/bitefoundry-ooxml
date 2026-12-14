@@ -75,7 +75,7 @@ fn root<'a>(ns: &'a [Element], name: &str) -> Result<&'a Element> {
 fn child<'a>(ns: &'a [Element], name: &str) -> Option<&'a Element> {
     ns.iter().find(|e| e.depth == 1 && e.name == name)
 }
-fn append(x: &str, n: &Element, s: String) -> Change {
+pub(crate) fn append(x: &str, n: &Element, s: String) -> Change {
     if let Some(open) = n.open(x).strip_suffix("/>") {
         (
             n.start..n.end,
@@ -86,7 +86,7 @@ fn append(x: &str, n: &Element, s: String) -> Change {
     }
 }
 
-fn related(w: &WorkingParts, owner: &str, kind: &str) -> Result<Option<String>> {
+pub(crate) fn related(w: &WorkingParts, owner: &str, kind: &str) -> Result<Option<String>> {
     // A header/footer drawing can precede the notes drawing in the rels file.
     let mut rid = None;
     let mut header = None;
@@ -120,7 +120,12 @@ fn related(w: &WorkingParts, owner: &str, kind: &str) -> Result<Option<String>> 
     Ok(None)
 }
 
-fn add_rel(w: &mut WorkingParts, owner: &str, kind: &str, target: &str) -> Result<String> {
+pub(crate) fn add_rel(
+    w: &mut WorkingParts,
+    owner: &str,
+    kind: &str,
+    target: &str,
+) -> Result<String> {
     let id = w.next_rel_id(owner)?;
     let rp = rels_path_for(owner);
     let xml = if w.has(&rp) {
@@ -164,7 +169,7 @@ fn drop_part(w: &mut WorkingParts, owner: &str, path: &str) -> Result {
     Ok(())
 }
 
-fn create_part(w: &mut WorkingParts, owner: &str, kind: &str) -> Result<String> {
+pub(crate) fn create_part(w: &mut WorkingParts, owner: &str, kind: &str) -> Result<String> {
     let (stem, ty) = match kind {
         "comments" => (
             "xl/comments",
@@ -366,13 +371,16 @@ pub fn comments(wb: &XlsxWorkbook, sheet_id: u32) -> Result<Vec<LegacyComment>> 
         .collect())
 }
 
-struct NoteShape<'a> {
-    shape: &'a Element,
+pub(crate) struct NoteShape<'a> {
+    pub(crate) shape: &'a Element,
     data: &'a Element,
-    coord: CellCoord,
+    pub(crate) coord: CellCoord,
     visible: Option<&'a Element>,
 }
-fn note_shapes<'a>(x: &'a str, ns: &'a [Element]) -> impl Iterator<Item = NoteShape<'a>> {
+pub(crate) fn note_shapes<'a>(
+    x: &'a str,
+    ns: &'a [Element],
+) -> impl Iterator<Item = NoteShape<'a>> {
     ns.iter()
         .filter(|s| s.uri == VML && s.name == "shape" || s.depth == 0 && s.name == "xml")
         .filter_map(move |s| {
@@ -734,7 +742,6 @@ fn check_coord(c: CellCoord) -> Result {
     Ok(())
 }
 
-#[allow(dead_code)] // Called by the Stage 4B batch dispatcher.
 pub(crate) fn apply_comment_edit(
     w: &mut WorkingParts,
     wb: &XlsxWorkbook,
@@ -908,7 +915,6 @@ pub(crate) fn apply_comment_edit(
 
 /// Duplicating the same sheet repeatedly must allocate distinct IDs even when
 /// the source bytes are identical. Keep person and mention references intact.
-#[allow(dead_code)] // Stage 4B copy_tree hook.
 pub(crate) fn remap_duplicated_threaded_comments(
     xml: &str,
     compat_comments_xml: Option<&str>,
@@ -985,13 +991,13 @@ pub(crate) fn remap_duplicated_threaded_comments(
     Ok((xml, Some(splice(x, changes))))
 }
 
-struct Link {
-    info: HyperlinkInfo,
-    span: Range<usize>,
-    body: usize,
+pub(crate) struct Link {
+    pub(crate) info: HyperlinkInfo,
+    pub(crate) span: Range<usize>,
+    pub(crate) body: usize,
 }
 
-fn read_links(path: &str, x: &str) -> Result<Vec<Link>> {
+pub(crate) fn read_links(path: &str, x: &str) -> Result<Vec<Link>> {
     let mut links = vec![];
     reader::walk(path, x, |name, n| {
         if name == "/worksheet/hyperlinks/hyperlink" {
@@ -1022,7 +1028,7 @@ fn read_links(path: &str, x: &str) -> Result<Vec<Link>> {
     Ok(links)
 }
 
-fn external_links(w: &WorkingParts, path: &str) -> Result<BTreeMap<String, String>> {
+pub(crate) fn external_links(w: &WorkingParts, path: &str) -> Result<BTreeMap<String, String>> {
     Ok(w.all_rels(path)?
         .into_iter()
         .filter(|r| {
@@ -1144,7 +1150,6 @@ fn cut_links(w: &mut WorkingParts, sheet_part: &str, range: CellRange, replacing
     Ok(())
 }
 
-#[allow(dead_code)] // Stage 4B batch dispatcher.
 pub(crate) fn apply_link_edit(
     w: &mut WorkingParts,
     wb: &XlsxWorkbook,
@@ -1207,7 +1212,6 @@ pub(crate) fn apply_link_edit(
     Ok(report(Some(s), "hyperlink", action, id, Some(address)))
 }
 
-#[allow(dead_code)] // Stage 4B batch dispatcher.
 pub(crate) fn apply_protection_edit(
     w: &mut WorkingParts,
     wb: &XlsxWorkbook,

@@ -69,6 +69,47 @@ impl XlsxWorkbook {
         rules::data_validations(self, sheet_id)
     }
 
+    pub fn evaluate_conditional_formats(
+        &self,
+        sheet_id: u32,
+    ) -> Result<BTreeMap<CellCoord, rules::EvaluatedCf>, XlsxError> {
+        rules::evaluate_conditional_formats(self, sheet_id)
+    }
+
+    pub fn validate_cell_value(
+        &self,
+        sheet_id: u32,
+        coord: CellCoord,
+        candidate: &CellValue,
+        overrides: &[(u32, CellCoord, EditValue)],
+    ) -> Result<ValidationResult, XlsxError> {
+        rules::validate_cell_value(self, sheet_id, coord, candidate, overrides)
+    }
+
+    pub fn resolve_list_options(
+        &self,
+        sheet_id: u32,
+        rule: &DataValidationRule,
+    ) -> Result<Vec<String>, XlsxError> {
+        rules::resolve_list_options(self, sheet_id, rule)
+    }
+
+    pub fn chart_display(
+        &self,
+        sheet_id: u32,
+        id: &str,
+    ) -> Result<charts::ChartDisplay, XlsxError> {
+        charts::chart_display(self, sheet_id, id)
+    }
+
+    pub fn sparkline_axes(
+        &self,
+        sheet_id: u32,
+        id: &str,
+    ) -> Result<charts::SparklineAxes, XlsxError> {
+        charts::sparkline_axes(self, sheet_id, id)
+    }
+
     pub fn comments(&self, sheet_id: u32) -> Result<Vec<LegacyComment>, XlsxError> {
         review::comments(self, sheet_id)
     }

@@ -564,9 +564,12 @@ pub(crate) fn infer_working(
         .copied()
         .collect();
     if let Some(manual) = wb.manual_rows.get(&sheet_id) {
+        // A value edit can make a previously filtered row match. The old
+        // hidden bit still belongs to the filter until Reapply runs.
+        reasons.manual = manual.intersection(&view.hidden_rows).copied().collect();
         reasons
-            .manual
-            .extend(manual.intersection(&view.hidden_rows));
+            .filter
+            .extend(view.hidden_rows.difference(&reasons.union()));
     }
     Ok(reasons)
 }
@@ -1282,13 +1285,16 @@ fn edit_refs(
     r: CellRange,
     map: Option<&BTreeMap<u32, u32>>,
 ) -> Result<String> {
-    let ns = elements(x)?;
+    let ns = xml::namespaced_elements(x)?;
     let mut changes = vec![];
     for (i, n) in ns.iter().enumerate() {
         let name = local(n, x);
         if kind == "vmlDrawing" {
-            if (name != "ClientData" && n.depth != 0)
-                || xml::attr(n.open(x), "ObjectType").is_some_and(|s| s != "Note")
+            if (name != "ClientData" && n.depth != 0 && name != "shape")
+                || (name == "shape"
+                    && (n.uri != xml::VML || n.children(&ns, "ClientData").next().is_some()))
+                || (name == "ClientData"
+                    && (n.uri != xml::EXCEL || xml::attr(n.open(x), "ObjectType") != Some("Note")))
             {
                 continue;
             }
@@ -1296,7 +1302,7 @@ fn edit_refs(
                 ns[i + 1..]
                     .iter()
                     .take_while(|a| a.start < n.close)
-                    .find(|a| a.depth == n.depth + 1 && local(a, x) == key)
+                    .find(|a| a.depth == n.depth + 1 && a.uri == xml::EXCEL && local(a, x) == key)
             };
             let index = |a: &Element| {
                 x[a.body..a.close]
@@ -1341,6 +1347,12 @@ fn edit_refs(
                 }
                 changes.push((a.body..a.close, fields.join(", ")));
             }
+            continue;
+        }
+        if !matches!(
+            n.uri.as_ref(),
+            reader::MAIN | reader::STRICT | xml::THREADED
+        ) {
             continue;
         }
         if kind == "worksheet"
