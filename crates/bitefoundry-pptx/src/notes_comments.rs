@@ -1,0 +1,610 @@
+//! Speaker notes and native legacy / Microsoft 365 comment threads.
+use crate::{
+    overlay::CONTENT_TYPES,
+    slide_ops::*,
+    tables::{body, body_xml},
+    types::*,
+    xml_util::*,
+    WorkingParts,
+};
+use bitefoundry_opc::resolve_rel_target;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use CommentFormat::*;
+
+fn main_part(w: &WorkingParts<'_>) -> Result<String> {
+    Ok(related(w, "", REL_OFFICE_DOCUMENT)?.unwrap_or_else(|| "ppt/presentation.xml".into()))
+}
+fn body_shape(root: &Element) -> Option<&Element> {
+    nodes(root).find(|s| {
+        s.is(NS_PML, "sp")
+            && s.p("nvSpPr")
+                .and_then(|n| n.p("nvPr"))
+                .and_then(|n| n.p("ph"))
+                .and_then(|n| n.attr("type"))
+                == Some("body")
+    })
+}
+pub fn read_notes(w: &WorkingParts<'_>, slide: &str) -> Result<Option<NotesData>> {
+    let Some(path) = related(w, slide, REL_NOTES_SLIDE)? else {
+        return Ok(None);
+    };
+    let root = parse(&w.read_utf8(&path)?)?;
+    Ok(Some(NotesData {
+        master_part: related(w, &path, REL_NOTES_MASTER)?,
+        part_path: path,
+        body: body_shape(&root)
+            .and_then(|s| s.p("txBody"))
+            .map(body)
+            .unwrap_or_default(),
+    }))
+}
+fn notes_master(w: &mut WorkingParts<'_>) -> Result<String> {
+    let main = main_part(w)?;
+    if let Some(part) = related(w, &main, REL_NOTES_MASTER)? {
+        return Ok(part);
+    }
+    let master = w.next_part_path("ppt/notesMasters/notesMaster", "xml");
+    let rid = link(w, &main, REL_NOTES_MASTER, &master)?;
+    let xml = w.read_utf8(&main)?;
+    let root = parse(&xml)?;
+    let entry = format!(
+        r#"<p:notesMasterIdLst xmlns:p="{NS_PML}" xmlns:r="{NS_REL}"><p:notesMasterId r:id="{rid}"/></p:notesMasterIdLst>"#
+    );
+    let edit = insert(
+        &xml,
+        &root,
+        root.children
+            .iter()
+            .find(|n| !n.is(NS_PML, "sldMasterIdLst")),
+        entry,
+    );
+    w.stage(&main, splice(&xml, vec![edit])?);
+    let mut map = String::new();
+    if let Some(src) = related(w, &main, REL_SLIDE_MASTER)? {
+        let xml = w.read_utf8(&src)?;
+        if let Some(n) = parse(&xml)?.p("clrMap") {
+            map = xml[n.range()].into()
+        }
+        if let Some(theme) = related(w, &src, REL_THEME)? {
+            link(w, &master, REL_THEME, &theme)?;
+        }
+    }
+    w.stage(&master,format!(r#"<p:notesMaster xmlns:p="{NS_PML}" xmlns:a="{NS_DML}"><p:cSld><p:spTree>{TREE}</p:spTree></p:cSld>{map}</p:notesMaster>"#));
+    w.ensure_ct_override(
+        &master,
+        "application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml",
+    )?;
+    Ok(master)
+}
+pub fn set_notes(w: &mut WorkingParts<'_>, slide: &str, text: &TextBody) -> Result<()> {
+    let tx = body_xml("p:txBody", text)?;
+    let path = match related(w, slide, REL_NOTES_SLIDE)? {
+        Some(path) => path,
+        None => {
+            let path = w.next_part_path(NOTES, "xml");
+            let master = notes_master(w)?;
+            link(w, slide, REL_NOTES_SLIDE, &path)?;
+            link(w, &path, REL_SLIDE, slide)?;
+            link(w, &path, REL_NOTES_MASTER, &master)?;
+            w.stage(&path,format!(r#"<p:notes xmlns:p="{NS_PML}" xmlns:a="{NS_DML}"><p:cSld><p:spTree>{TREE}</p:spTree></p:cSld></p:notes>"#));
+            w.ensure_ct_override(&path, NOTES_CT)?;
+            path
+        }
+    };
+    let xml = w.read_utf8(&path)?;
+    let root = parse(&xml)?;
+    let change = if let Some(shape) = body_shape(&root) {
+        match shape.p("txBody") {
+            Some(n) => (n.range(), tx),
+            None => append(&xml, shape, tx),
+        }
+    } else {
+        let tree = root
+            .p("cSld")
+            .and_then(|n| n.p("spTree"))
+            .ok_or_else(|| PptxError::NotFound("notes spTree".into()))?;
+        let used = nodes(tree)
+            .filter(|n| n.is(NS_PML, "cNvPr"))
+            .filter_map(|n| n.num::<u32>("id"))
+            .collect::<BTreeSet<_>>();
+        let id = (2..).find(|n| !used.contains(n)).unwrap();
+        append(
+            &xml,
+            tree,
+            format!(
+                r#"<p:sp xmlns:p="{NS_PML}"><p:nvSpPr><p:cNvPr id="{id}" name="Notes"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/>{tx}</p:sp>"#
+            ),
+        )
+    };
+    w.stage(&path, splice(&xml, vec![change])?);
+    Ok(())
+}
+pub fn clear_notes(w: &mut WorkingParts<'_>, slide: &str) -> Result<()> {
+    if let Some(path) = related(w, slide, REL_NOTES_SLIDE)? {
+        let xml = w.read_utf8(&path)?;
+        let root = parse(&xml)?;
+        if body_shape(&root).is_some() {
+            set_notes(w, slide, &TextBody::default())?
+        }
+    }
+    Ok(())
+}
+
+const PC: &str = "http://schemas.microsoft.com/office/powerpoint/2013/main/command";
+const AC: &str = "http://schemas.microsoft.com/office/drawing/2013/main/command";
+const COMMENT_EXT: &str = "{6950BFC3-D8DA-4A85-94F7-54DA5524770B}";
+fn parts(w: &WorkingParts<'_>, slide: &str) -> Result<Vec<(CommentFormat, String)>> {
+    let mut parts = vec![];
+    let types = parse(&w.read_utf8(CONTENT_TYPES)?)?;
+    for r in w.read_rels(slide)?.iter().filter(|r| {
+        !r.is_external()
+            && matches!(
+                r.rel_type.as_str(),
+                REL_COMMENTS_MODERN | REL_COMMENTS_LEGACY
+            )
+    }) {
+        let path = resolve_rel_target(slide, &r.target)?;
+        let ct = types
+            .children
+            .iter()
+            .find(|n| {
+                n.attr("PartName")
+                    .is_some_and(|p| p.trim_start_matches('/').eq_ignore_ascii_case(&path))
+            })
+            .and_then(|n| n.attr("ContentType"));
+        let format = match ct {
+            Some(MODERN_CT) => Modern365,
+            Some(LEGACY_CT) => Legacy,
+            _ if r.rel_type == REL_COMMENTS_MODERN => Modern365,
+            _ => Legacy,
+        };
+        parts.push((format, path))
+    }
+    Ok(parts)
+}
+fn author_rel(f: CommentFormat) -> &'static str {
+    if f == Legacy {
+        REL_COMMENT_AUTHORS_LEGACY
+    } else {
+        REL_AUTHORS_MODERN
+    }
+}
+fn author_list(w: &WorkingParts<'_>, main: &str, f: CommentFormat) -> Result<(String, String)> {
+    if let Some(p) = related(w, main, author_rel(f))? {
+        let xml = w.read_utf8(&p)?;
+        return Ok((p, xml));
+    }
+    Ok(if f == Legacy {
+        (
+            "ppt/commentAuthors.xml".into(),
+            format!(r#"<p:cmAuthorLst xmlns:p="{NS_PML}"/>"#),
+        )
+    } else {
+        (
+            "ppt/authors.xml".into(),
+            format!(r#"<p188:authorLst xmlns:p188="{NS_P188}"/>"#),
+        )
+    })
+}
+fn anchor(n: &Element) -> CommentAnchor {
+    if n.child(PC, "sldMkLst").is_some() {
+        return CommentAnchor::Slide;
+    }
+    if let Some(list) = n.child(AC, "txMkLst").or_else(|| n.child(AC, "deMkLst")) {
+        if let Some(shape_id) = list
+            .children
+            .iter()
+            .rev()
+            .filter(|n| n.uri == AC)
+            .find_map(|n| n.num("id"))
+        {
+            if let Some(tx) = list.child(AC, "txMk") {
+                let start: u32 = tx.num("cp").unwrap_or_default();
+                return CommentAnchor::TextRange {
+                    shape_id,
+                    start,
+                    end: start.saturating_add(tx.num("len").unwrap_or_default()),
+                };
+            }
+            return CommentAnchor::Shape(shape_id);
+        }
+    }
+    if let Some(pos) = n.p("pos").or_else(|| n.child(NS_P188, "pos")) {
+        return CommentAnchor::Pos(
+            pos.num("x").unwrap_or_default(),
+            pos.num("y").unwrap_or_default(),
+        );
+    }
+    CommentAnchor::Unknown
+}
+fn comment_id(n: &Element) -> String {
+    if n.uri == NS_PML {
+        format!(
+            "{}:{}",
+            n.attr("authorId").unwrap_or_default(),
+            n.attr("idx").unwrap_or_default()
+        )
+    } else {
+        n.attr("id").unwrap_or_default().into()
+    }
+}
+fn entry(n: &Element, f: CommentFormat, authors: &BTreeMap<String, String>) -> CommentEntry {
+    let author_id = n.attr("authorId").unwrap_or_default().to_owned();
+    let text = if f == Legacy {
+        n.p("text").map(|n| n.text.clone()).unwrap_or_default()
+    } else {
+        n.child(NS_P188, "txBody")
+            .into_iter()
+            .flat_map(|t| &t.children)
+            .filter(|p| p.is(NS_DML, "p"))
+            .map(|p| {
+                nodes(p)
+                    .filter(|t| t.is(NS_DML, "t"))
+                    .map(|t| t.text.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    CommentEntry {
+        id: comment_id(n),
+        format: f,
+        author: authors.get(&author_id).cloned().unwrap_or_default(),
+        author_id,
+        text,
+        anchor: anchor(n),
+        created: n
+            .attr(if f == Legacy { "dt" } else { "created" })
+            .map(Into::into),
+        resolved: (f == Modern365)
+            .then_some(matches!(n.attr("status"), Some("resolved" | "closed"))),
+        replies: n
+            .child(NS_P188, "replyLst")
+            .into_iter()
+            .flat_map(|l| &l.children)
+            .filter(|r| r.is(NS_P188, "reply"))
+            .map(|r| entry(r, f, authors))
+            .collect(),
+    }
+}
+pub fn read_comments(w: &WorkingParts<'_>, slide: &str) -> Result<Vec<CommentEntry>> {
+    let main = main_part(w)?;
+    let mut out = vec![];
+    for (f, path) in parts(w, slide)? {
+        let authors = parse(&author_list(w, &main, f)?.1)?
+            .children
+            .iter()
+            .filter_map(|a| Some((a.attr("id")?.into(), a.attr("name")?.into())))
+            .collect();
+        let root = parse(&w.read_utf8(&path)?)?;
+        out.extend(
+            root.children
+                .iter()
+                .filter(|n| n.is(&root.uri, "cm"))
+                .map(|n| entry(n, f, &authors)),
+        );
+    }
+    Ok(out)
+}
+fn author(
+    w: &mut WorkingParts<'_>,
+    main: &str,
+    f: CommentFormat,
+    name: &str,
+) -> Result<(String, u32)> {
+    let (path, xml) = author_list(w, main, f)?;
+    let root = parse(&xml)?;
+    let mut used: BTreeSet<_> = root
+        .children
+        .iter()
+        .filter_map(|a| a.attr("id").map(str::to_owned))
+        .collect();
+    let (id, index, change) = if let Some(a) =
+        root.children.iter().find(|a| a.attr("name") == Some(name))
+    {
+        let id = a.attr("id").unwrap_or_default().to_owned();
+        if f == Modern365 {
+            return Ok((id, 0));
+        }
+        let idx = a
+            .num::<u32>("lastIdx")
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| PptxError::InvalidPptx("legacy author index exhausted".into()))?;
+        (
+            id,
+            idx,
+            (
+                a.span.start..a.body,
+                patch_attr(a.open(&xml), "lastIdx", Some(&idx.to_string()))?,
+            ),
+        )
+    } else {
+        let name = xml_escape_attr(name);
+        if f == Legacy {
+            let id = (0..)
+                .map(|n| n.to_string())
+                .find(|n| !used.contains(n))
+                .unwrap();
+            let el = format!(
+                r#"<p:cmAuthor xmlns:p="{NS_PML}" id="{id}" name="{name}" initials="" lastIdx="1" clrIdx="0"/>"#
+            );
+            (id, 1, append(&xml, &root, el))
+        } else {
+            let id = next_guid(&name, &mut used);
+            let el = format!(
+                r#"<p188:author xmlns:p188="{NS_P188}" id="{id}" name="{name}" userId="{id}" providerId="None"/>"#
+            );
+            (id, 0, append(&xml, &root, el))
+        }
+    };
+    w.stage(&path, splice(&xml, vec![change])?);
+    if related(w, main, author_rel(f))?.is_none() {
+        link(w, main, author_rel(f), &path)?;
+    }
+    w.ensure_ct_override(
+        &path,
+        if f == Legacy {
+            "application/vnd.openxmlformats-officedocument.presentationml.commentAuthors+xml"
+        } else {
+            "application/vnd.ms-powerpoint.authors+xml"
+        },
+    )?;
+    Ok((id, index))
+}
+fn now_utc() -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let secs = now.map_or(0, |d| d.as_secs());
+    // days since 1970-01-01 to a civil date (Howard Hinnant's `civil_from_days`)
+    let (z, rem) = (secs / 86_400 + 719_468, secs % 86_400);
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, (mp + 2) % 12 + 1);
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    let (h, m, s) = (rem / 3_600, rem % 3_600 / 60, rem % 60);
+    format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}Z")
+}
+fn anchor_xml(a: &CommentAnchor, slide: u32) -> String {
+    let base = format!(r#"<pc:docMk/><pc:sldMk sldId="{slide}"/>"#);
+    match a {
+        CommentAnchor::Slide => format!("<pc:sldMkLst>{base}</pc:sldMkLst>"),
+        CommentAnchor::Shape(id) => {
+            format!(r#"<ac:deMkLst>{base}<ac:spMk id="{id}"/></ac:deMkLst>"#)
+        }
+        CommentAnchor::TextRange {
+            shape_id,
+            start,
+            end,
+        } => format!(
+            r#"<ac:txMkLst>{base}<ac:spMk id="{shape_id}"/><ac:txMk cp="{start}" len="{}"/></ac:txMkLst>"#,
+            end.saturating_sub(*start)
+        ),
+        CommentAnchor::Pos(x, y) => format!(r#"<p188:unknownAnchor/><p188:pos x="{x}" y="{y}"/>"#),
+        CommentAnchor::Unknown => "<p188:unknownAnchor/>".into(),
+    }
+}
+fn modern(
+    root: &Element,
+    tag: &str,
+    path: &str,
+    author: &str,
+    anchor: &str,
+    text: &str,
+) -> (String, String) {
+    let mut used = nodes(root)
+        .filter_map(|n| n.attr("id").map(str::to_owned))
+        .collect();
+    let id = next_guid(&format!("{path}:{author}:{text}"), &mut used);
+    let xml = format!(
+        r#"<p188:{tag} xmlns:p188="{NS_P188}" xmlns:pc="{PC}" xmlns:ac="{AC}" xmlns:a="{NS_DML}" id="{id}" authorId="{author}" created="{}" status="active">{anchor}<p188:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{}</a:t></a:r></a:p></p188:txBody></p188:{tag}>"#,
+        now_utc(),
+        xml_escape_text(text)
+    );
+    (id, xml)
+}
+pub fn add_comment(
+    w: &mut WorkingParts<'_>,
+    slide: &str,
+    name: &str,
+    text: &str,
+    anchor: &CommentAnchor,
+) -> Result<String> {
+    validate_xml10_str(name)?;
+    validate_xml10_str(text)?;
+    let main = main_part(w)?;
+    let all = slides(w, &main)?;
+    let id = all
+        .iter()
+        .find(|s| s.2.eq_ignore_ascii_case(slide))
+        .ok_or_else(|| PptxError::NotFound(slide.into()))?
+        .0;
+    let mut modern_deck = related(w, &main, REL_AUTHORS_MODERN)?.is_some();
+    let mut legacy = false;
+    for (_, _, part) in &all {
+        if modern_deck {
+            break;
+        }
+        for (f, _) in parts(w, part)? {
+            modern_deck |= f == Modern365;
+            legacy |= f == Legacy
+        }
+    }
+    let f = if legacy && !modern_deck {
+        Legacy
+    } else {
+        Modern365
+    };
+    let path = if let Some((_, path)) = parts(w, slide)?.into_iter().find(|p| p.0 == f) {
+        path
+    } else {
+        let path = w.next_part_path(COMMENTS, "xml");
+        if f == Legacy {
+            link(w, slide, REL_COMMENTS_LEGACY, &path)?;
+            w.stage(&path, format!(r#"<p:cmLst xmlns:p="{NS_PML}"/>"#));
+            w.ensure_ct_override(&path, LEGACY_CT)?;
+        } else {
+            let rid = link(w, slide, REL_COMMENTS_MODERN, &path)?;
+            let xml = w.read_utf8(slide)?;
+            let edit = extension(
+                &xml,
+                &parse(&xml)?,
+                COMMENT_EXT,
+                format!(
+                    r#"<p188:commentRel xmlns:p188="{NS_P188}" xmlns:r="{NS_REL}" r:id="{rid}"/>"#
+                ),
+            );
+            w.stage(slide, splice(&xml, vec![edit])?);
+            w.stage(&path, format!(r#"<p188:cmLst xmlns:p188="{NS_P188}"/>"#));
+            w.ensure_ct_override(&path, MODERN_CT)?;
+        }
+        path
+    };
+    let xml = w.read_utf8(&path)?;
+    let root = parse(&xml)?;
+    let (author, idx) = author(w, &main, f, name)?;
+    let (cid, value) = if f == Legacy {
+        let (x, y) = match *anchor {
+            CommentAnchor::Pos(x, y) => (x, y),
+            _ => (0, 0),
+        };
+        (
+            format!("{author}:{idx}"),
+            format!(
+                r#"<p:cm xmlns:p="{NS_PML}" authorId="{author}" idx="{idx}" dt="{}"><p:pos x="{x}" y="{y}"/><p:text>{}</p:text></p:cm>"#,
+                now_utc(),
+                xml_escape_text(text)
+            ),
+        )
+    } else {
+        modern(&root, "cm", &path, &author, &anchor_xml(anchor, id), text)
+    };
+    w.stage(&path, splice(&xml, vec![append(&xml, &root, value)])?);
+    Ok(cid)
+}
+fn edit_comment(
+    w: &mut WorkingParts<'_>,
+    slide: &str,
+    id: &str,
+    delete: bool,
+    edit: impl FnOnce(&mut WorkingParts<'_>, &str, &str, &Element, &Element) -> Result<Change>,
+) -> Result<()> {
+    for (f, path) in parts(w, slide)? {
+        let xml = w.read_utf8(&path)?;
+        let root = parse(&xml)?;
+        if let Some(cm) = nodes(&root)
+            .find(|n| (n.is(&root.uri, "cm") || n.is(NS_P188, "reply")) && comment_id(n) == id)
+        {
+            if f == Legacy && !delete {
+                return Err(PptxError::Unsupported(
+                    "legacy comments have no replies or status".into(),
+                ));
+            }
+            let change = edit(w, &path, &xml, &root, cm)?;
+            w.stage(&path, splice(&xml, vec![change])?);
+            return Ok(());
+        };
+    }
+    Err(PptxError::NotFound(id.into()))
+}
+pub fn delete_comment(w: &mut WorkingParts<'_>, slide: &str, id: &str) -> Result<()> {
+    edit_comment(w, slide, id, true, |_, _, _, _, n| {
+        Ok((n.range(), String::new()))
+    })
+}
+pub fn resolve_comment(
+    w: &mut WorkingParts<'_>,
+    slide: &str,
+    id: &str,
+    resolved: bool,
+) -> Result<()> {
+    edit_comment(w, slide, id, false, |_, _, xml, _, n| {
+        Ok((
+            n.span.start..n.body,
+            patch_attr(
+                n.open(xml),
+                "status",
+                Some(if resolved { "resolved" } else { "active" }),
+            )?,
+        ))
+    })
+}
+pub fn reply_comment(
+    w: &mut WorkingParts<'_>,
+    slide: &str,
+    id: &str,
+    name: &str,
+    text: &str,
+) -> Result<String> {
+    validate_xml10_str(name)?;
+    validate_xml10_str(text)?;
+    let main = main_part(w)?;
+    let mut rid = String::new();
+    edit_comment(w, slide, id, false, |w, path, xml, root, n| {
+        if n.name == "reply" {
+            return Err(PptxError::Unsupported("nested reply".into()));
+        }
+        let (a, _) = author(w, &main, Modern365, name)?;
+        let (id, value) = modern(root, "reply", path, &a, "", text);
+        rid = id;
+        Ok(if let Some(list) = n.child(NS_P188, "replyLst") {
+            append(xml, list, value)
+        } else {
+            insert(
+                xml,
+                n,
+                n.child(NS_P188, "txBody")
+                    .or_else(|| n.child(NS_P188, "extLst")),
+                format!(r#"<p188:replyLst xmlns:p188="{NS_P188}">{value}</p188:replyLst>"#),
+            )
+        })
+    })?;
+    Ok(rid)
+}
+pub(crate) fn clone_comments(
+    w: &mut WorkingParts<'_>,
+    main: &str,
+    path: &str,
+    dest: &str,
+    id: u32,
+) -> Result<()> {
+    let xml = w.read_utf8(path)?;
+    let root = scan(&xml, None)?;
+    let mut used = nodes(&root)
+        .filter_map(|n| n.attr("id").map(str::to_owned))
+        .collect();
+    let mut edits = vec![];
+    for n in nodes(&root) {
+        let (key, value) = if n.is(NS_P188, "cm") || n.is(NS_P188, "reply") {
+            (
+                "id",
+                next_guid(&format!("{dest}:{}", comment_id(n)), &mut used),
+            )
+        } else if n.is(PC, "sldMk") {
+            ("sldId", id.to_string())
+        } else if n.is(NS_PML, "cm") {
+            let list = parse(&author_list(w, main, Legacy)?.1)?;
+            let Some(name) = list
+                .children
+                .iter()
+                .find(|a| a.attr("id") == n.attr("authorId"))
+                .and_then(|a| a.attr("name"))
+            else {
+                continue;
+            };
+            ("idx", author(w, main, Legacy, name)?.1.to_string())
+        } else {
+            continue;
+        };
+        edits.push((
+            n.span.start..n.body,
+            patch_attr(n.open(&xml), key, Some(&value))?,
+        ));
+    }
+    w.stage(dest, splice(&xml, edits)?);
+    Ok(())
+}
