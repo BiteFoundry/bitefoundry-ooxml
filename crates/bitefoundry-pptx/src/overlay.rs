@@ -1,5 +1,5 @@
 //! Read-through package view for a single edit batch.
-use crate::{EditReplay, PartDelta, PptxError, Result};
+use crate::{EditReplay, OpcConfig, PartDelta, PptxError, Result};
 use bitefoundry_opc::{self as opc, rels_path_for, OpcPackage, PackagePatch, Relationship};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,12 +9,17 @@ pub const EMPTY_RELS: &str =
 
 pub struct WorkingParts<'a> {
     pkg: &'a OpcPackage,
+    cfg: OpcConfig,
     pending: BTreeMap<String, Option<Vec<u8>>>,
 }
 impl<'a> WorkingParts<'a> {
     pub fn new(pkg: &'a OpcPackage) -> Self {
+        Self::with_config(pkg, OpcConfig::default())
+    }
+    pub(crate) fn with_config(pkg: &'a OpcPackage, cfg: OpcConfig) -> Self {
         Self {
             pkg,
+            cfg,
             pending: BTreeMap::new(),
         }
     }
@@ -66,6 +71,14 @@ impl<'a> WorkingParts<'a> {
         let key = self.key(part).to_owned();
         self.pending.insert(key, None);
     }
+    pub(crate) fn slide_ids(&self) -> Result<BTreeMap<String, u32>> {
+        let main = crate::slide_ops::related(self, "", crate::xml_util::REL_OFFICE_DOCUMENT)?
+            .unwrap_or_else(|| "ppt/presentation.xml".into());
+        Ok(crate::slide_ops::slides(self, &main)?
+            .into_iter()
+            .map(|(id, _, part)| (part, id))
+            .collect())
+    }
     pub fn read_rels(&self, source: &str) -> Result<Vec<Relationship>> {
         let path = rels_path_for(source);
         if !self.has_part(&path) {
@@ -82,11 +95,21 @@ impl<'a> WorkingParts<'a> {
         external: bool,
     ) -> Result<String> {
         let rels = self.read_rels(source)?;
-        if let Some(r) = rels
+        let resolved = (!external)
+            .then(|| opc::resolve_rel_target(source, target))
+            .transpose()?;
+        for r in rels
             .iter()
-            .find(|r| r.rel_type == kind && r.target == target && r.is_external() == external)
+            .filter(|r| r.rel_type == kind && r.is_external() == external)
         {
-            return Ok(r.id.clone());
+            if r.target == target
+                || resolved.as_ref().is_some_and(|path| {
+                    opc::resolve_rel_target(source, &r.target)
+                        .is_ok_and(|p| p.eq_ignore_ascii_case(path))
+                })
+            {
+                return Ok(r.id.clone());
+            }
         }
         opc::validate_xml10_str(target)?;
         let path = rels_path_for(source);
@@ -146,6 +169,14 @@ impl<'a> WorkingParts<'a> {
         }
         Ok(())
     }
+    pub fn ensure_ct_for_part(&mut self, part: &str, ext: &str, mime: &str) -> Result<()> {
+        match opc::ensure_content_type_default(&self.read(CONTENT_TYPES)?, ext, mime)? {
+            opc::ContentTypeUpdate::Updated(xml) => self.stage(CONTENT_TYPES, xml),
+            opc::ContentTypeUpdate::Unchanged => {}
+            opc::ContentTypeUpdate::Conflict { .. } => self.ensure_ct_override(part, mime)?,
+        }
+        Ok(())
+    }
     pub fn remove_ct_override(&mut self, part: &str) -> Result<()> {
         if let Some(xml) = opc::remove_content_type_override(&self.read(CONTENT_TYPES)?, part)? {
             self.stage(CONTENT_TYPES, xml);
@@ -189,15 +220,15 @@ impl<'a> WorkingParts<'a> {
         }
         // OPC owns signature graph traversal. Include its implicit edits in undo.
         if strip_signatures && self.pkg.is_digitally_signed()?.is_some() {
-            let saved = OpcPackage::from_bytes(
-                self.pkg.save_patched_to_bytes(&patch)?,
-                Default::default(),
-            )?;
+            let saved = OpcPackage::from_bytes(self.pkg.save_patched_to_bytes(&patch)?, self.cfg)?;
             // OPC drops the signature parts and updates root rels and overrides.
             // Leave unrelated media and explicitly staged changes alone.
             for part in self.pkg.entry_names() {
                 let removed = !saved.has_part(part);
-                if !removed && part != CONTENT_TYPES && part != "_rels/.rels" {
+                if !removed
+                    && !part.eq_ignore_ascii_case(CONTENT_TYPES)
+                    && !part.eq_ignore_ascii_case("_rels/.rels")
+                {
                     continue;
                 }
                 replay.deltas.retain(|d| d.part != *part);

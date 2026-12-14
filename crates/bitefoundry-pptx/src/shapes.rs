@@ -1,6 +1,7 @@
 //! Slide drawing tree, group transforms and span-based shape edits.
 use crate::{
-    charts, inherit, media, tables, text, types::*, xml_util::*, Inheritance, WorkingParts,
+    charts, inherit, media, slide_ops, tables, text, types::*, xml_util::*, Inheritance,
+    WorkingParts,
 };
 use bitefoundry_opc::{resolve_rel_target, Relationship};
 use std::{
@@ -207,15 +208,20 @@ pub(crate) fn find_shape(root: &Element, wanted: u32) -> Result<&Element> {
 }
 
 pub fn next_shape_id(root: &Element) -> u32 {
-    fn max_id(n: &Element) -> u32 {
-        let own = if n.is(NS_PML, "cNvPr") {
-            n.num("id").unwrap_or(0)
-        } else {
-            0
-        };
-        n.children.iter().map(max_id).fold(own, u32::max)
-    }
-    max_id(root).max(1).saturating_add(1)
+    let ids = || {
+        slide_ops::nodes(root)
+            .filter(|n| n.is(NS_PML, "cNvPr"))
+            .filter_map(|n| n.num::<u32>("id"))
+    };
+    ids()
+        .max()
+        .unwrap_or(1)
+        .max(1)
+        .checked_add(1)
+        .unwrap_or_else(|| {
+            let used: BTreeSet<_> = ids().collect();
+            (2..).find(|id| !used.contains(id)).unwrap()
+        })
 }
 
 fn geom(pr: &Element, xml: &str) -> Option<ShapeGeom> {
@@ -255,6 +261,38 @@ fn descendant<'a>(n: &'a Element, uri: &str, key: &str) -> Option<&'a Element> {
     n.children.iter().find_map(|c| descendant(c, uri, key))
 }
 
+fn diagram_drawing<'a>(
+    w: &WorkingParts<'_>,
+    part: &str,
+    rels: &'a [Relationship],
+    dm: Option<&str>,
+) -> Result<Option<&'a Relationship>> {
+    let mut drawings = rels
+        .iter()
+        .filter(|r| !r.is_external() && r.rel_type.ends_with("/diagramDrawing"));
+    let first = drawings.next();
+    if drawings.next().is_none() {
+        return Ok(first);
+    }
+    let Some(data) = rels
+        .iter()
+        .find(|r| Some(r.id.as_str()) == dm && !r.is_external())
+    else {
+        return Ok(None);
+    };
+    let path = resolve_rel_target(part, &data.target)?;
+    if !w.has_part(&path) {
+        return Ok(None);
+    }
+    let model = parse(&w.read_utf8(&path)?)?;
+    let rid = slide_ops::nodes(&model)
+        .find(|n| n.name == "dataModelExt")
+        .and_then(|n| n.attr("relId"));
+    Ok(rels.iter().find(|r| {
+        Some(r.id.as_str()) == rid && !r.is_external() && r.rel_type.ends_with("/diagramDrawing")
+    }))
+}
+
 struct Reader<'a> {
     parts: &'a WorkingParts<'a>,
     xml: &'a str,
@@ -279,10 +317,13 @@ impl Reader<'_> {
             .ok_or_else(|| PptxError::InvalidPptx("missing graphicData".into()))?;
         let uri = data.attr("uri").unwrap_or_default();
         Ok(match uri {
-            "http://schemas.openxmlformats.org/drawingml/2006/table" => {
-                GraphicFrameKind::Table(data.a("tbl").map(tables::parse_table).unwrap_or_default())
-            }
-            "http://schemas.openxmlformats.org/drawingml/2006/chart" => {
+            "http://schemas.openxmlformats.org/drawingml/2006/table" => GraphicFrameKind::Table(
+                data.a("tbl")
+                    .map(|t| tables::parse_table_with_rels(t, self.part, self.rels, self.slide_ids))
+                    .transpose()?
+                    .unwrap_or_default(),
+            ),
+            "http://schemas.openxmlformats.org/drawingml/2006/chart" | NS_CHART_EX => {
                 let rid = data
                     .child(uri, "chart")
                     .and_then(|c| c.attr_ns(NS_REL, "id"))
@@ -290,25 +331,44 @@ impl Reader<'_> {
                 let rel = self
                     .rels
                     .iter()
-                    .find(|r| r.id == rid && r.rel_type == REL_CHART && !r.is_external())
+                    .find(|r| {
+                        r.id == rid
+                            && (r.rel_type == REL_CHART || r.rel_type.ends_with("/chartEx"))
+                            && !r.is_external()
+                    })
                     .ok_or_else(|| PptxError::NotFound(rid.into()))?;
                 let path = resolve_rel_target(self.part, &rel.target)?;
-                // Keep an unresolved frame discoverable in the drawing tree.
-                // Errors parsing an existing chart still propagate.
-                GraphicFrameKind::Chart(if self.parts.has_part(&path) {
-                    charts::parse_chart(self.parts, &path, shape_id, rid)?
+                let raw_family = if uri == NS_CHART_EX {
+                    Some("chartEx".into())
+                } else if !self.parts.has_part(&path) {
+                    None
                 } else {
-                    ChartSummary {
-                        shape_id,
-                        rel_id: rid.into(),
-                        part_path: path,
-                        kind: ChartKind::Col,
-                        grouping: None,
-                        title: None,
-                        series: vec![],
-                        workbook_part: None,
-                        external_data: false,
+                    match charts::parse_chart(self.parts, &path, shape_id, rid) {
+                        Ok(summary) => return Ok(GraphicFrameKind::Chart(summary)),
+                        Err(PptxError::Unsupported(_)) => {
+                            let root = parse(&self.parts.read_utf8(&path)?)?;
+                            descendant(&root, uri, "plotArea")
+                                .and_then(|area| {
+                                    area.children
+                                        .iter()
+                                        .find(|c| c.uri == uri && c.name.ends_with("Chart"))
+                                })
+                                .map(|c| c.name.clone())
+                        }
+                        Err(e) => return Err(e),
                     }
+                };
+                GraphicFrameKind::Chart(ChartSummary {
+                    shape_id,
+                    rel_id: rid.into(),
+                    part_path: path,
+                    kind: ChartKind::Unsupported,
+                    raw_family,
+                    grouping: None,
+                    title: None,
+                    series: vec![],
+                    workbook_part: None,
+                    external_data: false,
                 })
             }
             "http://schemas.openxmlformats.org/drawingml/2006/diagram" => {
@@ -321,10 +381,10 @@ impl Reader<'_> {
                             .filter_map(|k| r.attr_ns(NS_REL, k).map(Into::into))
                     })
                     .collect();
-                let fallback_drawing = self
-                    .rels
-                    .iter()
-                    .find(|r| r.rel_type.ends_with("/diagramDrawing") && !r.is_external())
+                let dm = data
+                    .child(uri, "relIds")
+                    .and_then(|n| n.attr_ns(NS_REL, "dm"));
+                let fallback_drawing = diagram_drawing(self.parts, self.part, self.rels, dm)?
                     .map(|r| resolve_rel_target(self.part, &r.target))
                     .transpose()?;
                 GraphicFrameKind::SmartArt {
@@ -387,7 +447,7 @@ impl Reader<'_> {
         let kind = match s.name.as_str() {
             "sp" => {
                 let mut fill = pr.map(text::parse_fill).unwrap_or_default();
-                if fill == FillSpec::Inherit {
+                if fill == FillSpec::Inherit && pr.and_then(|p| p.a("grpFill")).is_none() {
                     fill = style_color("fillRef").unwrap_or_default();
                 }
                 let text = s
@@ -689,6 +749,31 @@ pub fn move_resize_rotate_shape(
     Ok(())
 }
 
+fn node_range(s: &Element) -> Range<usize> {
+    match &s.alt_wrapper {
+        Some(w) if w.single_child => w.span.start..w.span.end,
+        _ => s.range(),
+    }
+}
+
+fn moved_xml(xml: &str, s: &Element) -> Result<String> {
+    let Some(wrapper) = s.alt_wrapper.as_ref().filter(|w| !w.single_child) else {
+        return Ok(xml[node_range(s)].into());
+    };
+    let mut open = s.open(xml).to_owned();
+    for (prefix, uri) in &wrapper.xmlns {
+        if s.namespaces.get(prefix) == Some(uri) {
+            let key = if prefix.is_empty() {
+                "xmlns".into()
+            } else {
+                format!("xmlns:{prefix}")
+            };
+            open = patch_attr(&open, &key, Some(uri))?;
+        }
+    }
+    Ok(open + &xml[s.body..s.span.end])
+}
+
 pub fn reorder_shape_z(
     w: &mut WorkingParts<'_>,
     part: &str,
@@ -701,12 +786,15 @@ pub fn reorder_shape_z(
     let at = shapes(parent)
         .filter(|n| id(n) != Some(shape_id))
         .nth(index)
-        .map_or_else(|| before(parent, &["extLst"]), |n| n.span.start);
+        .map_or_else(|| before(parent, &["extLst"]), |n| node_range(n).start);
     w.stage(
         part,
         splice(
             &xml,
-            vec![(s.range(), String::new()), (at..at, xml[s.range()].into())],
+            vec![
+                (node_range(s), String::new()),
+                (at..at, moved_xml(&xml, s)?),
+            ],
         )?,
     );
     Ok(())
@@ -730,6 +818,63 @@ fn detach(tree: &Element, removed: &[u32], changes: &mut Vec<Change>) {
     }
 }
 
+// Only prune references lost in this edit, including those in unselected MC branches.
+pub(crate) fn removed_rels(
+    w: &WorkingParts<'_>,
+    part: &str,
+    before: &str,
+    after: &str,
+) -> Result<Vec<Relationship>> {
+    fn ids(root: &Element) -> BTreeSet<&str> {
+        slide_ops::nodes(root)
+            .flat_map(|n| {
+                n.attrs.iter().filter_map(|(key, value)| {
+                    let (prefix, _) = key.split_once(':')?;
+                    (n.namespaces.get(prefix)? == NS_REL).then_some(value.as_str())
+                })
+            })
+            .collect()
+    }
+    let before = scan(before, None)?;
+    let after = scan(after, None)?;
+    let rels = w.read_rels(part)?;
+    let mut old = ids(&before);
+    let mut new = ids(&after);
+    // SmartArt drawing IDs live in the data model, not the slide markup.
+    if rels.iter().any(|r| {
+        r.rel_type.ends_with("/diagramData")
+            && old.contains(r.id.as_str())
+            && !new.contains(r.id.as_str())
+    }) {
+        for data in rels.iter().filter(|r| r.rel_type.ends_with("/diagramData")) {
+            if let Some(drawing) = diagram_drawing(w, part, &rels, Some(&data.id))? {
+                for refs in [&mut old, &mut new] {
+                    if refs.contains(data.id.as_str()) {
+                        refs.insert(&drawing.id);
+                    }
+                }
+            }
+        }
+    }
+    let mut removed = Vec::new();
+    for r in &rels {
+        if !old.contains(r.id.as_str()) || new.contains(r.id.as_str()) {
+            continue;
+        }
+        // A notes page has an implicit backlink, sometimes reused for a jump.
+        if after.is(NS_PML, "notes") && r.rel_type == REL_SLIDE && !r.is_external() {
+            let target = resolve_rel_target(part, &r.target)?;
+            if slide_ops::related(w, &target, REL_NOTES_SLIDE)?
+                .is_some_and(|p| p.eq_ignore_ascii_case(part))
+            {
+                continue;
+            }
+        }
+        removed.push(r.clone());
+    }
+    Ok(removed)
+}
+
 pub fn delete_shape(w: &mut WorkingParts<'_>, part: &str, shape_id: u32) -> Result<Vec<u32>> {
     let xml = w.read_utf8(part)?;
     let root = parse(&xml)?;
@@ -738,9 +883,41 @@ pub fn delete_shape(w: &mut WorkingParts<'_>, part: &str, shape_id: u32) -> Resu
     let mut nodes = vec![];
     walk(shape, Affine2D::identity(), &mut nodes);
     removed.extend(nodes.iter().filter_map(|(n, _)| id(n)));
-    let mut edits = vec![(shape.range(), String::new())];
+    let mut edits = vec![(node_range(shape), String::new())];
     detach(tree(&root)?, &removed, &mut edits);
-    w.stage(part, splice(&xml, edits)?);
+    let updated = splice(&xml, edits)?;
+    let lost = removed_rels(w, part, &xml, &updated)?;
+    w.stage(part, updated);
+    for r in lost {
+        w.remove_rel(part, &r.id)?;
+        if !r.is_external()
+            && matches!(
+                r.rel_type.rsplit('/').next(),
+                Some(
+                    "chart"
+                        | "chartEx"
+                        | "image"
+                        | "video"
+                        | "audio"
+                        | "media"
+                        | "oleObject"
+                        | "package"
+                        | "diagramData"
+                        | "diagramLayout"
+                        | "diagramQuickStyle"
+                        | "diagramColors"
+                        | "diagramDrawing"
+                )
+            )
+        {
+            let path = resolve_rel_target(part, &r.target)?;
+            if slide_ops::inbound(w, &path)? == 0 {
+                let main = slide_ops::related(w, "", REL_OFFICE_DOCUMENT)?
+                    .unwrap_or_else(|| "ppt/presentation.xml".into());
+                slide_ops::collect(w, &main, &path)?;
+            }
+        }
+    }
     Ok(removed)
 }
 
@@ -775,8 +952,8 @@ pub fn group_shapes(w: &mut WorkingParts<'_>, part: &str, shape_ids: &[u32]) -> 
             r.max(x.off_x + x.ext_cx),
             b.max(x.off_y + x.ext_cy),
         ));
-        children += &xml[s.range()];
-        changes.push((s.range(), String::new()));
+        children += &moved_xml(&xml, s)?;
+        changes.push((node_range(s), String::new()));
     }
     let (l, t, r, b) = bounds.unwrap();
     let x = Transform2D {
@@ -1004,7 +1181,7 @@ fn add_drawing(
     }
     let body = d
         .body
-        .map(|t| text::shape_text_xml(w, part, t, None))
+        .map(|t| text::render_text_body_with_rels(w, part, "p:txBody", t, None, &w.slide_ids()?))
         .transpose()?
         .unwrap_or_default();
     append_shape(w, part, |id| {
@@ -1055,13 +1232,14 @@ fn update_drawing(
     if s.name != if connector { "cxnSp" } else { "sp" } {
         return Err(PptxError::InvalidPptx("wrong shape kind".into()));
     }
+    let slide_ids = w.slide_ids()?;
     let old_node = Reader {
         parts: w,
         xml: &xml,
         part,
         rels: &w.read_rels(part)?,
         inheritance: &Inheritance::default(),
-        slide_ids: &BTreeMap::new(),
+        slide_ids: &slide_ids,
     }
     .node(s, Frame::root())?;
     let previous = drawing(&old_node, connector)?;
@@ -1111,6 +1289,11 @@ fn update_drawing(
     let pr = s
         .p("spPr")
         .ok_or_else(|| PptxError::InvalidPptx("missing spPr".into()))?;
+    if shape.raw_xfrm.is_none() {
+        if let Some(x) = pr.a("xfrm") {
+            edits.push((x.range(), String::new()));
+        }
+    }
     let old_geom = pr.a("prstGeom").or_else(|| pr.a("custGeom"));
     let mut pending = String::new();
     let mut property = |old: Option<&Element>, at, new: String| {
@@ -1166,7 +1349,7 @@ fn update_drawing(
     }
     if previous.body != d.body {
         if let Some(body) = d.body {
-            edits.push(text::text_change(w, part, &xml, s, body)?);
+            edits.push(text::text_change(w, part, &xml, s, body, &slide_ids)?);
         } else if let Some(old) = s.p("txBody") {
             edits.push((old.range(), String::new()));
         }
@@ -1183,6 +1366,9 @@ fn update_drawing(
     } else {
         updated
     };
+    if previous.body != d.body {
+        return text::stage_text_edit(w, part, &xml, updated);
+    }
     w.stage(part, updated);
     Ok(())
 }
@@ -1202,7 +1388,7 @@ fn add_media(w: &mut WorkingParts<'_>, part: &str, bytes: &[u8]) -> Result<Strin
         other => other.trim_start_matches("image/"),
     };
     let path = w.next_part_path("ppt/media/image", ext);
-    w.ensure_ct_default(ext, image.mime)?;
+    w.ensure_ct_for_part(&path, ext, image.mime)?;
     let id = w.ensure_rel(part, REL_IMAGE, &text::relative_path(part, &path), false)?;
     w.stage(&path, bytes);
     Ok(id)

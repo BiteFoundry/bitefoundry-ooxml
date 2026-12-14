@@ -670,3 +670,91 @@ fn drawing_order_picture_crop_and_related_styles() -> Result<()> {
     assert!(saved.sections().is_empty());
     Ok(())
 }
+
+#[test]
+fn set_text_and_update_shape_rebind_live_jumps_and_preserve_metadata() -> Result<()> {
+    let d = PptxDeck::blank()?;
+    let mut text = body("jump");
+    text.paragraphs[0].runs[0].hyperlink = Some(HyperlinkAction::SlideJump {
+        rel_id: String::new(),
+        target_slide_id: 257,
+    });
+    let saved = edited(
+        &d,
+        &[
+            AddSlide {
+                index: 1,
+                layout_part: d.slides()[0].layout_part.clone().unwrap(),
+            },
+            AddShape {
+                slide_id: 256,
+                shape: shape("box", 1),
+            },
+            SetText {
+                slide_id: 256,
+                shape_id: 2,
+                text,
+            },
+        ],
+    )?;
+    let mut node = saved.shapes(256)?.remove(0);
+    let Some(HyperlinkAction::SlideJump {
+        rel_id,
+        target_slide_id: 257,
+    }) = &first_run(&node).hyperlink
+    else {
+        panic!()
+    };
+    let stale = rel_id.clone();
+    node.name = "renamed".into();
+    let renamed = edited(
+        &saved,
+        &[UpdateShape {
+            slide_id: 256,
+            shape: Box::new(node),
+        }],
+    )?;
+    assert_eq!(
+        renamed.package().read_part_xml_utf8(SLIDE)?,
+        saved
+            .package()
+            .read_part_xml_utf8(SLIDE)?
+            .replace(r#"name="box""#, r#"name="renamed""#)
+    );
+    let mut node = renamed.shapes(256)?.remove(0);
+    node.raw_xfrm = None;
+    let ShapeKind::Shape { text: Some(t), .. } = &mut node.kind else {
+        panic!()
+    };
+    t.paragraphs[0].runs[0].hyperlink = Some(HyperlinkAction::SlideJump {
+        rel_id: stale.clone(),
+        target_slide_id: 256,
+    });
+    let changed = edited(
+        &renamed,
+        &[UpdateShape {
+            slide_id: 256,
+            shape: Box::new(node),
+        }],
+    )?;
+    let node = changed.shapes(256)?.remove(0);
+    assert_eq!(node.raw_xfrm, None);
+    assert!(
+        matches!(&first_run(&node).hyperlink,Some(HyperlinkAction::SlideJump{target_slide_id:256,rel_id}) if rel_id!=&stale)
+    );
+    let rels = WorkingParts::new(changed.package()).read_rels(SLIDE)?;
+    assert!(!rels.iter().any(|r| r.id == stale));
+    let cleared = edited(
+        &changed,
+        &[SetText {
+            slide_id: 256,
+            shape_id: 2,
+            text: body("plain"),
+        }],
+    )?;
+    assert!(!WorkingParts::new(cleared.package())
+        .read_rels(SLIDE)?
+        .iter()
+        .any(|r| r.rel_type == xml_util::REL_SLIDE));
+    Ok(())
+}

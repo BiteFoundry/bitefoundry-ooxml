@@ -677,3 +677,263 @@ fn shared_chart_and_book_split_on_one_series_write() -> Result<()> {
     assert_eq!(w.read(&second.workbook_part.unwrap())?, vec![8; 10]);
     Ok(())
 }
+
+#[test]
+fn rich_cells_and_notes_keep_formatting_and_own_their_links() -> Result<()> {
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    let target_id = add_slide(&mut w, MAIN, 1, LAYOUT)?;
+    let mut rich = text("  東京 & 서울 ");
+    rich.props.anchor = Some(TextAnchor::Bottom);
+    let p = &mut rich.paragraphs[0];
+    p.level = 11;
+    p.style.align = Some(TextAlign::Center);
+    p.style.bullet = Some(BulletSpec::Char("•".into()));
+    let r = &mut p.runs[0];
+    r.style.latin = Some("Custom".into());
+    r.style.ea = Some("한글".into());
+    r.style.cs = Some("Complex".into());
+    r.hyperlink = Some(HyperlinkAction::External(
+        "https://example.org/?a=1&b=2".into(),
+    ));
+    p.runs.push(TextRun {
+        line_break: true,
+        ..Default::default()
+    });
+    p.runs.push(TextRun {
+        text: "2".into(),
+        field_type: Some("slidenum".into()),
+        hyperlink: Some(HyperlinkAction::SlideJump {
+            rel_id: "rId1".into(),
+            target_slide_id: target_id,
+        }),
+        ..Default::default()
+    });
+    let mut t = table();
+    t.rows[0].cells[0].text = rich.clone();
+    let id = set_table(&mut w, S, None, None, &t)?;
+    set_notes(&mut w, S, &rich)?;
+    let notes = target(&w, S, REL_NOTES_SLIDE);
+    let list = r#"<a:lstStyle><a:lvl1pPr marL="123" local:extra="test"/></a:lstStyle>"#;
+    let attrs = r#"marL="1" marR="2" marT="3" marB="4" anchor="ctr""#;
+    for path in [S, &notes] {
+        let src = w
+            .read_utf8(path)?
+            .replacen("<a:txBody>", r#"<a:txBody xmlns:local="urn:extra">"#, 1)
+            .replacen("<p:txBody>", r#"<p:txBody xmlns:local="urn:extra">"#, 1)
+            .replacen("<a:lstStyle/>", list, 1)
+            .replacen("<a:bodyPr ", r#"<a:bodyPr rot="60000" "#, 1)
+            .replacen("<a:tcPr>", &format!("<a:tcPr {attrs}>"), 1);
+        w.stage(path, src);
+    }
+    let x = Transform2D {
+        off_x: 555,
+        ext_cx: 600,
+        ext_cy: 800,
+        ..Default::default()
+    };
+    let parsed = read_tables(&w, S)?.remove(0).1;
+    set_table(&mut w, S, Some(id), Some(x), &parsed)?;
+    let body = read_notes(&w, S)?.unwrap().body;
+    set_notes(&mut w, S, &body)?;
+    let saved = reopen(&d, w)?;
+    assert_eq!(saved.shapes(256)?[0].raw_xfrm, Some(x));
+    let mut w = WorkingParts::new(saved.package());
+    assert!(w.read_utf8(S)?.contains(attrs));
+    let cell = &saved.tables(256)?[0].1.rows[0].cells[0].text;
+    let note = saved.notes(256)?.unwrap();
+    for (path, tx) in [(S, cell), (notes.as_str(), &note.body)] {
+        let xml = w.read_utf8(path)?;
+        for expected in [
+            list,
+            r#"xmlns:local="urn:extra""#,
+            r#"rot="60000""#,
+            r#"xml:space="preserve""#,
+            "<a:br/>",
+            "<a:fld ",
+        ] {
+            assert!(xml.contains(expected), "{path} {expected}");
+        }
+        assert_eq!(tx.props, rich.props);
+        let p = &tx.paragraphs[0];
+        assert_eq!(p.level, 8);
+        assert_eq!(p.style, rich.paragraphs[0].style);
+        assert_eq!(p.runs[0].style, rich.paragraphs[0].runs[0].style);
+        assert_eq!(p.runs[0].hyperlink, rich.paragraphs[0].runs[0].hyperlink);
+        assert_eq!(p.runs[2].field_type.as_deref(), Some("slidenum"));
+        assert!(
+            matches!(&p.runs[2].hyperlink,Some(HyperlinkAction::SlideJump{target_slide_id,..}) if *target_slide_id==target_id)
+        );
+    }
+    set_table(&mut w, S, Some(id), None, &table())?;
+    clear_notes(&mut w, S)?;
+    for path in [S, &notes] {
+        assert!(!w
+            .read_rels(path)?
+            .iter()
+            .any(|r| r.rel_type == REL_HYPERLINK
+                || (r.rel_type == REL_SLIDE
+                    && resolve_rel_target(path, &r.target).unwrap() == S2)));
+    }
+    assert_eq!(target(&w, &notes, REL_SLIDE), S);
+    Ok(())
+}
+
+#[test]
+fn demand_created_notes_have_master_mapping_and_placeholders() -> Result<()> {
+    for mapping in ["", r#"<other:clrMap bg1="dk2"/>"#] {
+        let d = PptxDeck::blank()?;
+        let mut w = WorkingParts::new(d.package());
+        let rel = w
+            .read_rels(MAIN)?
+            .into_iter()
+            .find(|r| r.rel_type == REL_NOTES_MASTER)
+            .unwrap();
+        w.remove_rel(MAIN, &rel.id)?;
+        let xml = w.read_utf8(MAIN)?;
+        let range = parse(&xml)?.p("notesMasterIdLst").unwrap().range();
+        w.stage(MAIN, splice(&xml, vec![(range, String::new())])?);
+        let master = target(&w, MAIN, REL_SLIDE_MASTER);
+        let xml = w.read_utf8(&master)?;
+        let map = parse(&xml)?.p("clrMap").unwrap().range();
+        w.stage(
+            &master,
+            splice(&xml, vec![(map, mapping.into())])?.replace(
+                "<p:sldMaster ",
+                &format!(r#"<p:sldMaster xmlns:other="{NS_PML}" "#),
+            ),
+        );
+        set_notes(&mut w, S, &text("new"))?;
+        let note = read_notes(&w, S)?.unwrap();
+        let master = w.read_utf8(&note.master_part.unwrap())?;
+        let slide = w.read_utf8(&note.part_path)?;
+        let root = parse(&master)?;
+        let map = root.p("clrMap").unwrap();
+        assert_eq!(map.attrs.len(), 12);
+        assert_eq!(
+            map.attr("bg1"),
+            Some(if mapping.is_empty() { "lt1" } else { "dk2" })
+        );
+        assert!(root.p("notesStyle").is_some());
+        for part in [master, slide] {
+            for kind in ["body", "sldImg"] {
+                assert!(part.contains(&format!(r#"type="{kind}""#)));
+            }
+        }
+        assert_eq!(
+            reopen(&d, w)?.notes(256)?.unwrap().body.paragraphs[0].runs[0].text,
+            "new"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn escaped_author_ids_and_reply_schema() -> Result<()> {
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    w.ensure_rel(MAIN, REL_AUTHORS_MODERN, "authors.xml", false)?;
+    w.stage("ppt/authors.xml",format!(r#"<p188:authorLst xmlns:p188="{NS_P188}"><p188:author name="Kim" id="x&amp;&quot;y"/></p188:authorLst>"#));
+    let id = add_comment(
+        &mut w,
+        S,
+        "Kim",
+        " first \r\n\n last ",
+        &CommentAnchor::Slide,
+    )?;
+    let reply = reply_comment(&mut w, S, &id, "Kim", " ok ")?;
+    assert!(matches!(
+        resolve_comment(&mut w, S, &reply, true),
+        Err(PptxError::Unsupported(_))
+    ));
+    let xml = w.read_utf8(&target(&w, S, REL_COMMENTS_MODERN))?;
+    let root = parse(&xml)?;
+    let cm = root.child(NS_P188, "cm").unwrap();
+    let child = cm
+        .child(NS_P188, "replyLst")
+        .unwrap()
+        .child(NS_P188, "reply")
+        .unwrap();
+    assert_eq!(child.attr("status"), None);
+    assert_eq!(cm.attr("status"), Some("active"));
+    assert_eq!(xml.matches(r#"xml:space="preserve""#).count(), 4);
+    let entries = read_comments(&w, S)?;
+    assert_eq!(entries[0].author_id, "x&\"y");
+    assert_eq!(entries[0].text, " first \n\n last ");
+    assert_eq!(entries[0].replies[0].author, "Kim");
+    Ok(())
+}
+
+#[test]
+fn legacy_indexes_use_author_identity_across_slides() -> Result<()> {
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    legacy(&mut w)?;
+    w.stage("ppt/commentAuthors.xml", format!(r#"<p:cmAuthorLst xmlns:p="{NS_PML}"><p:cmAuthor id="0" name="Lee" lastIdx="2"/><p:cmAuthor id="1" name="Lee" lastIdx="4"/><p:cmAuthor id="x&amp;&quot;y" name="Kim"/></p:cmAuthorLst>"#));
+    let path = target(&w, S, REL_COMMENTS_LEGACY);
+    w.stage(
+        &path,
+        w.read_utf8(&path)?
+            .replace(r#"authorId="0" idx="1""#, r#"authorId="1" idx="8""#),
+    );
+    duplicate_slide(&mut w, MAIN, 256, 1)?;
+    assert_eq!(read_comments(&w, S2)?[0].id, "1:9");
+    assert_eq!(
+        add_comment(&mut w, S, "Lee", "new", &CommentAnchor::Slide)?,
+        "0:3"
+    );
+    assert_eq!(
+        add_comment(&mut w, S, "Kim", "escaped", &CommentAnchor::Slide)?,
+        "x&\"y:1"
+    );
+    assert_eq!(read_comments(&w, S)?[2].author, "Kim");
+    Ok(())
+}
+
+#[test]
+fn table_theme_references_inside_borders_and_percentages() -> Result<()> {
+    let set = parse_table_styles(&format!(
+        r#"<a:tblStyleLst xmlns:a="{NS_DML}" def="X"><a:tblStyle styleId="X">
+    <a:wholeTbl><a:tcTxStyle b="on" i="off"/><a:tcStyle>
+    <a:tcBdr><a:insideH><a:lnRef idx="1"><a:schemeClr val="accent2"/></a:lnRef></a:insideH>
+    <a:insideV><a:ln w="37"/></a:insideV></a:tcBdr>
+    <a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef></a:tcStyle></a:wholeTbl>
+    <a:firstRow><a:tcTxStyle b="def"/></a:firstRow></a:tblStyle></a:tblStyleLst>"#
+    ))?;
+    let mut t = table();
+    let style = resolve_cell_style(&set, &t, 0, 1);
+    assert_eq!(
+        (style.text.bold, style.text.italic),
+        (Some(true), Some(false))
+    );
+    assert_eq!(
+        style.fill,
+        FillSpec::Solid(ColorSpec::Scheme("accent1".into(), vec![]))
+    );
+    assert_eq!(
+        style.borders["lnB"].fill,
+        FillSpec::Solid(ColorSpec::Scheme("accent2".into(), vec![]))
+    );
+    assert!(!style.borders.contains_key("lnT"));
+    assert_eq!(style.borders["lnR"].width_emu, Some(37));
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    t.rows[0].cells[0].fill = FillSpec::Gradient {
+        stops: vec![(50000, ColorSpec::Preset("red".into(), vec![]))],
+        angle_60k: None,
+        path: None,
+    };
+    t.rows[0].cells[1].fill = FillSpec::Blip {
+        rel_id: "img".into(),
+        crop: None,
+    };
+    set_table(&mut w, S, None, None, &t)?;
+    let xml = w.read_utf8(S)?;
+    assert!(xml.contains("<a:stretch><a:fillRect/></a:stretch>"));
+    w.stage(S, xml.replace("50000", "50%"));
+    assert_eq!(
+        read_tables(&w, S)?[0].1.rows[0].cells[0].fill,
+        t.rows[0].cells[0].fill
+    );
+    Ok(())
+}

@@ -595,3 +595,72 @@ fn media_headers() {
         assert_eq!(sniff_image(&bytes[..bytes.len() / 2]), None);
     }
 }
+
+#[test]
+fn xml_depth_boundary_counts_empty_elements() {
+    let nested = |n| "<x>".repeat(n) + "<leaf/>" + &"</x>".repeat(n);
+    assert!(parse(&nested(255)).is_ok());
+    assert!(
+        matches!(scan(&nested(256), None), Err(PptxError::InvalidPptx(s)) if s == "XML nesting depth limit exceeded")
+    );
+}
+
+#[test]
+fn conflicting_image_extension_and_equivalent_internal_targets() -> Result<()> {
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    let part = "ppt/media/image1.svg";
+    let slide = &d.slides()[0].part_path;
+    w.ensure_ct_default("svg", "application/octet-stream")?;
+    w.ensure_ct_for_part(part, "svg", "image/svg+xml")?;
+    let ct = parse(&w.read_utf8(CONTENT_TYPES)?)?;
+    assert!(ct
+        .children
+        .iter()
+        .any(|n| n.attr("Extension") == Some("svg")
+            && n.attr("ContentType") == Some("application/octet-stream")));
+    assert!(ct
+        .children
+        .iter()
+        .any(|n| n.attr("PartName") == Some("/ppt/media/image1.svg")
+            && n.attr("ContentType") == Some("image/svg+xml")));
+    assert_eq!(
+        w.ensure_rel(slide, REL_IMAGE, "../media/image1.svg", false)?,
+        w.ensure_rel(slide, REL_IMAGE, "/PPT/media/image1.svg", false)?
+    );
+    Ok(())
+}
+
+#[test]
+fn protected_template_noop_and_macro_enabled_content_type_without_project() -> Result<()> {
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    let main = d.main_part();
+    w.stage(
+        main,
+        w.read_utf8(main)?.replace(
+            "</p:presentation>",
+            r#"<p:modifyVerifier hashData="x"/></p:presentation>"#,
+        ),
+    );
+    w.ensure_ct_override(
+        main,
+        "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml",
+    )?;
+    let protected = patched(&d, w);
+    assert!(protected
+        .apply_edits(&[], &Default::default())?
+        .1
+        .deltas
+        .is_empty());
+    let mut w = WorkingParts::new(d.package());
+    w.ensure_ct_override(main, blank::PPTM_CT)?;
+    let enabled = patched(&d, w);
+    assert!(!enabled.has_vba_macros());
+    let dst = std::env::temp_dir().join(format!("no-project-{}.pptx", std::process::id()));
+    assert_eq!(
+        enabled.save_patched(&dst, &Default::default()),
+        Err(PptxError::MacroLossRequiresConsent)
+    );
+    Ok(())
+}

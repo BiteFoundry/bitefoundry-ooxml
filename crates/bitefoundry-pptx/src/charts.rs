@@ -135,6 +135,7 @@ pub fn parse_chart(
         rel_id: rel_id.into(),
         part_path: path.into(),
         kind,
+        raw_family: None,
         grouping,
         workbook_part,
         external_data,
@@ -296,6 +297,7 @@ fn family(kind: ChartKind, g: Option<ChartGrouping>, series: &str) -> String {
         Doughnut => "doughnutChart",
         Line => "lineChart",
         Scatter => "scatterChart",
+        Unsupported => return String::new(),
     };
     let mut out = format!("<c:{tag}>");
     if matches!(kind, Col | Bar) {
