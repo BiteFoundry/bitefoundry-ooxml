@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-docx"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "bitefoundry-opc",
  "bitefoundry-theme",
@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-opc"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "quick-xml",
  "zip",
@@ -94,8 +94,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-theme"
-version = "0.13.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.13.0#6fe66f5bc4dfe2a0c6dfb62a6d135d1ee7e03555"
+version = "0.13.1"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.13.1#d5feb6e5cb2918d8654dff7d96b32657542e9e34"
 dependencies = [
  "crossterm",
  "dirs",
@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-xlsx"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "bitefoundry-opc",
  "bitefoundry-theme",
