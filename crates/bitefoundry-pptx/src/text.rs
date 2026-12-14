@@ -472,7 +472,10 @@ pub fn render_text_body_xml(
     body: &TextBody,
     existing_lst_style: Option<&str>,
 ) -> Result<String> {
-    render_body(tag, body, existing_lst_style, |_| {
+    render_body(tag, body, existing_lst_style, |action| {
+        if let HyperlinkAction::SlideJump { rel_id, .. } = action {
+            return Ok(rel_id.clone());
+        }
         Err(PptxError::InvalidPptx(
             "external link needs a relationship".into(),
         ))
@@ -483,7 +486,7 @@ fn render_body(
     tag: &str,
     body: &TextBody,
     list: Option<&str>,
-    mut external: impl FnMut(&str) -> Result<String>,
+    mut bind: impl FnMut(&HyperlinkAction) -> Result<String>,
 ) -> Result<String> {
     if tag.split(':').count() > 2
         || !tag.split(':').all(|part| {
@@ -509,14 +512,18 @@ fn render_body(
             let link = match &r.hyperlink {
                 None => String::new(),
                 Some(HyperlinkAction::Builtin(a)) => link_xml(None, Some(a))?,
-                Some(HyperlinkAction::SlideJump { rel_id, .. }) => {
-                    link_xml(Some(rel_id), Some(JUMP))?
-                }
-                Some(HyperlinkAction::External(url)) => link_xml(Some(&external(url)?), None)?,
+                Some(action) => link_xml(
+                    Some(&bind(action)?),
+                    matches!(action, HyperlinkAction::SlideJump { .. }).then_some(JUMP),
+                )?,
             };
             let pr = run_props("rPr", &r.style, &link)?;
             if r.line_break {
-                xml += &format!("<a:br>{pr}</a:br>");
+                if pr.is_empty() {
+                    xml += "<a:br/>";
+                } else {
+                    xml += &format!("<a:br>{pr}</a:br>");
+                }
                 continue;
             }
             let space = if r.text.trim() != r.text || r.text.contains("  ") {
@@ -543,15 +550,68 @@ fn render_body(
     validated(xml + &format!("</{tag}>"))
 }
 
-pub(crate) fn shape_text_xml(
+pub fn render_text_body_with_rels(
     w: &mut WorkingParts<'_>,
     part: &str,
+    tag: &str,
     body: &TextBody,
-    list: Option<&str>,
+    existing_lst_style: Option<&str>,
+    slide_ids: &BTreeMap<String, u32>,
 ) -> Result<String> {
-    render_body("p:txBody", body, list, |url| {
-        w.ensure_rel(part, REL_HYPERLINK, url, true)
+    render_body(tag, body, existing_lst_style, |action| match action {
+        HyperlinkAction::External(url) => w.ensure_rel(part, REL_HYPERLINK, url, true),
+        HyperlinkAction::SlideJump {
+            target_slide_id, ..
+        } => {
+            let (target, _) = slide_ids
+                .iter()
+                .find(|(_, id)| *id == target_slide_id)
+                .ok_or_else(|| PptxError::NotFound(format!("slide {target_slide_id}")))?;
+            w.ensure_rel(part, REL_SLIDE, &relative_path(part, target), false)
+        }
+        HyperlinkAction::Builtin(_) => unreachable!(),
     })
+}
+
+pub(crate) fn edited_body(
+    w: &mut WorkingParts<'_>,
+    part: &str,
+    tag: &str,
+    body: &TextBody,
+    old: Option<&Element>,
+    xml: &str,
+    ids: &BTreeMap<String, u32>,
+) -> Result<String> {
+    let list = old.and_then(|tx| tx.a("lstStyle")).map(|n| &xml[n.range()]);
+    let mut new = render_text_body_with_rels(w, part, tag, body, list, ids)?;
+    if let Some(pr) = old.and_then(|tx| tx.a("bodyPr")) {
+        // Keep unmodeled options (rotation, columns, extensions) on text-only edits.
+        if body.props == props(pr)
+            || body.props == TextBodyProps::default() && body.xml_span.is_none()
+        {
+            let start = tag.len() + 2;
+            new.replace_range(
+                start..start + body_props(&body.props).len(),
+                &xml[pr.range()],
+            );
+        }
+    }
+    Ok(new)
+}
+
+pub(crate) fn stage_text_edit(
+    w: &mut WorkingParts<'_>,
+    part: &str,
+    before: &str,
+    after: String,
+) -> Result<()> {
+    for r in crate::shapes::removed_rels(w, part, before, &after)? {
+        if matches!(r.rel_type.as_str(), REL_HYPERLINK | REL_SLIDE) {
+            w.remove_rel(part, &r.id)?;
+        }
+    }
+    w.stage(part, after);
+    Ok(())
 }
 
 pub fn set_shape_text(
@@ -568,9 +628,8 @@ pub fn set_shape_text(
             "shape {shape_id} cannot contain text"
         )));
     }
-    let change = text_change(w, slide_part, &xml, shape, body)?;
-    w.stage(slide_part, splice(&xml, vec![change])?);
-    Ok(())
+    let change = text_change(w, slide_part, &xml, shape, body, &w.slide_ids()?)?;
+    stage_text_edit(w, slide_part, &xml, splice(&xml, vec![change])?)
 }
 
 pub(crate) fn text_change(
@@ -579,10 +638,10 @@ pub(crate) fn text_change(
     xml: &str,
     shape: &Element,
     body: &TextBody,
+    ids: &BTreeMap<String, u32>,
 ) -> Result<(std::ops::Range<usize>, String)> {
     let old = shape.p("txBody");
-    let list = old.and_then(|tx| tx.a("lstStyle")).map(|n| &xml[n.range()]);
-    let new = shape_text_xml(w, part, body, list)?;
+    let new = edited_body(w, part, "p:txBody", body, old, xml, ids)?;
     if let Some(tx) = old.filter(|t| !t.open(xml).ends_with("/>")) {
         // List styles may use prefixes declared on txBody itself.
         let mut open = tx.open(xml).to_owned();

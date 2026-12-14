@@ -6,7 +6,12 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
-fn replace_group(group: &[&Element], pairs: &[(&str, &str)], edits: &mut Vec<Change>) -> usize {
+fn replace_group(
+    xml: &str,
+    group: &[&Element],
+    pairs: &[(&str, &str)],
+    edits: &mut Vec<Change>,
+) -> Result<usize> {
     let mut text = String::new();
     let mut runs = vec![];
     for t in group {
@@ -40,10 +45,16 @@ fn replace_group(group: &[&Element], pairs: &[(&str, &str)], edits: &mut Vec<Cha
     }
     for (t, (_, s)) in group.iter().zip(runs) {
         if t.text != s {
+            if (s.trim() != s || s.contains("  ")) && t.attr("xml:space") != Some("preserve") {
+                edits.push((
+                    t.span.start..t.body,
+                    patch_attr(t.open(xml), "xml:space", Some("preserve"))?,
+                ));
+            }
             edits.push((t.body..t.close, xml_escape_text(&s).into_owned()))
         }
     }
-    matches.len()
+    Ok(matches.len())
 }
 fn replace(w: &mut WorkingParts<'_>, main: &str, pairs: &[(&str, &str)]) -> Result<usize> {
     for (_, v) in pairs {
@@ -54,15 +65,17 @@ fn replace(w: &mut WorkingParts<'_>, main: &str, pairs: &[(&str, &str)]) -> Resu
         let notes = related(w, &slide, REL_NOTES_SLIDE)?;
         for path in std::iter::once(slide).chain(notes) {
             let xml = w.read_utf8(&path)?;
-            let root = parse(&xml)?;
+            let root = scan(&xml, None)?;
             let mut edits = vec![];
-            for p in nodes(&root).filter(|n| n.is(NS_DML, "p")) {
+            for p in nodes(&root)
+                .filter(|n| n.is(NS_DML, "p") || n.is(NS_MC, "Choice") || n.is(NS_MC, "Fallback"))
+            {
                 let mut group = vec![];
                 for r in &p.children {
                     let t = r.a("t").filter(|n| !n.text.is_empty());
                     let linked = r.a("rPr").and_then(|pr| pr.a("hlinkClick")).is_some();
                     if !r.is(NS_DML, "r") || linked {
-                        count += replace_group(&group, pairs, &mut edits);
+                        count += replace_group(&xml, &group, pairs, &mut edits)?;
                         group.clear();
                         if !r.is(NS_DML, "r") {
                             continue;
@@ -70,13 +83,13 @@ fn replace(w: &mut WorkingParts<'_>, main: &str, pairs: &[(&str, &str)]) -> Resu
                     }
                     if let Some(t) = t {
                         if linked {
-                            count += replace_group(&[t], pairs, &mut edits)
+                            count += replace_group(&xml, &[t], pairs, &mut edits)?
                         } else {
                             group.push(t)
                         }
                     }
                 }
-                count += replace_group(&group, pairs, &mut edits);
+                count += replace_group(&xml, &group, pairs, &mut edits)?;
             }
             if !edits.is_empty() {
                 w.stage(&path, splice(&xml, edits)?)
