@@ -1,0 +1,679 @@
+use bitefoundry_opc::{rels_path_for, resolve_rel_target};
+use bitefoundry_pptx::{
+    charts::*, fill::*, notes_comments::*, sanitize::sanitize, slide_ops::*, tables::*,
+    xml_util::*, *,
+};
+use std::collections::BTreeMap;
+const MAIN: &str = "ppt/presentation.xml";
+const S: &str = "ppt/slides/slide1.xml";
+const S2: &str = "ppt/slides/slide2.xml";
+const LAYOUT: &str = "ppt/slideLayouts/slideLayout5.xml";
+fn text(s: &str) -> TextBody {
+    TextBody {
+        paragraphs: vec![TextParagraph {
+            runs: vec![TextRun {
+                text: s.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+fn table() -> TableData {
+    TableData {
+        rows: vec![
+            TableRow {
+                height_emu: 200000,
+                cells: vec![TableCell::default(); 3]
+            };
+            3
+        ],
+        cols_emu: vec![100000; 3],
+        first_row: true,
+        first_col: true,
+        last_row: true,
+        last_col: true,
+        band_row: true,
+        band_col: true,
+        ..Default::default()
+    }
+}
+fn reopen(d: &PptxDeck, w: WorkingParts<'_>) -> Result<PptxDeck> {
+    for name in w
+        .part_names()
+        .iter()
+        .filter(|p| p.ends_with(".xml") || p.ends_with(".rels"))
+    {
+        scan(&w.read_utf8(name)?, None)?;
+        if let Some(src) = bitefoundry_opc::rels_source(name) {
+            assert!(src.is_empty() || w.has_part(&src));
+            for r in w.read_rels(&src)?.into_iter().filter(|r| !r.is_external()) {
+                let dst = resolve_rel_target(&src, &r.target)?;
+                assert!(w.has_part(&dst), "{src} -> {dst}");
+            }
+        }
+    }
+    let patch = w.into_patch_and_replay(false)?.0;
+    PptxDeck::from_bytes(d.save_patched_to_bytes(&patch)?, Default::default())
+}
+fn target(w: &WorkingParts<'_>, src: &str, kind: &str) -> String {
+    let r = w
+        .read_rels(src)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.rel_type == kind)
+        .unwrap();
+    resolve_rel_target(src, &r.target).unwrap()
+}
+fn add_xml(w: &mut WorkingParts<'_>, part: &str, end: &str, content: &str) {
+    let mut xml = w.read_utf8(part).unwrap();
+    xml.insert_str(xml.rfind(end).unwrap(), content);
+    w.stage(part, xml);
+}
+#[test]
+fn rectangular_merge_promotions_and_styles() -> Result<()> {
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    let mut t = table();
+    t.rows[0].cells[0].text = text("A & B");
+    merge_cells(&mut t, 0, 0, 2, 2)?;
+    assert!(merge_cells(&mut t, 1, 1, 2, 2).is_err());
+    insert_row(&mut t, 1, 44)?;
+    insert_col(&mut t, 1, 12)?;
+    validate_table_grid(&t)?;
+    assert_eq!(t.rows[0].cells[1].row_span, 3);
+    assert_eq!(t.rows[2].cells[0].grid_span, 3);
+    delete_row(&mut t, 0)?;
+    delete_col(&mut t, 0)?;
+    assert_eq!(t.rows[0].cells[0].text, text("A & B"));
+    let id = set_table(&mut w, S, None, None, &t)?;
+    let (_, mut t) = read_tables(&w, S)?.remove(0);
+    validate_table_grid(&t)?;
+    assert!(t.rows[1].cells[1].h_merge && t.rows[1].cells[1].v_merge);
+    t.rows[1].cells[1].h_merge = false;
+    assert!(validate_table_grid(&t).is_err());
+    t.rows[1].cells[1].h_merge = true;
+    unmerge_cells(&mut t, 1, 1)?;
+    let mut styles =
+        format!(r#"<a:tblStyleLst xmlns:a="{NS_DML}" def="X"><a:tblStyle styleId="X">"#);
+    for key in [
+        "wholeTbl", "band1H", "band1V", "lastCol", "firstCol", "lastRow", "seCell", "swCell",
+        "firstRow", "neCell", "nwCell",
+    ] {
+        styles += &format!(
+            r#"<a:{key}><a:tcStyle><a:fill><a:solidFill><a:schemeClr val="{key}"/></a:solidFill></a:fill></a:tcStyle></a:{key}>"#
+        );
+    }
+    let set = parse_table_styles(&(styles + "</a:tblStyle></a:tblStyleLst>"))?;
+    for (r, c, key) in [
+        (0, 0, "nwCell"),
+        (0, 2, "neCell"),
+        (1, 1, "band1V"),
+        (2, 0, "swCell"),
+        (2, 2, "seCell"),
+        (1, 0, "firstCol"),
+        (0, 1, "firstRow"),
+    ] {
+        assert_eq!(
+            resolve_cell_style(&set, &t, r, c).fill,
+            FillSpec::Solid(ColorSpec::Scheme(key.into(), vec![]))
+        );
+    }
+    t.rows[0].cells[0].fill = FillSpec::None;
+    t.rows[0].cells[0].borders.insert(
+        "lnT".into(),
+        LineSpec {
+            width_emu: Some(10),
+            ..Default::default()
+        },
+    );
+    set_table(&mut w, S, Some(id), None, &t)?;
+    let d = reopen(&d, w)?;
+    let tables = read_tables(&WorkingParts::new(d.package()), S)?;
+    assert_eq!(tables.len(), 1);
+    let style = resolve_cell_style(&set, &tables[0].1, 0, 0);
+    assert_eq!(style.fill, FillSpec::None);
+    assert_eq!(style.borders["lnT"].width_emu, Some(10));
+    Ok(())
+}
+fn payload(kind: ChartKind, n: u8) -> ChartEditPayload {
+    ChartEditPayload {
+        kind: Some(kind),
+        title: Some("Chart <1>".into()),
+        series: Some(vec![ChartSeriesData {
+            name: "Revenue & tax".into(),
+            categories: if kind == ChartKind::Scatter {
+                vec![]
+            } else {
+                vec!["Jan".into(), "Feb".into(), "Mar".into()]
+            },
+            values: vec![Some(2.), None, Some(f64::from(n))],
+            x_values: if kind == ChartKind::Scatter {
+                vec![Some(3.), Some(6.), Some(7.)]
+            } else {
+                vec![]
+            },
+            color: Some(ColorSpec::Scheme(
+                "accent1".into(),
+                vec![ColorTransform::Tint(50000)],
+            )),
+        }]),
+        workbook_bytes: Some(vec![n; 10]),
+        ..Default::default()
+    }
+}
+#[test]
+fn chart_families_and_workbook_sync() -> Result<()> {
+    use ChartKind::*;
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    for kind in [Bar, Col, Area, Line, Pie, Doughnut, Scatter] {
+        let p = payload(kind, 4);
+        let id = upsert_chart(&mut w, S, None, None, &p)?;
+        let c = read_charts(&w, S)?.pop().unwrap();
+        assert_eq!(c.shape_id, id);
+        assert_eq!(c.kind, kind);
+        assert_eq!(c.title, p.title);
+        assert_eq!(c.series, p.series.unwrap());
+        assert!(!c.external_data);
+    }
+    let d = reopen(&d, w)?;
+    let mut w = WorkingParts::new(d.package());
+    let c = &read_charts(&w, S)?[0];
+    let book = c.workbook_part.as_ref().unwrap();
+    let id = Some(c.shape_id);
+    let title = ChartEditPayload {
+        title: Some("New & changed".into()),
+        style: Some(4),
+        ..Default::default()
+    };
+    upsert_chart(&mut w, S, id, None, &title)?;
+    assert_eq!(read_charts(&w, S)?[0].title, title.title);
+    assert_eq!(w.read(book)?, vec![4; 10]);
+    let prev = w.read(&c.part_path)?;
+    let mut p = payload(Bar, 11);
+    p.workbook_bytes = None;
+    assert!(matches!(
+        upsert_chart(&mut w, S, id, None, &p),
+        Err(PptxError::ChartExternalData(_))
+    ));
+    assert_eq!(prev, w.read(&c.part_path)?);
+    let p = payload(Bar, 11);
+    upsert_chart(&mut w, S, id, None, &p)?;
+    assert_eq!(read_charts(&w, S)?[0].series, p.series.unwrap());
+    assert_eq!(w.read(book)?, vec![11; 10]);
+    assert!(w.read_utf8(&c.part_path)?.contains("Sheet1!$B$2:$B$4"));
+    let xml = w.read_utf8(&c.part_path)?;
+    for formula in [
+        "Other!$B$2:$B$4",
+        "Sheet1!$B$2:$C$4",
+        "Sheet1!XFE2",
+        "SUM(A3:A6)",
+    ] {
+        w.stage(&c.part_path, xml.replace("Sheet1!$B$2:$B$4", formula));
+        assert!(matches!(
+            upsert_chart(&mut w, S, id, None, &payload(Bar, 6)),
+            Err(PptxError::ChartExternalData(_))
+        ));
+    }
+    w.stage(&c.part_path, xml);
+    let rel = rels_path_for(&c.part_path);
+    w.stage(
+        &rel,
+        w.read_utf8(&rel)?
+            .replace(" Target=", r#" TargetMode="External" Target="#),
+    );
+    assert!(read_charts(&w, S)?[0].external_data);
+    assert!(matches!(
+        upsert_chart(&mut w, S, id, None, &payload(Bar, 6)),
+        Err(PptxError::ChartExternalData(_))
+    ));
+    assert_eq!(w.read(book)?, vec![11; 10]);
+    Ok(())
+}
+#[test]
+fn copy_on_write_and_chart_deletion() -> Result<()> {
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    let id = upsert_chart(&mut w, S, None, None, &payload(ChartKind::Line, 4))?;
+    add_slide(&mut w, MAIN, 1, LAYOUT)?;
+    w.stage(S2, w.read(S)?);
+    w.stage(&rels_path_for(S2), w.read(&rels_path_for(S))?);
+    let first = read_charts(&w, S)?.remove(0);
+    upsert_chart(
+        &mut w,
+        S2,
+        Some(id),
+        None,
+        &ChartEditPayload {
+            title: Some("Only second".into()),
+            ..Default::default()
+        },
+    )?;
+    let copy = read_charts(&w, S2)?.remove(0);
+    assert_ne!(first.part_path, copy.part_path);
+    assert_eq!(first.workbook_part, copy.workbook_part);
+    upsert_chart(&mut w, S2, Some(id), None, &payload(ChartKind::Line, 8))?;
+    let second = read_charts(&w, S2)?.remove(0);
+    assert_ne!(first.workbook_part, second.workbook_part);
+    assert_eq!(read_charts(&w, S)?[0], first);
+    assert_eq!(w.read(first.workbook_part.as_ref().unwrap())?, vec![4; 10]);
+    delete_chart(&mut w, S2, id)?;
+    assert!(!w.has_part(&second.part_path));
+    assert!(!w.has_part(&second.workbook_part.unwrap()));
+    assert!(w.has_part(&first.part_path));
+    assert!(!w
+        .read_utf8(overlay::CONTENT_TYPES)?
+        .contains(&second.part_path));
+    Ok(())
+}
+#[test]
+fn notes_match_only_explicit_body() -> Result<()> {
+    let d = PptxDeck::from_bytes(
+        include_bytes!("../../bitefoundry-opc/tests/fixtures/deck_kr.pptx").to_vec(),
+        Default::default(),
+    )?;
+    let mut w = WorkingParts::new(d.package());
+    let path = "ppt/notesSlides/notesSlide1.xml";
+    let slide = target(&w, path, REL_SLIDE);
+    let original = read_notes(&w, &slide)?.unwrap();
+    assert_eq!(
+        original.body.paragraphs[0].runs[0].text,
+        "발표자 메모: Q4 실적 하이라이트"
+    );
+    w.stage(path, w.read_utf8(path)?.replace("idx=\"0\"", "idx=\"1\""));
+    set_notes(&mut w, &slide, &text("edited"))?;
+    assert!(w.read_utf8(path)?.contains("Slide Image Placeholder"));
+    assert_eq!(
+        read_notes(&w, &slide)?.unwrap().body.paragraphs[0].runs[0].text,
+        "edited"
+    );
+    clear_notes(&mut w, &slide)?;
+    assert!(!w.read_utf8(path)?.contains("edited"));
+    Ok(())
+}
+
+fn legacy(w: &mut WorkingParts<'_>) -> Result<()> {
+    let path = "ppt/comments/comment1.xml";
+    w.ensure_rel(S, REL_COMMENTS_LEGACY, "../comments/comment1.xml", false)?;
+    w.ensure_rel(
+        MAIN,
+        REL_COMMENT_AUTHORS_LEGACY,
+        "commentAuthors.xml",
+        false,
+    )?;
+    w.stage("ppt/commentAuthors.xml",format!(r#"<p:cmAuthorLst xmlns:p="{NS_PML}"><p:cmAuthor id="0" name="Lee" lastIdx="1" initials="L" clrIdx="0"/></p:cmAuthorLst>"#));
+    w.stage(path,format!(r#"<p:cmLst xmlns:p="{NS_PML}"><p:cm authorId="0" idx="1"><p:pos x="2" y="4"/><p:text>Old</p:text></p:cm></p:cmLst>"#));
+    w.ensure_ct_override(
+        path,
+        "application/vnd.openxmlformats-officedocument.presentationml.comments+xml",
+    )
+}
+#[test]
+fn native_comment_threads() -> Result<()> {
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    legacy(&mut w)?;
+    let old = add_comment(&mut w, S, "Lee", "Two", &CommentAnchor::Pos(3, 4))?;
+    assert_eq!(read_comments(&w, S)?[1].format, CommentFormat::Legacy);
+    assert!(!w.has_part("ppt/authors.xml"));
+    assert!(matches!(
+        reply_comment(&mut w, S, &old, "A", "No"),
+        Err(PptxError::Unsupported(_))
+    ));
+    assert!(matches!(
+        resolve_comment(&mut w, S, &old, true),
+        Err(PptxError::Unsupported(_))
+    ));
+    w.ensure_rel(MAIN, REL_AUTHORS_MODERN, "authors.xml", false)?;
+    w.stage(
+        "ppt/authors.xml",
+        format!(r#"<p188:authorLst xmlns:p188="{NS_P188}"/>"#),
+    );
+    let anchor = CommentAnchor::TextRange {
+        shape_id: 7,
+        start: 2,
+        end: 8,
+    };
+    let id = add_comment(&mut w, S, "Kim", "Hi & bye", &anchor)?;
+    let reply = reply_comment(&mut w, S, &id, "Park", "Reply")?;
+    resolve_comment(&mut w, S, &id, true)?;
+    let all = read_comments(&w, S)?;
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].text, "Old");
+    assert_eq!(all[2].anchor, anchor);
+    assert_eq!(all[2].replies[0].author, "Park");
+    assert_eq!(all[2].resolved, Some(true));
+    assert_eq!(all[2].format, CommentFormat::Modern365);
+    assert_eq!(all[2].text, "Hi & bye");
+    delete_comment(&mut w, S, &reply)?;
+    delete_comment(&mut w, S, &old)?;
+    assert_eq!(read_comments(&w, S)?.len(), 2);
+    assert_eq!(
+        w.read_rels(MAIN)?
+            .iter()
+            .filter(|r| r.rel_type == REL_AUTHORS_MODERN)
+            .count(),
+        1
+    );
+    Ok(())
+}
+fn jump(w: &mut WorkingParts<'_>, slide: &str, target: &str) -> Result<String> {
+    let r = w.ensure_rel(slide, REL_SLIDE, target, false)?;
+    add_xml(
+        w,
+        slide,
+        "</p:spTree>",
+        &format!(
+            r#"<p:sp><p:txBody><a:p><a:r><a:rPr><a:hlinkClick r:id="{r}" action="ppaction://hlinksldjump"/></a:rPr><a:t>jump text</a:t></a:r></a:p></p:txBody></p:sp>"#
+        ),
+    );
+    Ok(r)
+}
+#[test]
+fn duplicate_private_parts_and_circular_gc() -> Result<()> {
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    set_notes(&mut w, S, &text("Speaker"))?;
+    let original_notes = target(&w, S, REL_NOTES_SLIDE);
+    let cid = add_comment(&mut w, S, "A", "Thread", &CommentAnchor::Slide)?;
+    reply_comment(&mut w, S, &cid, "B", "Reply")?;
+    let comments = target(&w, S, REL_COMMENTS_MODERN);
+    upsert_chart(&mut w, S, None, None, &payload(ChartKind::Col, 2))?;
+    let chart = read_charts(&w, S)?.remove(0);
+    let self_id = jump(&mut w, S, "slide1.xml")?;
+    let other = add_slide(&mut w, MAIN, 1, LAYOUT)?;
+    let other_id = jump(&mut w, S, "slide2.xml")?;
+    jump(&mut w, S2, "slide1.xml")?;
+    w.stage("ppt/media/shared.png", vec![1]);
+    w.ensure_rel(S, REL_IMAGE, "../media/shared.png", false)?;
+    let clone = duplicate_slide(&mut w, MAIN, 256, 1)?;
+    let s3 = "ppt/slides/slide3.xml";
+    let copy = read_charts(&w, s3)?.remove(0);
+    assert_ne!(copy.part_path, chart.part_path);
+    assert_ne!(copy.workbook_part, chart.workbook_part);
+    assert_ne!(read_comments(&w, s3)?[0].id, cid);
+    assert!(w
+        .read_utf8(&target(&w, s3, REL_COMMENTS_MODERN))?
+        .contains(&format!("sldId=\"{clone}\"")));
+    assert_eq!(target(&w, &target(&w, s3, REL_NOTES_SLIDE), REL_SLIDE), s3);
+    for (id, dest) in [(self_id, s3), (other_id, S2)] {
+        let r = w.read_rels(s3)?.into_iter().find(|r| r.id == id).unwrap();
+        assert_eq!(resolve_rel_target(s3, &r.target)?, dest);
+    }
+    w.stage("ppt/media/unrelated.png", vec![3]);
+    w.stage("ppt/media/only-choice.png", vec![2]);
+    w.ensure_rel(S, REL_IMAGE, "../media/only-choice.png", false)?;
+    let rid = w.ensure_rel(S2, REL_IMAGE, "../media/only-choice.png", false)?;
+    add_xml(
+        &mut w,
+        S2,
+        "</p:spTree>",
+        &format!(
+            r#"<mc:AlternateContent xmlns:mc="{NS_MC}" xmlns:x="urn:other"><mc:Choice Requires="x"><a:blip r:embed="{rid}"/></mc:Choice><mc:Fallback/></mc:AlternateContent>"#
+        ),
+    );
+    let section = SectionInfo {
+        id: "sec".into(),
+        name: "A & B".into(),
+        slide_ids: vec![256, clone],
+    };
+    upsert_section(&mut w, MAIN, &section)?;
+    let rid = w
+        .read_rels(MAIN)?
+        .into_iter()
+        .find(|r| r.target == "slides/slide1.xml")
+        .unwrap()
+        .id;
+    add_xml(
+        &mut w,
+        MAIN,
+        "<p:extLst",
+        &format!(
+            r#"<p:custShowLst><p:custShow name="show" id="1"><p:sldLst><p:sld r:id="{rid}"/></p:sldLst></p:custShow></p:custShowLst>"#
+        ),
+    );
+    delete_slide(&mut w, MAIN, 256)?;
+    for part in [
+        S,
+        &original_notes,
+        &comments,
+        &chart.part_path,
+        &chart.workbook_part.unwrap(),
+    ] {
+        assert!(!w.has_part(part), "{part}");
+        assert!(!w.has_part(&rels_path_for(part)));
+    }
+    for part in [
+        "ppt/media/shared.png",
+        "ppt/media/unrelated.png",
+        "ppt/media/only-choice.png",
+        &copy.part_path,
+    ] {
+        assert!(w.has_part(part), "{part}")
+    }
+    assert!(w.read_utf8(S2)?.contains("jump text"));
+    assert!(!w.read_utf8(S2)?.contains("hlinkClick"));
+    assert!(!w.read_rels(S2)?.iter().any(|r| r.rel_type == REL_SLIDE));
+    reorder_slide(&mut w, MAIN, other, 0)?;
+    let d = reopen(&d, w)?;
+    assert_eq!(d.slides()[0].slide_id, other);
+    assert_eq!(d.sections()[0].slide_ids, [clone]);
+    assert!(d.custom_shows()[0].slide_rel_ids.is_empty());
+    Ok(())
+}
+#[test]
+fn timing_transition_layout_and_theme() -> Result<()> {
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    add_xml(
+        &mut w,
+        S,
+        "</p:sld>",
+        r#"<p:timing><p:tnLst><p:anim><p:cBhvr><p:tgtEl><p:spTgt spid="7"/></p:tgtEl></p:cBhvr></p:anim><p:set><p:cBhvr><p:tgtEl><p:spTgt spid="8"/></p:tgtEl></p:cBhvr></p:set></p:tnLst></p:timing>"#,
+    );
+    prune_timing_for_shapes(&mut w, S, &[7])?;
+    set_transition(
+        &mut w,
+        S,
+        Some(&TransitionSpec {
+            kind: "fade".into(),
+            duration_ms: Some(300),
+            ..Default::default()
+        }),
+    )?;
+    let xml = w.read_utf8(S)?;
+    assert!(!xml.contains("<p:anim"));
+    assert!(xml.contains("spid=\"8\""));
+    assert!(xml.find("p:transition") < xml.find("p:timing"));
+    set_transition(&mut w, S, None)?;
+    let master = &d.masters()[0].part_path;
+    assert!(apply_theme(&mut w, master, "<bad/>").is_err());
+    let theme = w
+        .read_utf8(&target(&w, master, REL_THEME))?
+        .replace("Default", "New");
+    apply_theme(&mut w, master, &theme)?;
+    let layout = "ppt/slideLayouts/slideLayout1.xml";
+    set_slide_layout(&mut w, S, layout)?;
+    let d = reopen(&d, w)?;
+    assert_eq!(d.slides()[0].layout_part.as_deref(), Some(layout));
+    assert_eq!(d.slide_resolved(256)?.slide.theme.name, "New");
+    Ok(())
+}
+
+#[test]
+fn boundaries_and_non_recursive_replacement() -> Result<()> {
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    let mut t = table();
+    t.rows[0].cells[0].text = text("{{name}}");
+    t.rows[1].cells[0].text = text("{{");
+    t.rows[1].cells[1].text = text("name}}");
+    set_table(&mut w, S, None, None, &t)?;
+    set_notes(&mut w, S, &text("Hello {{name}}"))?;
+    let mut content = String::from(
+        r#"<p:grpSp><p:grpSp><p:sp><p:txBody><a:p><a:r><a:rPr b="1"/><a:t>Hi {{</a:t></a:r><a:r><a:t>name</a:t></a:r><a:r><a:t>}}!</a:t></a:r></a:p>"#,
+    );
+    for boundary in [
+        "<a:br/>",
+        "<a:fld><a:t/></a:fld>",
+        r#"<a:r><a:rPr><a:hlinkClick r:id="rId1"/></a:rPr><a:t/></a:r>"#,
+    ] {
+        content += "<a:p><a:r><a:t>{{</a:t></a:r>";
+        content += boundary;
+        content += "<a:r><a:t>name}}</a:t></a:r></a:p>";
+    }
+    content += "</p:txBody></p:sp></p:grpSp></p:grpSp>";
+    add_xml(&mut w, S, "</p:spTree>", &content);
+    assert_eq!(
+        fill_template(
+            &mut w,
+            MAIN,
+            &BTreeMap::from([
+                ("name".into(), "김 & {{z}}".into()),
+                ("z".into(), "no".into())
+            ])
+        )?,
+        3
+    );
+    let xml = w.read_utf8(S)?;
+    assert!(xml.contains(r#"<a:rPr b="1"/><a:t>Hi 김 &amp; {{z}}</a:t>"#));
+    assert_eq!(xml.matches("name}}").count(), 4);
+    assert_eq!(
+        read_notes(&w, S)?.unwrap().body.paragraphs[0].runs[0].text,
+        "Hello 김 & {{z}}"
+    );
+    assert_eq!(replace_text(&mut w, MAIN, "{{z}}", "OK")?, 3);
+    Ok(())
+}
+#[test]
+fn selective_sanitize() -> Result<()> {
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    set_notes(&mut w, S, &text("Speaker"))?;
+    add_comment(&mut w, S, "A", "Hello", &CommentAnchor::Slide)?;
+    add_slide(&mut w, MAIN, 1, LAYOUT)?;
+    set_slide_hidden(&mut w, S2, true)?;
+    w.ensure_rel(
+        "",
+        "http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail",
+        "docProps/thumbnail.jpeg",
+        false,
+    )?;
+    w.stage("docProps/thumbnail.jpeg", vec![1]);
+    sanitize(&mut w, MAIN, true, false, true, false, false)?;
+    assert!(!w.has_part("ppt/authors.xml") && !w.has_part("docProps/core.xml"));
+    assert!(read_comments(&w, S)?.is_empty());
+    assert!(read_notes(&w, S)?.is_some() && w.has_part(S2));
+    assert!(w.has_part("docProps/thumbnail.jpeg"));
+    sanitize(&mut w, MAIN, false, true, false, true, true)?;
+    assert!(!w.has_part("docProps/thumbnail.jpeg"));
+    assert!(read_notes(&w, S)?.is_none() && !w.has_part(S2));
+    assert_eq!(reopen(&d, w)?.slides().len(), 1);
+    Ok(())
+}
+#[cfg(feature = "tui")]
+#[test]
+fn outline_clips_and_handles_empty_areas() -> Result<()> {
+    use bitefoundry_pptx::tui::SlideDeckOutline;
+    use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
+    let d = PptxDeck::blank()?;
+    let theme = bitefoundry_theme::midnight_dark();
+    for area in [Rect::new(0, 0, 16, 2), Rect::default()] {
+        let mut b = Buffer::empty(area);
+        SlideDeckOutline::new(d.slides(), &theme)
+            .selected(256)
+            .render(area, &mut b);
+        if !area.is_empty() {
+            assert_eq!(b[(0, 0)].symbol(), "1")
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn excel_chart_preserves_extensions_and_syncs_real_package() -> Result<()> {
+    let bytes =
+        include_bytes!("../../bitefoundry-opc/tests/fixtures/budget_excel_chart.xlsx").to_vec();
+    let xlsx = OpcPackage::from_bytes(bytes.clone(), Default::default())?;
+    let chart_xml = xlsx.read_part_xml_utf8("xl/charts/chart1.xml")?;
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    let id = upsert_chart(&mut w, S, None, None, &payload(ChartKind::Col, 1))?;
+    let path = target(&w, S, REL_CHART);
+    let book = target(&w, &path, &format!("{NS_REL}/package"));
+    let rid = w.read_rels(&path)?[0].id.clone();
+    let xml = chart_xml.replace(
+        "</c:chartSpace>",
+        &format!(r#"<c:externalData r:id="{rid}"/></c:chartSpace>"#),
+    );
+    w.stage(&path, xml);
+    w.stage(&book, bytes.clone());
+    let d = reopen(&d, w)?;
+    let mut w = WorkingParts::new(d.package());
+    upsert_chart(
+        &mut w,
+        S,
+        Some(id),
+        None,
+        &ChartEditPayload {
+            title: Some("New title".into()),
+            ..Default::default()
+        },
+    )?;
+    let (patch, replay) = w.into_patch_and_replay(false)?;
+    assert_eq!(replay.deltas.len(), 1);
+    assert_eq!(replay.deltas[0].part, path);
+    let d = PptxDeck::from_bytes(d.save_patched_to_bytes(&patch)?, Default::default())?;
+    let mut w = WorkingParts::new(d.package());
+    assert_eq!(w.read(&book)?, bytes);
+    let mut series = read_charts(&w, S)?.remove(0).series;
+    series[0].values[0] = Some(1234.);
+    let mut patch = PackagePatch::default();
+    let sheet = "xl/worksheets/sheet1.xml";
+    patch.replace(
+        sheet,
+        xlsx.read_part_xml_utf8(sheet)?
+            .replace(">1000<", ">1234<")
+            .into_bytes(),
+    );
+    let changed = xlsx.save_patched_to_bytes(&patch)?;
+    upsert_chart(
+        &mut w,
+        S,
+        Some(id),
+        None,
+        &ChartEditPayload {
+            series: Some(series.clone()),
+            workbook_bytes: Some(changed.clone()),
+            ..Default::default()
+        },
+    )?;
+    let xml = w.read_utf8(&path)?;
+    assert!(xml.contains("{00000001-E2A7-4CE5-8050-5F5E1E9936AA}"));
+    assert!(xml.contains("<mc:Choice") && xml.contains("<c:invertIfNegative"));
+    assert_eq!(read_charts(&w, S)?[0].series, series);
+    assert_eq!(w.read(&book)?, changed);
+    let embedded = OpcPackage::from_bytes(w.read(&book)?, Default::default())?;
+    assert!(embedded.read_part_xml_utf8(sheet)?.contains(">1234<"));
+    Ok(())
+}
+
+#[test]
+fn shared_chart_and_book_split_on_one_series_write() -> Result<()> {
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    let id = upsert_chart(&mut w, S, None, None, &payload(ChartKind::Col, 4))?;
+    add_slide(&mut w, MAIN, 1, LAYOUT)?;
+    w.stage(S2, w.read(S)?);
+    w.stage(&rels_path_for(S2), w.read(&rels_path_for(S))?);
+    let first = read_charts(&w, S)?.remove(0);
+    upsert_chart(&mut w, S2, Some(id), None, &payload(ChartKind::Area, 8))?;
+    let second = read_charts(&w, S2)?.remove(0);
+    assert_ne!(first.part_path, second.part_path);
+    assert_ne!(first.workbook_part, second.workbook_part);
+    assert_eq!(read_charts(&w, S)?[0], first);
+    assert_eq!(w.read(&second.workbook_part.unwrap())?, vec![8; 10]);
+    Ok(())
+}

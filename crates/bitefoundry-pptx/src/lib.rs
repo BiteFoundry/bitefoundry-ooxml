@@ -1,10 +1,16 @@
 //! Lossless PresentationML editing. Open an immutable deck, prepare a batch with
 //! [PptxDeck::apply_edits], then save its patch or keep the replay for undo.
 pub mod blank;
+pub mod charts;
+pub mod fill;
 pub mod inherit;
 pub mod media;
+pub mod notes_comments;
 pub mod overlay;
+pub mod sanitize;
 pub mod shapes;
+pub mod slide_ops;
+pub mod tables;
 pub mod template;
 pub mod text;
 pub mod theme;
@@ -22,9 +28,7 @@ pub use types::*;
 use xml_util::{REL_CORE, REL_OFFICE_DOCUMENT};
 
 #[cfg(feature = "tui")]
-pub mod tui {
-    pub use {bitefoundry_theme, ratatui, unicode_width};
-}
+pub mod tui;
 
 pub struct PptxDeck {
     package: OpcPackage,
