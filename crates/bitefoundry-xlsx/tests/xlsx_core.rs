@@ -4,7 +4,8 @@
 use bitefoundry_opc::{OpcConfig, OpcPackage, PackagePatch};
 use bitefoundry_xlsx::format::format_cell_display;
 use bitefoundry_xlsx::{
-    format_excel_date, CellChange, CellCoord, CellValue, EditValue, SheetTarget, XlsxError,
+    format_excel_date, CalcCellUpdate, CalcDiff, CellChange, CellCoord, CellRange, CellValue,
+    ClearKind, EditOptions, EditValue, FormulaWriteMode, SheetTarget, XlsxEdit, XlsxError,
     XlsxWorkbook,
 };
 use std::fs;
@@ -400,12 +401,27 @@ fn text_edit_keeps_shared_string_siblings_and_styles() {
     assert!(xml.contains(r#"<c r="A3" t="s"><v>0</v></c>"#));
     assert!(xml.contains(r#"<c r="C2" s="1"><v>45678</v></c>"#));
     assert!(xml.contains(r#"<c r="C3" s="1"><v>60</v></c>"#));
-    assert!(assert_raw_copied(
+    let sst = "xl/sharedStrings.xml";
+    let original_sst = part(&original, sst);
+    assert!(original_sst.contains(r#"count="5""#));
+    assert_eq!(
+        part(&bytes, sst),
+        original_sst.replacen(r#"count="5""#, r#"count="4""#, 1)
+    );
+    assert_eq!(
+        wb.get_cell("예산", c("A3")).unwrap(),
+        saved.get_cell("예산", c("A3")).unwrap()
+    );
+    assert_raw_copied(
         &original,
         &bytes,
-        &[SHEET1, "[Content_Types].xml", "xl/_rels/workbook.xml.rels"]
-    )
-    .contains(&"xl/sharedStrings.xml".to_string()));
+        &[
+            SHEET1,
+            sst,
+            "[Content_Types].xml",
+            "xl/_rels/workbook.xml.rels",
+        ],
+    );
 
     // Editing a styled cell keeps its `s`, so the date format still applies.
     let (bytes, _) = wb
@@ -478,14 +494,15 @@ fn uncomputable_formulas_fail_and_real_errors_are_written() {
 }
 
 #[test]
-fn missing_cell_is_refused_and_macros_are_raw_copied() {
+fn missing_cell_is_inserted_and_macros_are_raw_copied() {
     let wb = open("budget_kr.xlsx");
-    let err = wb
+    let (bytes, out) = wb
         .set_cell_bytes("예산", c("D99"), EditValue::Number(1.0))
-        .unwrap_err();
-    assert!(
-        matches!(&err, XlsxError::CellNotFound { sheet, coord } if sheet == "예산" && coord == "D99"),
-        "{err}"
+        .unwrap();
+    assert_eq!(out.edited.before, CellValue::Empty);
+    assert_eq!(
+        reopen(&bytes).get_cell("예산", c("D99")).unwrap().value,
+        num(1.0)
     );
     let err = wb
         .set_cell_bytes("없음", c("A1"), EditValue::Number(1.0))
@@ -537,4 +554,629 @@ fn without_calc_only_the_edited_cell_changes() {
         let changed = [SHEET1, "[Content_Types].xml", "xl/_rels/workbook.xml.rels"];
         assert!(assert_raw_copied(&original, &bytes, &changed).contains(&SHEET2.to_string()));
     }
+}
+
+const RELS: &str = "xl/_rels/workbook.xml.rels";
+const BOOK: &str = "xl/workbook.xml";
+const TYPES: &str = "[Content_Types].xml";
+
+fn set(a: &str, value: EditValue) -> XlsxEdit {
+    XlsxEdit::Set {
+        sheet_id: 1,
+        coord: c(a),
+        value,
+    }
+}
+fn clear(a: &str, kind: ClearKind) -> XlsxEdit {
+    XlsxEdit::Clear {
+        sheet_id: 1,
+        range: CellRange::parse(a).unwrap(),
+        kind,
+    }
+}
+fn update(a: &str, value: Option<CellValue>) -> CalcCellUpdate {
+    CalcCellUpdate {
+        sheet_id: 1,
+        coord: c(a),
+        value,
+        owner_anchor: None,
+        array_range: None,
+        dynamic_array: false,
+        formula_write: FormulaWriteMode::PreserveExisting,
+    }
+}
+fn apply(wb: &XlsxWorkbook, edits: &[XlsxEdit], updates: Vec<CalcCellUpdate>) -> Vec<u8> {
+    wb.apply_edits_with_diff(
+        edits,
+        &CalcDiff {
+            updates,
+            ..Default::default()
+        },
+        EditOptions::default(),
+    )
+    .unwrap()
+    .0
+}
+fn sheet_xml(xml: &str) -> XlsxWorkbook {
+    let wb = XlsxWorkbook::create_blank().unwrap();
+    let pkg = OpcPackage::from_bytes(wb.source_bytes().to_vec(), Default::default()).unwrap();
+    reopen(
+        &pkg.save_patched_to_bytes(PackagePatch::default().replace(SHEET1, xml))
+            .unwrap(),
+    )
+}
+
+#[test]
+fn e1_sparse_insert_is_sorted_and_only_materializes_edited_cells() {
+    let wb = XlsxWorkbook::create_blank().unwrap();
+    let edits: Vec<_> = ["D99", "AA3", "Z3", "A1", "XFD1048576"]
+        .into_iter()
+        .map(|a| set(a, EditValue::Number(1.0)))
+        .collect();
+    let (bytes, result) = wb.apply_edits_bytes(&edits, Default::default()).unwrap();
+    assert_eq!(result.edited.len(), 5);
+    assert_eq!(result.edited[0].coord, c("D99"));
+    let xml = part(&bytes, SHEET1);
+    assert_eq!(xml.matches("<row ").count(), 4);
+    assert!(xml.contains(r#"<row r="3"><c r="Z3"><v>1</v></c><c r="AA3"><v>1</v></c></row>"#));
+    let cells = reopen(&bytes)
+        .get_range(&SheetTarget::parse("Sheet1!A1:XFD1048576", None).unwrap())
+        .unwrap();
+    assert_eq!(
+        cells.iter().map(|x| x.coord.to_a1()).collect::<Vec<_>>(),
+        ["A1", "Z3", "AA3", "D99", "XFD1048576"]
+    );
+    assert_eq!(wb.info().sheets[0].cell_count, 0);
+    let bytes = apply(
+        &reopen(&bytes),
+        &[clear("A1:XFD1048576", ClearKind::All)],
+        vec![],
+    );
+    assert_eq!(reopen(&bytes).info().sheets[0].cell_count, 0);
+}
+
+#[test]
+fn e1_strict_prefix_implicit_neighbors_bom_and_unknown_xml() {
+    let xml = concat!(
+        "\u{feff}",
+        r#"<x:worksheet xmlns:x="http://purl.oclc.org/ooxml/spreadsheetml/main" xmlns:z="urn:other"><x:dimension ref="A1:C5"/><x:sheetData z:k="yes"><x:row><x:c><x:v>1</x:v></x:c><x:c><x:v>2</x:v></x:c></x:row><x:row><x:c r="C2" s="1" vm="3" cm="8" z:u='&quot;'><x:v>3</x:v><x:extLst><z:c/></x:extLst></x:c></x:row><x:row r="5" ht="9"/></x:sheetData></x:worksheet>"#
+    );
+    let wb = sheet_xml(xml);
+    let edits = [
+        clear("A1", ClearKind::All),
+        set("C2", EditValue::Formula("=B1+1".into())),
+        set("A5", EditValue::Text(" _x000A_ <&\r".into())),
+        set("AA4", EditValue::Bool(true)),
+    ];
+    let bytes = apply(&wb, &edits, vec![update("C2", Some(num(3.0)))]);
+    let raw = part(&bytes, SHEET1);
+    assert!(raw.starts_with("\u{feff}<x:worksheet"));
+    assert!(raw.contains(r#"<x:dimension ref="A1:AA5"/>"#));
+    assert!(raw.contains(r#"<x:row r="1"><x:c r="B1"><x:v>2</x:v>"#));
+    assert!(raw.contains(
+        r#"vm="3" cm="8" z:u='&quot;'><x:f>B1+1</x:f><x:v>3</x:v><x:extLst><z:c/></x:extLst>"#
+    ));
+    assert!(raw.contains(r#"<x:row r="4"><x:c r="AA4" t="b"><x:v>1</x:v>"#));
+    assert!(raw.contains(r#"<x:row r="5" ht="9"><x:c r="A5" t="inlineStr"><x:is><x:t "#));
+    let saved = reopen(&bytes);
+    assert_eq!(
+        saved.get_cell("Sheet1", c("A5")).unwrap().value,
+        text(" _x000A_ <&\r")
+    );
+    assert_eq!(saved.get_cell("Sheet1", c("B1")).unwrap().value, num(2.0));
+}
+
+#[test]
+fn e3_shared_group_splits_on_master_middle_or_end_and_cache_only_keeps_group() {
+    let group = r#"<row r="21"><c r="A21"><f t="shared" si="5" ref="A21:C21">$D21+A1</f><v>7</v></c><c r="B21"><f t="shared" si="5"/><v>8</v></c><c r="C21"><f t="shared" si="5"/><v>9</v></c></row></sheetData>"#;
+    let src = synth(
+        "budget_kr.xlsx",
+        &[
+            (SHEET1, "</sheetData>", group),
+            (SHEET2, "</sheetData>", group),
+        ],
+    );
+    let wb = reopen(&src);
+    let cached = apply(&wb, &[], vec![update("B21", Some(num(22.0)))]);
+    assert_eq!(
+        part(&cached, SHEET1),
+        part(&src, SHEET1).replace("<v>8</v>", "<v>22</v>")
+    );
+    for a in ["A21", "B21", "C21"] {
+        let bytes = apply(&wb, &[set(a, EditValue::Number(42.0))], vec![]);
+        let saved = reopen(&bytes);
+        assert!(!part(&bytes, SHEET1).contains(r#"t="shared""#));
+        assert_eq!(part(&bytes, SHEET2), part(&src, SHEET2));
+        for cell in ["A21", "B21", "C21"] {
+            let old = wb.get_cell("예산", c(cell)).unwrap();
+            let new = saved.get_cell("예산", c(cell)).unwrap();
+            if cell == a {
+                assert_eq!(new.value, num(42.0));
+                assert_eq!(new.formula, None);
+            } else {
+                assert_eq!(old, new);
+            }
+        }
+    }
+    let mut working = reopen(&src);
+    let b = working
+        .apply_in_memory(
+            &[clear("B21", ClearKind::Contents)],
+            &Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+    working
+        .apply_in_memory(&b.inverse_edits, &b.inverse_calc_diff, Default::default())
+        .unwrap();
+    assert!(part(working.source_bytes(), SHEET1).contains(group));
+}
+
+#[test]
+fn e3_cse_rejects_partial_changes_and_accepts_complete_batch() {
+    let wb = sheet_xml(
+        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" s="1"><f t="array" ref="A1:A2">B1:B2</f><v>3</v></c></row></sheetData></worksheet>"#,
+    );
+    for edit in [
+        clear("A1", ClearKind::All),
+        set("A2", EditValue::Bool(false)),
+    ] {
+        assert!(matches!(
+            wb.apply_edits_bytes(&[edit], Default::default()),
+            Err(XlsxError::ArrayFormulaOverlap { .. })
+        ));
+    }
+    let bytes = apply(
+        &wb,
+        &[
+            clear("A1", ClearKind::Contents),
+            set("A2", EditValue::Number(1.0)),
+        ],
+        vec![],
+    );
+    assert!(!part(&bytes, SHEET1).contains("<f "));
+    assert_eq!(
+        reopen(&bytes)
+            .get_cell("Sheet1", c("A1"))
+            .unwrap()
+            .style_index,
+        Some(1)
+    );
+}
+
+#[test]
+fn e3_dynamic_metadata_spill_cleanup_and_reuse() {
+    let wb = open("budget_kr.xlsx");
+    let mut anchor = update("D1", Some(num(1.0)));
+    anchor.dynamic_array = true;
+    anchor.array_range = CellRange::parse("D1:D2");
+    anchor.formula_write = FormulaWriteMode::WriteNormalized("_xlfn.SEQUENCE(2)".into());
+    let mut spill = update("D2", Some(num(2.0)));
+    spill.owner_anchor = Some(c("D1"));
+    let diff = CalcDiff {
+        updates: vec![anchor.clone(), spill],
+        cleared_spills: vec![(1, c("C2"))],
+        deferred: false,
+    };
+    let (bytes, result) = wb
+        .apply_edits_with_diff(&[], &diff, Default::default())
+        .unwrap();
+    assert!(result.calc_chain_removed);
+    let meta = part(&bytes, "xl/metadata.xml");
+    assert!(meta.contains("XLDAPR") && meta.contains("xda:dynamicArrayProperties"));
+    assert!(part(&bytes, RELS).contains("/sheetMetadata"));
+    assert!(part(&bytes, TYPES).contains("/xl/metadata.xml"));
+    assert!(!part(&bytes, TYPES).contains("calcChain"));
+    assert!(part(&bytes, SHEET1)
+        .contains(r#"<c r="D1" cm="1"><f t="array" ref="D1:D2">_xlfn.SEQUENCE(2)</f><v>1</v>"#));
+    let saved = reopen(&bytes);
+    let clear = saved.get_cell("예산", c("C2")).unwrap();
+    assert_eq!(
+        (clear.value, clear.style_index),
+        (CellValue::Empty, Some(1))
+    );
+    assert_eq!(saved.get_cell("예산", c("D2")).unwrap().value, num(2.0));
+    anchor.array_range = CellRange::parse("D1");
+    let bytes = apply(&saved, &[], vec![anchor]);
+    assert_eq!(part(&bytes, "xl/metadata.xml"), meta);
+    assert_eq!(part(&bytes, RELS).matches("/sheetMetadata").count(), 1);
+}
+
+#[test]
+fn e5_sheet_protection_and_signature_opts_are_scoped() {
+    let xml = r#"</sheetData><sheetProtection sheet="1" password="AA00"/>"#;
+    let src = synth(
+        "budget_macro.xlsm",
+        &[(SHEET1, "</sheetData>", xml), (SHEET2, "</sheetData>", xml)],
+    );
+    let wb = reopen(&src);
+    let edit = [set("B2", EditValue::Number(1.0))];
+    assert!(matches!(
+        wb.apply_edits_with_diff(&edit, &Default::default(), Default::default()),
+        Err(XlsxError::ProtectedSheet { .. })
+    ));
+    let opts = EditOptions {
+        force_unprotect: true,
+        ..Default::default()
+    };
+    let (bytes, _) = wb
+        .apply_edits_with_diff(&edit, &Default::default(), opts)
+        .unwrap();
+    assert!(!part(&bytes, SHEET1).contains("sheetProtection"));
+    assert_eq!(part(&bytes, SHEET2), part(&src, SHEET2));
+    assert_raw_copied(&src, &bytes, &[SHEET1, RELS, TYPES]);
+    let pkg = OpcPackage::from_bytes(bytes, Default::default()).unwrap();
+    let mut patch = PackagePatch::default();
+    patch
+        .add("_xmlsignatures/sig1.xml", "<Signature/>")
+        .add("xl/vbaProjectSignature.bin", b"preserve".to_vec());
+    let signed = pkg.save_patched_to_bytes(&patch).unwrap();
+    let wb = reopen(&signed);
+    assert!(wb.info().digitally_signed);
+    assert!(matches!(
+        wb.set_cell_bytes("예산", c("B2"), EditValue::Empty),
+        Err(XlsxError::Opc(bitefoundry_opc::OpcError::DigitallySigned(
+            _
+        )))
+    ));
+    let opts = EditOptions {
+        strip_signatures: true,
+        ..Default::default()
+    };
+    let stripped = wb.serialize_working_copy(opts).unwrap();
+    assert!(!reopen(&stripped).info().digitally_signed);
+    assert_eq!(wb.source_bytes(), signed);
+    let (bytes, _) = wb
+        .apply_edits_with_diff(&edit, &Default::default(), opts)
+        .unwrap();
+    assert!(!reopen(&bytes).info().digitally_signed);
+    let copied = assert_raw_copied(&signed, &bytes, &[SHEET1]);
+    for part in ["xl/vbaProject.bin", "xl/vbaProjectSignature.bin"] {
+        assert!(copied.iter().any(|n| n == part));
+    }
+}
+
+#[test]
+fn chain_is_relationship_driven_and_only_deferred_calculation_changes_workbook() {
+    let src = synth(
+        "budget_kr.xlsx",
+        &[
+            (
+                BOOK,
+                r#"<calcPr calcId="191029"/>"#,
+                r#"<calcPr calcId="191029" fullCalcOnLoad="0" calcMode="manual"/>"#,
+            ),
+            (RELS, "calcChain.xml", "old/chain.xml"),
+            (TYPES, "calcChain.xml", "old/chain.xml"),
+        ],
+    );
+    let pkg = OpcPackage::from_bytes(src, Default::default()).unwrap();
+    let chain = "xl/old/chain.xml";
+    let mut patch = PackagePatch::default();
+    patch
+        .add(chain, pkg.read_part("xl/calcChain.xml").unwrap())
+        .remove("xl/calcChain.xml");
+    let original = pkg.save_patched_to_bytes(&patch).unwrap();
+    let wb = reopen(&original);
+    let opts = EditOptions::default();
+    let (bytes, out) = wb
+        .apply_edits_bytes(&[clear("C2", ClearKind::Formats)], opts)
+        .unwrap();
+    assert!(!out.calc_chain_removed && !out.deferred_recalc);
+    assert_raw_copied(&original, &bytes, &[SHEET1]);
+    assert_eq!(
+        part(&bytes, SHEET1),
+        part(&original, SHEET1).replace(r#"<c r="C2" s="1">"#, r#"<c r="C2">"#)
+    );
+    let diff = CalcDiff {
+        deferred: true,
+        updates: vec![update("B11", None)],
+        ..Default::default()
+    };
+    let (bytes, out) = wb
+        .apply_edits_with_diff(&[set("B2", EditValue::Number(3.0))], &diff, opts)
+        .unwrap();
+    assert!(out.calc_chain_removed && out.deferred_recalc);
+    assert!(!raw_entries(&bytes).iter().any(|e| e.name == chain));
+    assert!(!part(&bytes, RELS).contains("old/chain"));
+    assert!(!part(&bytes, TYPES).contains("old/chain"));
+    assert_eq!(
+        part(&bytes, BOOK),
+        part(&original, BOOK).replace(r#"fullCalcOnLoad="0""#, r#"fullCalcOnLoad="1""#)
+    );
+    assert!(part(&bytes, SHEET1).contains("<f>SUM(B2:B10)</f></c>"));
+    let (same, result) = wb
+        .apply_edits_with_diff(
+            &[],
+            &CalcDiff {
+                deferred: true,
+                ..Default::default()
+            },
+            opts,
+        )
+        .unwrap();
+    assert_eq!(same, original);
+    assert!(
+        !result.deferred_recalc
+            && !result.calc_chain_removed
+            && result.edited.is_empty()
+            && result.recalculated.is_empty()
+    );
+}
+
+#[test]
+fn working_copy_validation_is_atomic_and_inverse_restores_formula_style_and_cache() {
+    let mut wb = open("budget_kr.xlsx");
+    let original = wb.source_bytes().to_owned();
+    let opts = EditOptions::default();
+    let edits = [
+        set("B11", EditValue::Formula("=2000+2000".into())),
+        clear("C2", ClearKind::All),
+        set("A2", EditValue::Text("changed".into())),
+        set("Z9", EditValue::Bool(true)),
+    ];
+    let diff = CalcDiff {
+        updates: vec![
+            update("B11", Some(num(4000.0))),
+            CalcCellUpdate {
+                sheet_id: 2,
+                ..update("B2", Some(CellValue::Bool(false)))
+            },
+        ],
+        ..Default::default()
+    };
+    for bad in [
+        set("D2", EditValue::Number(f64::INFINITY)),
+        set("D2", EditValue::Text("bad\0".into())),
+        set("D2", EditValue::Formula("a\u{ffff}".into())),
+        XlsxEdit::Set {
+            sheet_id: 1,
+            coord: CellCoord { row: 0, col: 1 },
+            value: EditValue::Empty,
+        },
+        XlsxEdit::Clear {
+            sheet_id: 1,
+            range: CellRange {
+                start: c("C3"),
+                end: c("A1"),
+            },
+            kind: ClearKind::All,
+        },
+    ] {
+        let err = wb
+            .apply_in_memory(&[edits[0].clone(), bad], &diff, opts)
+            .unwrap_err();
+        assert!(
+            matches!(err, XlsxError::BatchError { index: 2, .. }),
+            "{err}"
+        );
+        assert_eq!(wb.source_bytes(), original);
+    }
+    let undo = wb.apply_in_memory(&edits, &diff, opts).unwrap();
+    let edited = wb.serialize_working_copy(opts).unwrap();
+    assert_eq!(
+        wb.get_cell("예산", c("B11")).unwrap().formula.as_deref(),
+        Some("2000+2000")
+    );
+    assert_eq!(wb.get_cell("예산", c("C2")).unwrap().style_index, None);
+    assert_eq!(wb.info().sheets[0].max_col, 26);
+    let redo = wb
+        .apply_in_memory(&undo.inverse_edits, &undo.inverse_calc_diff, opts)
+        .unwrap();
+    for p in [SHEET1, SHEET2, "xl/sharedStrings.xml"] {
+        assert_eq!(part(wb.source_bytes(), p), part(&original, p), "{p}");
+    }
+    wb.apply_in_memory(&redo.inverse_edits, &redo.inverse_calc_diff, opts)
+        .unwrap();
+    for p in [SHEET1, SHEET2, "xl/sharedStrings.xml"] {
+        assert_eq!(part(wb.source_bytes(), p), part(&edited, p), "{p}");
+    }
+}
+
+#[test]
+fn deferred_save_and_typed_formula_caches() {
+    let wb = open("budget_kr.xlsx");
+    let dst = scratch("batch").join("deferred.xlsx");
+    let edits = [
+        set("B2", EditValue::Number(5.0)),
+        set("C3", EditValue::Formula("=B2+1".into())),
+    ];
+    let out = wb
+        .apply_edits_save(&dst, &edits, Default::default())
+        .unwrap();
+    assert!(out.deferred_recalc);
+    let saved = XlsxWorkbook::open(&dst).unwrap();
+    for (sheet, a) in [("예산", "C3"), ("예산", "B11"), ("요약", "B2")] {
+        let cell = saved.get_cell(sheet, c(a)).unwrap();
+        assert!(cell.formula.is_some());
+        assert_eq!(cell.value, CellValue::Empty);
+    }
+    for v in [
+        text("x<&"),
+        CellValue::Bool(true),
+        CellValue::Error("#N/A".into()),
+        text(""),
+    ] {
+        let b = apply(
+            &wb,
+            &[set("A4", EditValue::Formula("=B2".into()))],
+            vec![update("A4", Some(v.clone()))],
+        );
+        let cell = reopen(&b).get_cell("예산", c("A4")).unwrap();
+        assert_eq!(cell.formula.as_deref(), Some("B2"));
+        assert_eq!(cell.value, v);
+    }
+}
+
+#[test]
+fn dynamic_array_appends_to_existing_metadata_without_renumbering() {
+    let wb = XlsxWorkbook::create_blank().unwrap();
+    let pkg = OpcPackage::from_bytes(wb.source_bytes().to_vec(), Default::default()).unwrap();
+    let mut patch = PackagePatch::default();
+    let original = r#"<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><metadataTypes count="1"><metadataType name="OTHER"/></metadataTypes><cellMetadata count="1"><bk><rc t="1" v="9"/></bk></cellMetadata><extLst/></metadata>"#;
+    patch.add("xl/other.xml", original);
+    patch.replace(
+        RELS,
+        bitefoundry_opc::add_relationship(
+            &pkg.read_part(RELS).unwrap(),
+            "rId3",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata",
+            "other.xml",
+        )
+        .unwrap(),
+    );
+    let mut wb = reopen(&pkg.save_patched_to_bytes(&patch).unwrap());
+    let mut u = update("D2", Some(num(1.0)));
+    u.dynamic_array = true;
+    u.array_range = CellRange::parse("D2:D3");
+    let diff = CalcDiff {
+        updates: vec![u],
+        ..Default::default()
+    };
+    let opts = EditOptions::default();
+    let undo = wb
+        .apply_in_memory(
+            &[set("D2", EditValue::Formula("=SEQUENCE(2)".into()))],
+            &diff,
+            opts,
+        )
+        .unwrap();
+    let meta = part(wb.source_bytes(), "xl/other.xml");
+    assert!(meta.contains(r#"<metadataTypes count="2"><metadataType name="OTHER"/>"#));
+    assert!(meta.contains(r#"<cellMetadata count="2"><bk><rc t="1" v="9"/></bk><bk><rc t="2" v="0"/></bk></cellMetadata><extLst/>"#));
+    assert!(part(wb.source_bytes(), SHEET1).contains(r#"cm="2""#));
+    let redo = wb
+        .apply_in_memory(&undo.inverse_edits, &undo.inverse_calc_diff, opts)
+        .unwrap();
+    assert_eq!(wb.info().sheets[0].cell_count, 0);
+    wb.apply_in_memory(&redo.inverse_edits, &redo.inverse_calc_diff, opts)
+        .unwrap();
+    assert_eq!(meta, part(wb.source_bytes(), "xl/other.xml"));
+    assert!(part(wb.source_bytes(), SHEET1).contains(r#"cm="2""#));
+}
+
+#[test]
+fn signed_noop_and_force_unprotect_only_remove_explicit_targets() {
+    let protect = r#"</sheetData><sheetProtection sheet="1" password="1234"/>"#;
+    let pkg = OpcPackage::from_bytes(
+        synth(
+            "budget_macro.xlsm",
+            &[
+                (SHEET1, "</sheetData>", protect),
+                (SHEET2, "</sheetData>", protect),
+            ],
+        ),
+        Default::default(),
+    )
+    .unwrap();
+    let signed = pkg
+        .save_patched_to_bytes(
+            PackagePatch::default().add("_xmlsignatures/sig.xml", "<Signature/>"),
+        )
+        .unwrap();
+    let wb = reopen(&signed);
+    assert_eq!(
+        wb.apply_edits_with_diff(&[], &Default::default(), Default::default())
+            .unwrap()
+            .0,
+        signed
+    );
+    let opts = EditOptions {
+        force_unprotect: true,
+        strip_signatures: true,
+    };
+    let diff = CalcDiff {
+        updates: vec![CalcCellUpdate {
+            sheet_id: 2,
+            ..update("B2", Some(num(8.0)))
+        }],
+        ..Default::default()
+    };
+    let (bytes, _) = wb
+        .apply_edits_with_diff(&[set("B2", EditValue::Number(4.0))], &diff, opts)
+        .unwrap();
+    assert_eq!(
+        part(&bytes, SHEET2),
+        part(&signed, SHEET2).replace("<v>4400</v>", "<v>8</v>")
+    );
+    let saved = reopen(&bytes);
+    assert!(saved.sheet_protection("요약").unwrap().protected);
+    assert!(!saved.sheet_protection("예산").unwrap().protected);
+    assert!(!saved.info().digitally_signed);
+}
+
+#[test]
+fn format_only_undo_preserves_inline_runs_and_chain() {
+    let src = synth(
+        "budget_kr.xlsx",
+        &[(
+            SHEET1,
+            r#"<c r="C2" s="1"><v>45678</v></c>"#,
+            r#"<c r="C2" t="inlineStr" s="1"><is><r><rPr><b/></rPr><t>bold</t></r></is></c>"#,
+        )],
+    );
+    let mut wb = reopen(&src);
+    let undo = wb
+        .apply_in_memory(
+            &[clear("C2", ClearKind::Formats)],
+            &Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+    assert!(!undo.outcome.calc_chain_removed);
+    assert!(part(wb.source_bytes(), SHEET1).contains("<b/>"));
+    let redo = wb
+        .apply_in_memory(
+            &undo.inverse_edits,
+            &undo.inverse_calc_diff,
+            Default::default(),
+        )
+        .unwrap();
+    assert!(!redo.outcome.calc_chain_removed);
+    assert_eq!(part(wb.source_bytes(), SHEET1), part(&src, SHEET1));
+    assert_raw_copied(&src, wb.source_bytes(), &[SHEET1]);
+}
+
+#[test]
+fn blank_single_set_and_deferred_formula_use_public_entry_points() {
+    let wb = XlsxWorkbook::create_blank().unwrap();
+    let (bytes, _) = wb
+        .apply_edits_bytes(&[set("D99", EditValue::Number(42.0))], Default::default())
+        .unwrap();
+    assert_eq!(
+        reopen(&bytes).get_cell("Sheet1", c("D99")).unwrap().value,
+        num(42.0)
+    );
+    let (bytes, outcome) = wb
+        .apply_edits_bytes(
+            &[set("D99", EditValue::Formula("=1+1".into()))],
+            Default::default(),
+        )
+        .unwrap();
+    assert!(outcome.deferred_recalc);
+    assert!(part(&bytes, BOOK).contains(r#"<calcPr fullCalcOnLoad="1"/>"#));
+    assert!(part(&bytes, SHEET1).contains("<f>1+1</f></c>"));
+}
+
+#[test]
+fn cse_clear_undo_redo_covers_unstored_followers() {
+    let mut wb = sheet_xml(
+        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" s="1"><f t="array" ref="A1:A10">B1:B10</f><v>3</v></c></row></sheetData></worksheet>"#,
+    );
+    let original = part(wb.source_bytes(), SHEET1);
+    let opts = EditOptions::default();
+    let undo = wb
+        .apply_in_memory(
+            &[clear("A1:A10", ClearKind::All)],
+            &Default::default(),
+            opts,
+        )
+        .unwrap();
+    let redo = wb
+        .apply_in_memory(&undo.inverse_edits, &undo.inverse_calc_diff, opts)
+        .unwrap();
+    assert_eq!(part(wb.source_bytes(), SHEET1), original);
+    wb.apply_in_memory(&redo.inverse_edits, &redo.inverse_calc_diff, opts)
+        .unwrap();
+    assert_eq!(wb.info().sheets[0].cell_count, 0);
 }

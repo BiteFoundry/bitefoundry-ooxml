@@ -14,6 +14,7 @@ pub mod calc;
 pub mod tui;
 
 pub use format::format_excel_date;
+pub use patch::AppliedBatch;
 use std::collections::BTreeMap;
 pub use types::*;
 
@@ -114,7 +115,7 @@ impl XlsxWorkbook {
         Ok(cell)
     }
 
-    /// Edits one existing cell and returns patched `.xlsx` bytes + change summary.
+    /// Edits or inserts a cell and returns patched `.xlsx` bytes + change summary.
     ///
     /// When the `calc` feature is enabled, recalculates dependent formulas via `ironcalc`
     /// and updates downstream cached values + removes stale `calcChain.xml` surgically.
@@ -127,7 +128,7 @@ impl XlsxWorkbook {
         patch::set_cell_bytes(self, sheet, coord, value)
     }
 
-    /// Edits one existing cell and atomically saves the patched workbook to `dst`.
+    /// Edits or inserts a cell and atomically saves the patched workbook to `dst`.
     pub fn set_cell_save(
         &self,
         dst: impl AsRef<Path>,
