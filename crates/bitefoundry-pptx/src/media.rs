@@ -99,7 +99,15 @@ pub fn svg_view_box(b: &[u8]) -> Option<[f64; 4]> {
     loop {
         match rd.read_event().ok()? {
             Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "svg" => {
-                let attr = e.try_get_attribute("viewBox").ok()??;
+                let Some(attr) = e.try_get_attribute("viewBox").ok()? else {
+                    let dimension = |name: &str| {
+                        let attr = e.try_get_attribute(name).ok()??;
+                        let s = attr.value.trim();
+                        let v = s.strip_suffix("px").unwrap_or(s).parse::<f64>().ok()?;
+                        (v.is_finite() && v > 0.).then_some(v)
+                    };
+                    return Some([0., 0., dimension("width")?, dimension("height")?]);
+                };
                 let values = attr
                     .value
                     .split(|c: char| c == ',' || c.is_whitespace())

@@ -19,7 +19,7 @@ pub mod xml_util;
 
 use bitefoundry_opc::{self as opc, OpcError};
 pub use bitefoundry_opc::{OpcConfig, OpcPackage, PackagePatch};
-pub use blank::blank_presentation_bytes;
+pub use blank::{blank_presentation_bytes, builtin_themes};
 pub use inherit::{Background, Inheritance, SlideInheritance};
 pub use overlay::WorkingParts;
 use std::path::{Path, PathBuf};
@@ -32,6 +32,7 @@ pub mod tui;
 
 pub struct PptxDeck {
     package: OpcPackage,
+    cfg: OpcConfig,
     source: Option<PathBuf>,
     main_part: String,
     index: inherit::Index,
@@ -43,15 +44,15 @@ impl PptxDeck {
     pub fn open_with_config(path: impl AsRef<Path>, cfg: OpcConfig) -> Result<Self> {
         let path = path.as_ref();
         let pkg = OpcPackage::open_with_config(path, cfg)?;
-        Self::load(pkg, Some(path.canonicalize().map_err(OpcError::from)?))
+        Self::load(pkg, Some(path.canonicalize().map_err(OpcError::from)?), cfg)
     }
     pub fn from_bytes(bytes: Vec<u8>, cfg: OpcConfig) -> Result<Self> {
-        Self::load(OpcPackage::from_bytes(bytes, cfg)?, None)
+        Self::load(OpcPackage::from_bytes(bytes, cfg)?, None, cfg)
     }
     pub fn blank() -> Result<Self> {
         Self::from_bytes(blank_presentation_bytes()?, OpcConfig::default())
     }
-    fn load(package: OpcPackage, source: Option<PathBuf>) -> Result<Self> {
+    fn load(package: OpcPackage, source: Option<PathBuf>, cfg: OpcConfig) -> Result<Self> {
         let target = opc::related_part(&package, "", REL_OFFICE_DOCUMENT)?
             .unwrap_or_else(|| "ppt/presentation.xml".into());
         let main_part = package
@@ -61,6 +62,7 @@ impl PptxDeck {
         let index = inherit::index(&package, &main_part)?;
         Ok(Self {
             package,
+            cfg,
             source,
             main_part,
             index,
@@ -111,43 +113,57 @@ impl PptxDeck {
             .ok_or_else(|| PptxError::NotFound(format!("slide {slide_id}")))
     }
 
-    pub fn shapes(&self, slide_id: u32) -> Result<Vec<ShapeNode>> {
-        let inheritance = self.resolve_slide_inheritance(slide_id)?.slide;
-        let ids = self
-            .slides()
+    fn working_parts(&self) -> WorkingParts<'_> {
+        WorkingParts::with_config(&self.package, self.cfg)
+    }
+    fn slide_ids(&self) -> std::collections::BTreeMap<String, u32> {
+        self.slides()
             .iter()
             .map(|s| (s.part_path.clone(), s.slide_id))
-            .collect();
+            .collect()
+    }
+
+    pub fn master_layout_shapes(&self, slide_id: u32) -> Result<Vec<MasterLayoutShape>> {
+        let slide = self.slide_resolved(slide_id)?.slide;
+        let mut result = Vec::new();
+        if slide.show_master_sp {
+            let w = self.working_parts();
+            let ids = self.slide_ids();
+            for owner_part in slide.master_part.into_iter().chain(slide.layout_part) {
+                for shape in shapes::read_shapes(&w, &owner_part, &Inheritance::default(), &ids)? {
+                    if shape.placeholder.is_none() {
+                        result.push(MasterLayoutShape {
+                            owner_part: owner_part.clone(),
+                            shape,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn shapes(&self, slide_id: u32) -> Result<Vec<ShapeNode>> {
+        let inheritance = self.resolve_slide_inheritance(slide_id)?.slide;
+        let ids = self.slide_ids();
         shapes::read_shapes(
-            &WorkingParts::new(&self.package),
+            &self.working_parts(),
             &inheritance.part_path,
             &inheritance,
             &ids,
         )
     }
     pub fn notes(&self, slide_id: u32) -> Result<Option<NotesData>> {
-        notes_comments::read_notes(
-            &WorkingParts::new(&self.package),
-            self.slide_part(slide_id)?,
-        )
+        notes_comments::read_notes(&self.working_parts(), self.slide_part(slide_id)?)
     }
     pub fn comments(&self, slide_id: u32) -> Result<Vec<CommentEntry>> {
-        notes_comments::read_comments(
-            &WorkingParts::new(&self.package),
-            self.slide_part(slide_id)?,
-        )
+        notes_comments::read_comments(&self.working_parts(), self.slide_part(slide_id)?)
     }
     pub fn charts(&self, slide_id: u32) -> Result<Vec<ChartSummary>> {
-        charts::read_charts(
-            &WorkingParts::new(&self.package),
-            self.slide_part(slide_id)?,
-        )
+        charts::read_charts(&self.working_parts(), self.slide_part(slide_id)?)
     }
     pub fn tables(&self, slide_id: u32) -> Result<Vec<(u32, TableData)>> {
-        tables::read_tables(
-            &WorkingParts::new(&self.package),
-            self.slide_part(slide_id)?,
-        )
+        tables::read_tables(&self.working_parts(), self.slide_part(slide_id)?)
     }
     pub fn table_styles(&self) -> Result<Option<tables::TableStyleSet>> {
         opc::related_part(&self.package, &self.main_part, REL_TABLE_STYLES)?
@@ -181,7 +197,7 @@ impl PptxDeck {
             )
             .into());
         }
-        let mut w = WorkingParts::new(&self.package);
+        let mut w = self.working_parts();
         if let Some(protection) = &self.summary().protection {
             if opts.force_unprotect {
                 let mut xml = w.read_utf8(&self.main_part)?;
@@ -190,6 +206,8 @@ impl PptxDeck {
                 w.stage(&self.main_part, xml);
             } else if !edits.is_empty() || opts.strip_macros {
                 return Err(PptxError::Protected);
+            } else {
+                return w.into_patch_and_replay(opts.strip_signatures);
             }
         }
         for edit in edits {
@@ -284,6 +302,9 @@ impl PptxDeck {
                 xfrm,
                 payload,
             } => {
+                if payload.kind == Some(ChartKind::Unsupported) {
+                    return Err(PptxError::Unsupported("chart family".into()));
+                }
                 charts::upsert_chart(w, &slide(slide_id)?, *shape_id, *xfrm, payload)?;
             }
             DeleteChart { slide_id, shape_id } => {
@@ -399,7 +420,12 @@ impl PptxDeck {
         if self.is_digitally_signed() && dst.exists() {
             let same = match &self.source {
                 Some(path) => dst.canonicalize().map_err(OpcError::from)? == *path,
-                None => std::fs::read(dst).map_err(OpcError::from)? == self.package.source_bytes(),
+                None => {
+                    std::fs::metadata(dst).map_err(OpcError::from)?.len()
+                        == self.package.source_bytes().len() as u64
+                        && std::fs::read(dst).map_err(OpcError::from)?
+                            == self.package.source_bytes()
+                }
             };
             if same {
                 return Err(PptxError::SignedOriginalOverwrite);
@@ -410,8 +436,19 @@ impl PptxDeck {
             .and_then(|s| s.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if self.has_vba_macros() && matches!(ext.as_str(), "pptx" | "potx" | "ppsx") {
-            for r in WorkingParts::new(&self.package).read_rels(&self.main_part)? {
+        if matches!(ext.as_str(), "pptx" | "potx" | "ppsx") {
+            let mut w = self.working_parts();
+            for (path, data) in &patch.modified {
+                if path.eq_ignore_ascii_case(overlay::CONTENT_TYPES) {
+                    w.stage(path, data.as_slice());
+                }
+            }
+            if template::presentation_content_type(&w, &self.main_part)?.as_deref()
+                == Some(blank::PPTM_CT)
+            {
+                return Err(PptxError::MacroLossRequiresConsent);
+            }
+            for r in w.read_rels(&self.main_part)? {
                 if !r.is_external() && r.rel_type.ends_with("/vbaProject") {
                     let project = opc::resolve_rel_target(&self.main_part, &r.target)?;
                     if !patch

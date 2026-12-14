@@ -7,6 +7,8 @@ use std::{collections::BTreeMap, ops::Range, sync::Arc};
 pub const NS_PML: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
 pub const NS_DML: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 pub const NS_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const MAX_XML_DEPTH: usize = 256;
+pub const NS_CHART_EX: &str = "http://schemas.microsoft.com/office/drawing/2014/chartex";
 pub const NS_MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 pub const NS_P14: &str = "http://schemas.microsoft.com/office/powerpoint/2010/main";
 pub const NS_P188: &str = "http://schemas.microsoft.com/office/powerpoint/2018/8/main";
@@ -46,8 +48,16 @@ pub const REL_VBA_PROJECT: &str =
 pub const REL_CORE: &str =
     "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
 
+#[derive(Debug, Clone)]
+pub struct AltWrapper {
+    pub span: XmlSpan,
+    pub single_child: bool,
+    pub xmlns: Vec<(String, String)>,
+}
+
 #[derive(Debug, Default)]
 pub struct Element {
+    pub alt_wrapper: Option<AltWrapper>,
     pub name: String,
     pub uri: String,
     pub span: XmlSpan,
@@ -124,6 +134,10 @@ pub fn scan(xml: &str, supported: Option<&[&str]>) -> Result<Element> {
         let start = bom + rd.buffer_position() as usize;
         let event = rd.read_event().map_err(invalid)?;
         let end = bom + rd.buffer_position() as usize;
+        // The first stack entry is the synthetic document parent.
+        if matches!(event, Event::Start(_)) && stack.len() > MAX_XML_DEPTH {
+            return Err(invalid("XML nesting depth limit exceeded"));
+        }
         let parent = stack.last_mut().unwrap();
         match event {
             Event::Start(e) => {
@@ -161,7 +175,7 @@ pub fn scan(xml: &str, supported: Option<&[&str]>) -> Result<Element> {
                 let mut n = stack.pop().unwrap();
                 n.close = start;
                 n.span.end = end;
-                let siblings = &mut stack.last_mut().unwrap().children;
+                let parent = stack.last_mut().unwrap();
                 if let Some(uris) = supported.filter(|_| n.is(NS_MC, "AlternateContent")) {
                     if let Some(index) = resolve_alternate_content(&n, uris).map(|b| b.span.start) {
                         let branch = n
@@ -169,10 +183,23 @@ pub fn scan(xml: &str, supported: Option<&[&str]>) -> Result<Element> {
                             .into_iter()
                             .find(|b| b.span.start == index)
                             .unwrap();
-                        siblings.extend(branch.children);
+                        let wrapper = AltWrapper {
+                            span: n.span,
+                            single_child: branch.children.len() == 1,
+                            xmlns: branch
+                                .namespaces
+                                .iter()
+                                .filter(|(p, uri)| parent.namespaces.get(*p) != Some(*uri))
+                                .map(|(p, uri)| (p.clone(), uri.clone()))
+                                .collect(),
+                        };
+                        for mut child in branch.children {
+                            child.alt_wrapper = Some(wrapper.clone());
+                            parent.children.push(child);
+                        }
                     }
                 } else {
-                    siblings.push(n);
+                    parent.children.push(n);
                 }
             }
             Event::Text(t) => parent.text.push_str(&t.xml10_content()),
@@ -193,7 +220,15 @@ pub fn scan(xml: &str, supported: Option<&[&str]>) -> Result<Element> {
 pub fn parse(xml: &str) -> Result<Element> {
     scan(
         xml,
-        Some(&[NS_PML, NS_DML, NS_REL, NS_P14, NS_P188, NS_SVG_BLIP]),
+        Some(&[
+            NS_PML,
+            NS_DML,
+            NS_REL,
+            NS_P14,
+            NS_P188,
+            NS_SVG_BLIP,
+            NS_CHART_EX,
+        ]),
     )
 }
 
@@ -216,7 +251,7 @@ pub fn splice(xml: &str, mut changes: Vec<(Range<usize>, String)>) -> Result<Str
     Ok(out)
 }
 pub fn patch_attr(tag: &str, key: &str, value: Option<&str>) -> Result<String> {
-    let mut rd = Reader::from_str(tag);
+    let mut rd = Reader::from_str(tag.trim_start());
     let (Event::Start(e) | Event::Empty(e)) = rd.read_event().map_err(invalid)? else {
         return Err(invalid("expected opening tag"));
     };
@@ -225,8 +260,8 @@ pub fn patch_attr(tag: &str, key: &str, value: Option<&str>) -> Result<String> {
     }
     let mut out = tag.to_owned();
     if let Some(a) = e.try_get_attribute(key).map_err(invalid)? {
-        let start = a.key.0.as_ptr() as usize - e.as_ptr() as usize + 1;
-        let v = a.value.as_ptr() as usize - e.as_ptr() as usize + 1;
+        let start = a.key.0.as_ptr() as usize - tag.as_ptr() as usize;
+        let v = a.value.as_ptr() as usize - tag.as_ptr() as usize;
         let end = v + a.value.len();
         match value {
             Some(s) => out.replace_range(v..end, &xml_escape_attr(s)),
@@ -262,4 +297,16 @@ pub fn next_guid(seed: &str, used: &mut std::collections::BTreeSet<String>) -> S
         }
         hash = hash.wrapping_add(1);
     }
+}
+
+#[test]
+fn patch_indented_utf8_tag() -> Result<()> {
+    let tag = r#"  <a:t name="한글" title="東京"/>"#;
+    let changed = patch_attr(tag, "title", Some("서울"))?;
+    assert_eq!(changed, tag.replace("東京", "서울"));
+    assert_eq!(
+        patch_attr(&changed, "name", None)?,
+        r#"  <a:t title="서울"/>"#
+    );
+    Ok(())
 }
