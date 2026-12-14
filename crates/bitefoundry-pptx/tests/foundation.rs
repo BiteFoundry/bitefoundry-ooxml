@@ -799,6 +799,16 @@ fn template_and_slideshow_content_types() {
                     "application/vnd.openxmlformats-officedocument.presentationml.{kind}.main+xml"
                 )
             };
+            if macros {
+                w.stage("ppt/vbaProject.bin", vec![1u8, 2, 3]);
+                w.ensure_rel(
+                    d.main_part(),
+                    xml_util::REL_VBA_PROJECT,
+                    "vbaProject.bin",
+                    false,
+                )
+                .unwrap();
+            }
             w.ensure_ct_override(d.main_part(), &ct).unwrap();
             let types = w.read_utf8(CONTENT_TYPES).unwrap().replace(
                 &format!("ContentType=\"{ct}\""),

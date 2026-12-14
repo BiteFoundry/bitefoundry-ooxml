@@ -599,6 +599,15 @@ fn fill_replace_link_to_new_slide_and_sanitize() -> Result<()> {
 #[test]
 fn drawing_order_picture_crop_and_related_styles() -> Result<()> {
     let deck = PptxDeck::blank()?;
+    assert!(deck.table_styles()?.is_some());
+    let mut strip = WorkingParts::new(deck.package());
+    for r in strip.read_rels(deck.main_part())? {
+        if r.rel_type == xml_util::REL_TABLE_STYLES {
+            strip.remove_rel(deck.main_part(), &r.id)?;
+        }
+    }
+    strip.remove("ppt/tableStyles.xml");
+    let deck = reopen(&deck, &strip.into_patch_and_replay(false)?.0)?;
     assert!(deck.table_styles()?.is_none());
     let mut parts = WorkingParts::new(deck.package());
     parts.ensure_rel(
