@@ -181,19 +181,252 @@ fn blank_roundtrip_has_complete_package_and_master_links() {
     assert!(deck.core_properties().unwrap().is_some());
 }
 #[test]
+fn blank_title_uses_layout_only_and_nine_levels() -> Result<()> {
+    let d = PptxDeck::blank()?;
+    assert_eq!(d.slides()[0].layout_name.as_deref(), Some("Title"));
+    assert_eq!(
+        d.slides()[0].layout_part.as_ref(),
+        Some(&d.layouts()[0].part_path)
+    );
+    assert!(d.shapes(256)?.is_empty());
+    assert!(d.slide_resolved(256)?.slide.placeholders.is_empty());
+    assert_eq!(
+        d.table_styles()?.unwrap().default_id.as_deref(),
+        Some("{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}")
+    );
+    let types = parse(&d.package().read_part_xml_utf8(CONTENT_TYPES)?)?;
+    assert!(types
+        .children
+        .iter()
+        .any(|n| n.attr("PartName") == Some("/ppt/tableStyles.xml")
+            && n.attr("ContentType")
+                == Some(
+                    "application/vnd.openxmlformats-officedocument.presentationml.tableStyles+xml"
+                )));
+    let title = &d.layouts()[0].placeholders;
+    assert_eq!(title[0].placeholder.kind, "ctrTitle");
+    assert_eq!(title[1].placeholder.kind, "subTitle");
+    for l in [&d.layouts()[0], &d.layouts()[2]] {
+        let xml = d.package().read_part_xml_utf8(&l.part_path)?;
+        assert_eq!(xml.matches(r#"<a:spLocks noGrp="1"/>"#).count(), 2);
+        for (ph, anchor) in l.placeholders.iter().zip(["ctr", "t"]) {
+            let shape = &xml[ph.xml_span.start..ph.xml_span.end];
+            assert!(shape.contains(&format!(r#"anchor="{anchor}""#)));
+            for level in &ph.styles.levels {
+                assert_eq!(level.align, Some(TextAlign::Center));
+                assert_eq!(level.bullet, Some(BulletSpec::None));
+            }
+        }
+    }
+    let master = parse(&d.package().read_part_xml_utf8(&d.masters()[0].part_path)?)?;
+    let styles = master.p("txStyles").unwrap();
+    let main = parse(&d.package().read_part_xml_utf8(d.main_part())?)?;
+    for list in [
+        styles.p("titleStyle"),
+        styles.p("bodyStyle"),
+        styles.p("otherStyle"),
+        main.p("defaultTextStyle"),
+    ] {
+        let list = list.unwrap();
+        assert_eq!(list.children.len(), 9);
+        let font = if list.name == "titleStyle" {
+            "+mj"
+        } else {
+            "+mn"
+        };
+        for i in 1..=9 {
+            let p = list.a(&format!("lvl{i}pPr")).unwrap();
+            let r = p.a("defRPr").unwrap();
+            assert_eq!(
+                r.a("solidFill")
+                    .unwrap()
+                    .a("schemeClr")
+                    .unwrap()
+                    .attr("val"),
+                Some("tx1")
+            );
+            assert_eq!(
+                r.a("latin").unwrap().attr("typeface").unwrap(),
+                format!("{font}-lt")
+            );
+            assert_eq!(
+                r.a("ea").unwrap().attr("typeface").unwrap(),
+                format!("{font}-ea")
+            );
+            if list.name == "bodyStyle" {
+                assert_eq!(p.a("buChar").unwrap().attr("char"), Some("•"));
+                assert!(p.num::<i32>("indent").unwrap() < 0);
+                assert!(p.a("spcBef").is_some());
+            }
+        }
+    }
+    assert!(title[0]
+        .styles
+        .levels
+        .iter()
+        .all(|s| s.size_100pt == Some(4400)));
+    let body = &d.layouts()[1].placeholders[1].styles.levels;
+    assert_eq!(body[0].size_100pt, Some(2400));
+    assert_eq!(body[8].size_100pt, Some(1400));
+    Ok(())
+}
+
+#[test]
+fn builtin_themes_apply_and_resolve_script_before_generic_face() -> Result<()> {
+    let d = PptxDeck::blank()?;
+    let themes = blank::builtin_themes();
+    assert_eq!(
+        themes.iter().map(|t| t.0).collect::<Vec<_>>(),
+        [
+            "Office Coral",
+            "Executive Navy",
+            "Slate Dark",
+            "Emerald Clean",
+            "Minimal Warm"
+        ]
+    );
+    for &(name, xml) in themes {
+        let edit = PptxEdit::ApplyTheme {
+            master_part: d.masters()[0].part_path.clone(),
+            theme_xml: xml.into(),
+        };
+        let (patch, _) = d.apply_edits(&[edit], &Default::default())?;
+        let saved = reopen(d.save_patched_to_bytes(&patch)?);
+        let t = saved.slide_resolved(256)?.slide.theme;
+        assert_eq!(t.name, name);
+        assert_eq!(t.colors.len(), 12);
+        for list in [
+            "fillStyleLst",
+            "lnStyleLst",
+            "effectStyleLst",
+            "bgFillStyleLst",
+        ] {
+            assert_eq!(t.formats[list].len(), 3);
+        }
+        assert_ne!(t.font("+mj-lt", ""), t.font("+mn-lt", ""));
+        let t = Theme::parse(&xml.replace(r#"typeface="""#, r#"typeface="Generic""#))?;
+        for (script, face) in [
+            ("Hang", "Malgun Gothic"),
+            ("Jpan", "Yu Gothic"),
+            ("Hans", "Microsoft YaHei"),
+            ("Hant", "Microsoft JhengHei"),
+        ] {
+            assert_eq!(t.font("+mj-ea", script), Some(face));
+            assert_eq!(t.font("+mn-cs", script), Some(face));
+        }
+        assert_eq!(t.font("+mn-ea", ""), Some("Generic"));
+        assert_eq!(t.font("+mj-lt", "Hang"), t.font("+mj-lt", ""));
+    }
+    Ok(())
+}
+
+#[test]
+fn omitted_placeholder_index_and_multiline_title() -> Result<()> {
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    let tx = "<p:txBody><a:p><a:r><a:t>First</a:t></a:r><a:br/><a:r><a:t>Second</a:t></a:r></a:p></p:txBody>";
+    let shapes = ph(2, "type='title'", tx)
+        + &ph(3, "type='body'", "")
+        + &ph(4, "type='subTitle'", "")
+        + &ph(5, "type='dt'", "")
+        + &ph(6, "type='ftr'", "")
+        + &ph(7, "type='sldNum'", "");
+    synthetic_slide(&mut w, 1, &shapes);
+    let saved = patched(&d, w);
+    assert_eq!(saved.slides()[0].title.as_deref(), Some("First\nSecond"));
+    #[cfg(feature = "tui")]
+    {
+        use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
+        let area = Rect::new(0, 0, 14, 1);
+        let mut buf = Buffer::empty(area);
+        tui::SlideDeckOutline::new(saved.slides(), &bitefoundry_theme::midnight_dark())
+            .render(area, &mut buf);
+        let line: String = buf.content.iter().map(|cell| cell.symbol()).collect();
+        assert_eq!(line, "1 First Second");
+    }
+    let p = saved.slide_resolved(256)?.slide.placeholders;
+    assert_eq!(p[0].layout.as_ref().unwrap().kind, "ctrTitle");
+    for item in &p[1..3] {
+        assert_eq!(item.layout.as_ref().unwrap().kind, "subTitle");
+        assert_eq!(item.styles.levels[0].bullet, Some(BulletSpec::None));
+    }
+    assert!(p[3..].iter().all(|item| item.layout.is_none()));
+    let mut w = WorkingParts::new(d.package());
+    synthetic_slide(
+        &mut w,
+        1,
+        &shapes.replace("First", " ").replace("Second", ""),
+    );
+    assert_eq!(patched(&d, w).slides()[0].title, None);
+    Ok(())
+}
+
+#[test]
+fn fill_and_replace_preserve_spaces_in_both_alternate_branches() -> Result<()> {
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    let tx = r#"<p:txBody><a:p><a:r><a:t keep="1">{{na</a:t></a:r><a:r><a:t>me}}</a:t></a:r><a:r><a:t xml:space='default'>word</a:t></a:r></a:p></p:txBody>"#;
+    let s = ph(2, "type='title'", tx);
+    synthetic_slide(
+        &mut w,
+        1,
+        &format!(
+            r#"<mc:AlternateContent xmlns:mc="{NS_MC}" xmlns:v="{NS_SVG_BLIP}"><mc:Choice Requires="v">{s}</mc:Choice><mc:Fallback>{s}</mc:Fallback></mc:AlternateContent>"#
+        ),
+    );
+    assert_eq!(
+        fill::fill_template(
+            &mut w,
+            d.main_part(),
+            &[("name".into(), " A & B ".into())].into()
+        )?,
+        2
+    );
+    assert_eq!(
+        fill::replace_text(&mut w, d.main_part(), "word", "two  words")?,
+        2
+    );
+    let xml = w.read_utf8(&d.slides()[0].part_path)?;
+    scan(&xml, None)?;
+    assert_eq!(
+        xml.matches(r#"<a:t keep="1" xml:space="preserve"> A &amp; B </a:t>"#)
+            .count(),
+        2
+    );
+    assert_eq!(
+        xml.matches("<a:t xml:space='preserve'>two  words</a:t>")
+            .count(),
+        2
+    );
+    assert_eq!(xml.matches("xml:space=").count(), 4);
+    Ok(())
+}
+
+#[test]
 fn default_master_layout_slide_paragraph_and_run_cascade() {
     let d = PptxDeck::blank().unwrap();
     let mut w = WorkingParts::new(d.package());
     let path = d.main_part();
     let extra = r#"<p:defaultTextStyle><a:lvl9pPr><a:defRPr lang="ko-KR" sz="800"/></a:lvl9pPr></p:defaultTextStyle>"#;
-    w.stage(
-        path,
-        w.read_utf8(path)
-            .unwrap()
-            .replace("</p:presentation>", &format!("{extra}</p:presentation>")),
-    );
+    let xml = w.read_utf8(path).unwrap();
+    let defaults = parse(&xml).unwrap().p("defaultTextStyle").unwrap().range();
+    w.stage(path, splice(&xml, vec![(defaults, extra.into())]).unwrap());
     let master = d.masters()[0].part_path.as_str();
-    w.stage(master,w.read_utf8(master).unwrap().replace("</p:bodyStyle>",r#"<a:lvl9pPr><a:buChar char="x"/><a:defRPr sz="1400" b="1"/></a:lvl9pPr></p:bodyStyle>"#));
+    let xml = w.read_utf8(master).unwrap();
+    let level = parse(&xml)
+        .unwrap()
+        .p("txStyles")
+        .unwrap()
+        .p("bodyStyle")
+        .unwrap()
+        .a("lvl9pPr")
+        .unwrap()
+        .range();
+    let replacement = r#"<a:lvl9pPr><a:lnSpc><a:spcPct val="120%"/></a:lnSpc><a:buChar char="x"/><a:defRPr sz="1400" b="1"/></a:lvl9pPr>"#;
+    w.stage(
+        master,
+        splice(&xml, vec![(level, replacement.into())]).unwrap(),
+    );
     let layout = &d.layouts()[1].part_path;
     let xml = w.read_utf8(layout).unwrap();
     let root = parse(&xml).unwrap();
@@ -215,7 +448,7 @@ fn default_master_layout_slide_paragraph_and_run_cascade() {
             .unwrap()
             .replace(
                 "<a:lstStyle/>",
-                r#"<a:lstStyle><a:lvl9pPr><a:defRPr i="1"/></a:lvl9pPr></a:lstStyle>"#,
+                r#"<a:lstStyle><a:lvl9pPr><a:lnSpc/><a:spcAft><a:spcPct val="112.5%"/></a:spcAft><a:defRPr i="1"/></a:lvl9pPr></a:lstStyle>"#,
             )
             .replace(
                 "</p:sldLayout>",
@@ -234,6 +467,8 @@ fn default_master_layout_slide_paragraph_and_run_cascade() {
     let para=parse(&format!(r#"<a:p xmlns:a="{NS_DML}"><a:pPr lvl="8" algn="ctr"><a:defRPr b="0"/></a:pPr><a:r><a:rPr u="sng"/></a:r></a:p>"#)).unwrap();
     let style = p.styles.resolve(&para, para.a("r"));
     assert_eq!(style.lang.as_deref(), Some("ko-KR"));
+    assert_eq!(style.line_spacing, Some(TextSpacing::Percent(120000)));
+    assert_eq!(style.space_after, Some(TextSpacing::Percent(112500)));
     assert_eq!(style.size_100pt, Some(1400));
     assert_eq!(style.bold, Some(false));
     assert_eq!(style.italic, Some(true));
@@ -307,6 +542,18 @@ fn drawingml_colors_apply_transforms_in_order() {
     };
     assert_eq!(color("<a:schemeClr val='tx1'/>"), [255; 4]);
     assert_eq!(color("<a:schemeClr val='phClr'/>"), [1, 2, 3, 42]);
+    assert_eq!(
+        color("<a:srgbClr val='FF0000'><a:alpha val='80%'/><a:alphaMod val='50000'/><a:alphaOff val='-20%'/><a:hueOff val='7200000'/><a:hueMod val='200%'/></a:srgbClr>"),
+        [0, 0, 255, 51]
+    );
+    assert_eq!(
+        color("<a:srgbClr val='00FF00'><a:sat val='0'/><a:lum val='25%'/><a:sat val='100%'/><a:hueOff val='-7200000'/></a:srgbClr>"),
+        [128, 0, 0, 255]
+    );
+    assert_eq!(
+        color("<a:srgbClr val='FF00FF'><a:hueMod val='50%'/><a:alphaOff val='-50%'/></a:srgbClr>"),
+        [0, 255, 128, 128]
+    );
     assert_eq!(color("<a:srgbClr val='FF0000'><a:lumMod val='50000'/><a:lumOff val='25000'/><a:alpha val='50%'/></a:srgbClr>"),[255,0,0,128]);
     assert_eq!(
         color("<a:srgbClr val='FF0000'><a:lumOff val='25000'/><a:lumMod val='50000'/></a:srgbClr>"),
@@ -320,6 +567,31 @@ fn drawingml_colors_apply_transforms_in_order() {
         [0, 188, 255, 255]
     );
 }
+#[test]
+fn relative_theme_fill_transforms_use_the_placeholder_color() -> Result<()> {
+    let theme = Theme::parse(&format!(
+        r#"<a:theme xmlns:a="{NS_DML}"><a:themeElements><a:fmtScheme><a:fillStyleLst>
+        <a:solidFill><a:schemeClr val="phClr"><a:hueOff val="7200000"/><a:alphaMod val="50%"/></a:schemeClr></a:solidFill>
+    </a:fillStyleLst></a:fmtScheme></a:themeElements></a:theme>"#
+    ))?;
+    let original = RgbaColor {
+        r: 255,
+        g: 0,
+        b: 0,
+        a: 80,
+    };
+    assert_eq!(
+        theme.solid_fill(1, &ColorMap::new(), Some(original)),
+        Some(RgbaColor {
+            r: 0,
+            g: 255,
+            b: 0,
+            a: 40
+        })
+    );
+    Ok(())
+}
+
 #[test]
 fn overlay_collapses_changes_and_replays_only_final_values() {
     let d = fixture();

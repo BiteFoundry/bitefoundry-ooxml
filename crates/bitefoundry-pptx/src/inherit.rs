@@ -108,11 +108,14 @@ fn para_style(s: &mut TextStyle, p: &Element) {
         ("spcAft", &mut s.space_after),
     ] {
         if let Some(n) = p.a(key) {
-            *prop = n
+            let spacing = n
                 .a("spcPct")
-                .and_then(|n| n.num("val"))
+                .and_then(|n| theme::percent(n.attr("val")?))
                 .map(TextSpacing::Percent)
                 .or_else(|| n.a("spcPts")?.num("val").map(TextSpacing::Points));
+            if spacing.is_some() {
+                *prop = spacing;
+            }
         }
     }
     if let Some(r) = p.a("defRPr") {
@@ -195,16 +198,24 @@ fn placeholders(root: &Element) -> Vec<Ph<'_>> {
         .collect()
 }
 fn layout_match<'a>(ph: &PlaceholderRef, layouts: &'a [Ph<'_>]) -> Option<&'a Ph<'a>> {
-    let idx = ph.idx.unwrap_or(0);
+    let same_role = |p: &&Ph<'_>| role(&p.key.kind) == role(&ph.kind);
+    let Some(idx) = ph.idx else {
+        return layouts
+            .iter()
+            .find(|p| p.key.kind == ph.kind)
+            .or_else(|| layouts.iter().find(same_role));
+    };
     if idx == u32::MAX {
         return None;
     }
-    if let Some(p) = layouts.iter().find(|p| p.key.idx.unwrap_or(0) == idx) {
+    if let Some(p) = layouts.iter().find(|p| p.key.idx == Some(idx)) {
         return Some(p);
     }
-    let mut candidates = layouts
-        .iter()
-        .filter(|p| role(&p.key.kind) == role(&ph.kind));
+    let mut candidates = layouts.iter().filter(same_role);
+    if idx == 0 {
+        return candidates.find(|p| p.key.idx.is_none());
+    }
+    // Some producers index a slide title but leave the sole layout title unindexed.
     let only = candidates.next()?;
     (only.key.idx.is_none() && candidates.next().is_none()).then_some(only)
 }
@@ -317,12 +328,18 @@ fn title(root: &Element) -> Option<String> {
         .map(|p| {
             p.children
                 .iter()
-                .filter_map(|r| r.a("t"))
-                .map(|t| t.text.as_str())
+                .filter_map(|r| {
+                    if r.is(NS_DML, "br") {
+                        Some("\n")
+                    } else {
+                        r.a("t").map(|t| t.text.as_str())
+                    }
+                })
                 .collect::<String>()
         })
         .collect::<Vec<_>>();
-    Some(lines.join("\n"))
+    let text = lines.join("\n");
+    (!text.trim().is_empty()).then_some(text)
 }
 fn list<'a>(root: &'a Element, container: &str, tag: &'a str) -> impl Iterator<Item = &'a Element> {
     root.p(container)
@@ -526,6 +543,9 @@ impl PptxDeck {
         let master = load(master_part.as_deref())?;
         let layout = load(layout_part.as_deref())?;
         let root = read(pkg, path)?;
+        let master_map = theme::color_map(&master, &ColorMap::new(), &ColorMap::new());
+        let layout_map = theme::color_map(&layout, &master_map, &master_map);
+        let color_map = theme::color_map(&root, &master_map, &layout_map);
         let mut background = None;
         for (node, part) in [
             (&root, Some(path)),
@@ -538,16 +558,17 @@ impl PptxDeck {
                     part_path: part.into(),
                     xml_span: bg.span,
                     style_index: bg.p("bgRef").and_then(|r| r.num("idx")),
-                    color: fill.and_then(|f| f.children.iter().find_map(theme::parse_color)),
+                    color: fill.and_then(|f| {
+                        f.children
+                            .iter()
+                            .find_map(|c| theme.parse_color(c, &color_map, None))
+                    }),
                     effective_color: None,
                     xml: pkg.read_part_xml_utf8(part)?[bg.range()].into(),
                 });
                 break;
             }
         }
-        let master_map = theme::color_map(&master, &ColorMap::new(), &ColorMap::new());
-        let layout_map = theme::color_map(&layout, &master_map, &master_map);
-        let color_map = theme::color_map(&root, &master_map, &layout_map);
         if let Some(bg) = &mut background {
             let color = bg
                 .color

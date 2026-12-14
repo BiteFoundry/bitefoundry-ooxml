@@ -45,7 +45,8 @@ impl Widget for SlideDeckOutline<'_> {
                     .title
                     .as_deref()
                     .or(s.layout_name.as_deref())
-                    .unwrap_or("Slide");
+                    .unwrap_or("Slide")
+                    .replace(['\r', '\n'], " ");
                 buf.set_stringn(area.x + used as u16, y, title, width - used, style);
             }
         }
