@@ -42,7 +42,8 @@ impl Node {
         let mut stack = vec![Node::default()];
         let mut pos = 0;
         walk(part, source, |path, event| {
-            if path.matches('/').count() > 5 || path.contains("/?") {
+            let depth = 5 + usize::from(path.starts_with("/styleSheet/dxfs/"));
+            if path.matches('/').count() > depth || path.contains("/?") {
                 return Ok(());
             }
             let parent = stack.last_mut().unwrap();
@@ -134,6 +135,7 @@ impl Node {
 #[derive(Default)]
 pub(crate) struct StylesTable {
     doc: Node,
+    dxfs: Vec<DxfStyle>,
     custom_num_fmts: BTreeMap<u32, String>,
     // The public structs omit scheme and diagonal. Retain both alongside them.
     fonts: Vec<(FontStyle, Option<String>)>,
@@ -329,6 +331,9 @@ pub(crate) fn parse_styles(part: &str, source: &str) -> Result<StylesTable, Xlsx
             },
             edge("diagonal")?,
         ));
+    }
+    for n in root.items("dxfs", "dxf") {
+        t.dxfs.push(read_dxf(part, n, &t)?);
     }
     for n in root.items("cellStyleXfs", "xf") {
         t.style_xfs.push(parse_xf(part, n, &[])?);
@@ -1010,6 +1015,219 @@ pub(crate) fn patch_inline_rich_runs(is_xml: &str, patch: &StylePatch) -> String
     out
 }
 
+impl StylesTable {
+    pub(crate) fn dxf_style(&self, id: u32) -> Option<DxfStyle> {
+        self.dxfs.get(id as usize).cloned()
+    }
+}
+
+fn read_dxf(part: &str, d: &Node, t: &StylesTable) -> Result<DxfStyle, XlsxError> {
+    let mut style = DxfStyle::default();
+    if let Some(f) = d.child("font") {
+        let on = |key| f.child(key).map(|n| n.flag("val", true));
+        style.font = Some(DxfFont {
+            name: f
+                .child("name")
+                .map(|n| n.text(part, "val"))
+                .transpose()?
+                .flatten(),
+            size_pt: f.child("sz").and_then(|n| n.get("val")?.parse().ok()),
+            bold: on("b"),
+            italic: on("i"),
+            strike: on("strike"),
+            underline: f
+                .child("u")
+                .map(|n| !matches!(n.get("val"), Some("none" | "0" | "false"))),
+            color: f.color(part, "color")?,
+        });
+    }
+    if let Some(p) = d.child("fill").and_then(|n| n.child("patternFill")) {
+        style.fill = Some(FillStyle {
+            pattern: p.text(part, "patternType")?,
+            fg_color: p.color(part, "fgColor")?,
+            bg_color: p.color(part, "bgColor")?,
+        });
+    }
+    if let Some(b) = d.child("border") {
+        let mut border = BorderStyle::default();
+        for (name, edge) in EDGES.iter().zip([
+            &mut border.left,
+            &mut border.right,
+            &mut border.top,
+            &mut border.bottom,
+        ]) {
+            if let Some(e) = b.child(name) {
+                edge.style = enum_value(LINE, e.get("style"));
+                edge.color = e.color(part, "color")?;
+            }
+        }
+        style.border = Some(border);
+    }
+    if let Some(n) = d.child("numFmt") {
+        style.num_fmt = n.text(part, "formatCode")?.or_else(|| {
+            let id = n.get("numFmtId")?.parse().ok()?;
+            t.custom_num_fmts
+                .get(&id)
+                .cloned()
+                .or_else(|| builtin_num_fmt(id).map(str::to_owned))
+        });
+    }
+    Ok(style)
+}
+
+// Compare the unmodeled XML as well as the parsed values. In particular an
+// imported extension, extra attribute, or double underline prevents reuse.
+fn dxf_key(n: &Node) -> String {
+    let mut tag = n.tag.clone();
+    let known: &[&str] = match n.name.as_str() {
+        "numFmt" => &["formatCode", "numFmtId"],
+        "color" | "fgColor" | "bgColor" => &["theme", "tint", "rgb", "indexed", "auto"],
+        "patternFill" => &["patternType"],
+        "left" | "right" | "top" | "bottom" => &["style"],
+        "name" | "sz" | "b" | "i" | "strike" => &["val"],
+        "u" if n
+            .get("val")
+            .is_some_and(|v| matches!(v, "none" | "single" | "0" | "1" | "true" | "false")) =>
+        {
+            &["val"]
+        }
+        _ => &[],
+    };
+    for k in known {
+        tag = attribute(&tag, k, None);
+    }
+    let mut children: Vec<_> = n
+        .children
+        .iter()
+        .filter(|c| !c.tag.trim().is_empty())
+        .map(dxf_key)
+        .collect();
+    children.sort();
+    format!(
+        "{}>{:?}",
+        tag.trim_end_matches('>').trim_end_matches('/').trim_end(),
+        children
+    )
+}
+
+#[allow(dead_code)] // Called by the rule writer when staged by patch.rs.
+pub(crate) fn ensure_dxf(
+    w: &mut crate::struct_edit::WorkingParts,
+    wb: &XlsxWorkbook,
+    style: &DxfStyle,
+) -> Result<u32, XlsxError> {
+    use crate::struct_edit::{rel_uri, strict};
+    use bitefoundry_opc::{
+        add_relationship, ensure_content_type_override, rels_path_for, resolve_rel_target,
+    };
+    let book = &wb.workbook_part;
+    let rels = w.rels(book)?;
+    let rel = rels
+        .iter()
+        .find(|r| crate::reader::rel_kind(r) == Some("styles"));
+    let part = if let Some(r) = rel {
+        resolve_rel_target(book, &r.target)?
+    } else {
+        let path = rels_path_for(book);
+        let ns = rel_uri(strict(&w.xml(book)?));
+        w.put(
+            &path,
+            add_relationship(
+                w.xml(&path)?.as_bytes(),
+                &w.next_rel_id(book)?,
+                &format!("{ns}/styles"),
+                "/xl/styles.xml",
+            )?,
+        );
+        STYLES.to_owned()
+    };
+    let ct = "[Content_Types].xml";
+    if !w.has(&part) || rel.is_none() {
+        if let Some(types) = ensure_content_type_override(
+            w.xml(ct)?.as_bytes(),
+            &part,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml",
+        )? {
+            w.put(ct, types);
+        }
+    }
+    let source = if w.has(&part) {
+        w.xml(&part)?
+    } else if strict(&w.xml(book)?) {
+        blank_styles().replace(MAIN, crate::reader::STRICT)
+    } else {
+        blank_styles()
+    };
+    let t = parse_styles(&part, &source)?;
+    let mut doc = t.doc.clone();
+    let root = doc.ensure("styleSheet", &[]);
+    let mut d = Node::new(root.ensure("dxfs", GROUPS), "dxf");
+    if let Some(font) = &style.font {
+        let f = d.ensure("font", &[]);
+        if let Some(s) = &font.name {
+            f.ensure("name", &[]).set("val", s);
+        }
+        for (k, v) in [
+            ("b", font.bold),
+            ("i", font.italic),
+            ("strike", font.strike),
+        ] {
+            if let Some(v) = v {
+                f.ensure(k, &[]).set("val", u8::from(v));
+            }
+        }
+        f.patch_color("color", font.color.as_ref());
+        if let Some(size) = font.size_pt {
+            f.ensure("sz", &[]).set("val", size);
+        }
+        if let Some(v) = font.underline {
+            f.ensure("u", &[])
+                .set("val", if v { "single" } else { "none" });
+        }
+    }
+    if let Some(code) = &style.num_fmt {
+        let n = d.ensure("numFmt", &[]);
+        n.set("numFmtId", format_id(root, &t, code));
+        n.set("formatCode", code);
+    }
+    if let Some(fill) = &style.fill {
+        let p = d.ensure("fill", &[]).ensure("patternFill", &[]);
+        if let Some(pattern) = &fill.pattern {
+            p.set("patternType", pattern);
+        }
+        p.patch_color("fgColor", fill.fg_color.as_ref());
+        p.patch_color("bgColor", fill.bg_color.as_ref());
+    }
+    if let Some(b) = &style.border {
+        let border = d.ensure("border", &[]);
+        for (key, edge) in EDGES.iter().zip([&b.left, &b.right, &b.top, &b.bottom]) {
+            if *edge != BorderEdge::default() {
+                let e = border.ensure(key, EDGES);
+                e.set("style", spelling(LINE, &edge.style));
+                e.patch_color("color", edge.color.as_ref());
+            }
+        }
+    }
+    let group = root.ensure("dxfs", GROUPS);
+    let key = dxf_key(&d);
+    let existing = group
+        .named("dxf")
+        .zip(&t.dxfs)
+        .position(|(n, s)| s == style && dxf_key(n) == key);
+    let id = existing.unwrap_or_else(|| {
+        group.insert(d, &["dxf", "extLst"]);
+        t.dxfs.len()
+    });
+    group.set("count", group.named("dxf").count());
+    let mut out = String::new();
+    doc.write(&mut out);
+    xml::validate_xml10_str("dxf", &out)?;
+    if out != source {
+        w.put(&part, out);
+    }
+    Ok(id as u32)
+}
+
 fn subtract(rect: CellRange, cut: CellRange, out: &mut Vec<String>) -> bool {
     let (a, b) = (rect.start, rect.end);
     let top = a.row.max(cut.start.row);
@@ -1046,10 +1264,20 @@ pub(crate) fn subtract_range_from_conditional_formatting(
     let mut changes = Vec::new();
     let mut open_end = 0;
     let mut validations = None;
+    let mut formulas = Vec::new();
+    let mut formula_start = 0;
     let mut count = 0;
     let mut removed = false;
     walk("worksheet", sheet_xml, |path, event| {
         let validation = all && path == "/worksheet/dataValidations/dataValidation";
+        if path == "/worksheet/conditionalFormatting/cfRule/formula" {
+            if event.tag.is_some() {
+                formula_start = event.span.end;
+            } else if !event.content.is_empty() {
+                formulas.push(formula_start..formula_start + event.content.len());
+            }
+            return Ok(());
+        }
         if all && path == "/worksheet/dataValidations" && event.tag.is_some() {
             validations = Some(event.span.clone());
         }
@@ -1067,6 +1295,7 @@ pub(crate) fn subtract_range_from_conditional_formatting(
         }
         if event.tag.is_some() {
             count += usize::from(validation);
+            formulas.clear();
             open_end = event.span.end;
             return Ok(());
         }
@@ -1093,6 +1322,25 @@ pub(crate) fn subtract_range_from_conditional_formatting(
                 }
                 changes.push((event.span, String::new()));
             } else {
+                if !formulas.is_empty() {
+                    let old: Vec<_> = refs
+                        .split_whitespace()
+                        .filter_map(CellRange::parse)
+                        .collect();
+                    let new: Vec<_> = cells.iter().filter_map(|s| CellRange::parse(s)).collect();
+                    let (from, to) = (crate::rules::origin(&old), crate::rules::origin(&new));
+                    if from != to {
+                        for r in formulas.drain(..) {
+                            let s = quick_xml::escape::unescape(&sheet_xml[r.clone()])
+                                .map_err(|e| xml_err("worksheet", e))?;
+                            changes.push((
+                                r,
+                                xml::xml_escape_text(&crate::coords::shift_formula(&s, from, to))
+                                    .into_owned(),
+                            ));
+                        }
+                    }
+                }
                 changes.push((
                     span,
                     attribute(tag, "sqref", Some(&xml_escape_attr(&cells.join(" ")))),
