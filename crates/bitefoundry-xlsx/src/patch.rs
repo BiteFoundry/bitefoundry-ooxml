@@ -334,7 +334,7 @@ impl XlsxWorkbook {
         #[cfg(feature = "calc")]
         {
             let _ = plan;
-            return crate::calc::evaluate_batch(self, edits);
+            crate::calc::evaluate_batch(self, edits)
         }
         #[cfg(not(feature = "calc"))]
         {
@@ -504,6 +504,7 @@ impl XlsxWorkbook {
             let info = self.sheet(id)?;
             let part = &info.part_path;
             let data = &self.parsed[part];
+            let xml = self.package.read_part_xml_utf8(part)?;
             let cells: BTreeMap<_, _> = data.cells.iter().map(|c| (c.coord, c)).collect();
             if inverse {
                 // A newly written CSE must also be undone as a whole, even when its
@@ -525,6 +526,7 @@ impl XlsxWorkbook {
                     {
                         let value = reader::cell_value(self, part, c)?;
                         batch.capture(
+                            &xml,
                             id,
                             c.coord,
                             Some(c),
@@ -537,7 +539,6 @@ impl XlsxWorkbook {
                     }
                 }
             }
-            let xml = self.package.read_part_xml_utf8(part)?;
             let mut replacements = BTreeMap::new();
             let prefix = data
                 .sheet_data_span
@@ -551,7 +552,7 @@ impl XlsxWorkbook {
                     .transpose()?
                     .unwrap_or(CellValue::Empty);
                 if inverse {
-                    batch.capture(id, coord, old, &before, &w);
+                    batch.capture(&xml, id, coord, old, &before, &w);
                 }
                 let change = CellChange {
                     sheet: info.name.clone(),
@@ -837,7 +838,7 @@ fn cache(sheet_id: u32, coord: CellCoord, value: Option<CellValue>) -> CalcCellU
 }
 
 // The scalar edit carries the original formula. For attributes with no scalar representation
-// the paired inverse update carries a numeric descriptor. Never splice this string into XML.
+// the paired inverse update carries a numeric descriptor followed by an optional inline string.
 #[derive(Default)]
 struct Attributes {
     style: Option<u32>,
@@ -845,6 +846,7 @@ struct Attributes {
     string: Option<u32>,
     master: Option<u32>,
     follower: Option<u32>,
+    inline: Option<String>,
 }
 
 impl Attributes {
@@ -862,10 +864,29 @@ impl Attributes {
             }
         }
         s.push_str("/>");
+        if let Some(inline) = &self.inline {
+            s.push_str(inline);
+        }
         s
     }
 
     fn parse(s: &str) -> Result<Self, XlsxError> {
+        // A caller can construct a diff. Only replay one complete <is> element.
+        let inline = match s.split_once("/>") {
+            Some((_, xml)) if !xml.is_empty() => {
+                let mut rd = Reader::from_str(xml);
+                rd.config_mut().expand_empty_elements = true;
+                let valid = matches!(rd.read_event(), Ok(Event::Start(e))
+                    if e.local_name().as_ref() == "is"
+                    && rd.read_to_end(e.name()).is_ok()
+                    && rd.buffer_position() == xml.len() as u64);
+                if !valid {
+                    return Err(reader::xml_err("inverse", "invalid inline string"));
+                }
+                Some(xml.to_owned())
+            }
+            _ => None,
+        };
         let number = |key| {
             attr(s, key)
                 .map(str::parse)
@@ -878,6 +899,7 @@ impl Attributes {
             string: number("string")?,
             master: number("master")?,
             follower: number("follower")?,
+            inline,
         };
         if attrs.encode() != s {
             return Err(reader::xml_err("inverse", "invalid cell attributes"));
@@ -889,6 +911,7 @@ impl Attributes {
 impl AppliedBatch {
     fn capture(
         &mut self,
+        xml: &str,
         sheet_id: u32,
         coord: CellCoord,
         old: Option<&RawCell>,
@@ -921,6 +944,9 @@ impl AppliedBatch {
             if c.t.as_deref() == Some("s") {
                 attrs.string = c.v.as_deref().and_then(|v| v.trim().parse().ok());
                 descriptor = true;
+            } else if c.t.as_deref() == Some("inlineStr") {
+                attrs.inline = c.is_span.clone().map(|span| xml[span].to_owned());
+                descriptor |= attrs.inline.is_some();
             }
             match c.formula_kind {
                 Some(FormulaKind::SharedMaster { si, ref_range }) => {
@@ -1092,10 +1118,14 @@ fn write_cell(
                 CellValue::Error(e) => (Some("e"), xml_escape_text(e).into_owned()),
                 CellValue::Text(s) if f.is_some() => (Some("str"), xml_escape_text(s).into_owned()),
                 CellValue::Text(s) => {
-                    body.push_str(&format!(
-                        r#"<{p}is><{p}t xml:space="preserve">{}</{p}t></{p}is>"#,
-                        xml_escape_text(&escape_xstring(s))
-                    ));
+                    if let Some(inline) = w.restore.as_ref().and_then(|a| a.inline.as_deref()) {
+                        body.push_str(inline);
+                    } else {
+                        body.push_str(&format!(
+                            r#"<{p}is><{p}t xml:space="preserve">{}</{p}t></{p}is>"#,
+                            xml_escape_text(&escape_xstring(s))
+                        ));
+                    }
                     (Some("inlineStr"), String::new())
                 }
                 CellValue::Empty => (None, String::new()),

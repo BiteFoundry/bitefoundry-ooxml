@@ -66,28 +66,56 @@ impl CalcSession {
                 ));
             }
             session.index_to_sheet_id.push(id);
-            let ws = &session.model.workbook.worksheets[idx];
-            for raw in &wb.parsed[&info.part_path].cells {
-                let key = (id, raw.coord);
-                let (row, col) = position(raw.coord);
-                let owner = match ws.cell(row, col).as_deref() {
-                    Some(Cell::ArrayFormula {
-                        r,
-                        kind: ArrayKind::Dynamic,
-                        ..
-                    }) => {
-                        session.spills.insert(key, rectangle(raw.coord, *r));
-                        None
-                    }
-                    Some(Cell::SpillCell { a, .. }) => Some(from_position(*a)),
-                    Some(Cell::CellFormula { .. } | Cell::ArrayFormula { .. }) => None,
-                    _ => continue,
-                };
+        }
+        session.load_cache(wb)?;
+        Ok(session)
+    }
+
+    /// Dynamic spill ranges keyed by sheet ID and formula anchor.
+    pub fn spill_owners(&self) -> &BTreeMap<(u32, CellCoord), CellRange> {
+        &self.spills
+    }
+
+    /// Evaluate the live model and compare it with the supplied working copy.
+    pub fn recalculate_all(&mut self, wb: &XlsxWorkbook) -> Result<CalcDiff, XlsxError> {
+        if wb.info().date1904 {
+            return Err(XlsxError::Date1904RecalcUnsupported);
+        }
+        self.load_cache(wb)?;
+        self.model.evaluate();
+        self.diff(wb, &BTreeSet::new())
+    }
+
+    // A previous evaluation may have resized a spill before its diff was applied.
+    // Use the saved ranges and visit only materialized followers.
+    fn load_cache(&mut self, wb: &XlsxWorkbook) -> Result<(), XlsxError> {
+        self.cached.clear();
+        self.spills.clear();
+        for info in &wb.info().sheets {
+            let id = info.sheet_id;
+            let cells = &wb.parsed[&info.part_path].cells;
+            for raw in cells.iter().filter(|c| c.formula.is_some()) {
                 let value = reader::cell_value(wb, &info.part_path, raw)?;
-                session.cached.insert(key, (value, owner));
+                self.cached.insert((id, raw.coord), (value, None));
+            }
+            let arrays = wb.array_ranges(id);
+            if arrays.is_empty() {
+                continue;
+            }
+            let stored: BTreeMap<_, _> = cells.iter().map(|c| (c.coord, c)).collect();
+            for (anchor, range, dynamic) in arrays {
+                if dynamic {
+                    self.spills.insert((id, anchor), range);
+                }
+                for (&at, raw) in stored.range(range.start..=range.end) {
+                    if at != anchor && contains(range, at) {
+                        let value = reader::cell_value(wb, &info.part_path, raw)?;
+                        self.cached.insert((id, at), (value, Some(anchor)));
+                    }
+                }
             }
         }
-        Ok(session)
+        Ok(())
     }
 
     fn index(&self, id: u32) -> Result<u32, XlsxError> {
@@ -768,6 +796,68 @@ mod tests {
             .iter()
             .find(|c| c.coord == at(address))
             .unwrap()
+    }
+
+    #[test]
+    fn recalculate_all_compares_with_the_working_copy() {
+        let mut wb = workbook(concat!(
+            r#"<row r="1"><c r="A1"><v>3</v></c><c r="B1"><f>A1*2</f><v>4</v></c>"#,
+            r#"<c r="C1"><f t="array" ref="C1:C2">A1+1</f><v>4</v></c></row>"#,
+            r#"<row r="2"><c r="C2"><v>0</v></c></row>"#,
+        ));
+        let mut session = CalcSession::open(&wb).unwrap();
+        let diff = session.recalculate_all(&wb).unwrap();
+        assert_eq!(diff.updates.len(), 2);
+        assert_eq!(update(&diff, "B1").value, Some(CellValue::Number(6.0)));
+        assert_eq!(update(&diff, "C2").value, Some(CellValue::Number(4.0)));
+        assert_eq!(update(&diff, "C2").owner_anchor, Some(at("C1")));
+        assert!(session.spill_owners().is_empty());
+        assert_eq!(session.recalculate_all(&wb).unwrap(), diff);
+        wb.apply_in_memory(&[], &diff, Default::default()).unwrap();
+        assert_eq!(session.recalculate_all(&wb).unwrap(), CalcDiff::default());
+        wb.info.date1904 = true;
+        assert!(matches!(
+            session.recalculate_all(&wb),
+            Err(XlsxError::Date1904RecalcUnsupported)
+        ));
+    }
+
+    #[test]
+    fn recalculate_all_tracks_spill_resize_and_no_op() {
+        let wb = XlsxWorkbook::create_blank().unwrap();
+        let (bytes, _) = wb
+            .apply_edits_bytes(
+                &[
+                    set("A1", EditValue::Number(3.0)),
+                    formula("B1", "=SEQUENCE(A1)"),
+                ],
+                Default::default(),
+            )
+            .unwrap();
+        let mut wb = XlsxWorkbook::from_bytes(bytes, OpcConfig::default()).unwrap();
+        let key = (1, at("B1"));
+        let mut session = CalcSession::open(&wb).unwrap();
+        assert_eq!(
+            session.spill_owners()[&key],
+            CellRange::parse("B1:B3").unwrap()
+        );
+        assert_eq!(session.recalculate_all(&wb).unwrap(), CalcDiff::default());
+        wb.apply_in_memory(
+            &[set("A1", EditValue::Number(2.0))],
+            &CalcDiff::default(),
+            Default::default(),
+        )
+        .unwrap();
+        let mut session = CalcSession::open(&wb).unwrap();
+        let diff = session.recalculate_all(&wb).unwrap();
+        assert_eq!(diff.cleared_spills, [(1, at("B3"))]);
+        assert_eq!(
+            session.spill_owners()[&key],
+            CellRange::parse("B1:B2").unwrap()
+        );
+        assert_eq!(session.recalculate_all(&wb).unwrap(), diff);
+        wb.apply_in_memory(&[], &diff, Default::default()).unwrap();
+        assert_eq!(session.recalculate_all(&wb).unwrap(), CalcDiff::default());
     }
 
     #[test]

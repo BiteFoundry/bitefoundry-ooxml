@@ -984,12 +984,20 @@ fn deferred_save_and_typed_formula_caches() {
     let out = wb
         .apply_edits_save(&dst, &edits, Default::default())
         .unwrap();
-    assert!(out.deferred_recalc);
+    assert_eq!(out.deferred_recalc, !cfg!(feature = "calc"));
     let saved = XlsxWorkbook::open(&dst).unwrap();
-    for (sheet, a) in [("예산", "C3"), ("예산", "B11"), ("요약", "B2")] {
+    for (sheet, a, calculated) in [
+        ("예산", "C3", 6.0),
+        ("예산", "B11", 3005.0),
+        ("요약", "B2", 3005.0 * 1.1),
+    ] {
         let cell = saved.get_cell(sheet, c(a)).unwrap();
         assert!(cell.formula.is_some());
-        assert_eq!(cell.value, CellValue::Empty);
+        if cfg!(feature = "calc") {
+            assert_eq!(cell.value, num(calculated));
+        } else {
+            assert_eq!(cell.value, CellValue::Empty);
+        }
     }
     for v in [
         text("x<&"),
@@ -1103,6 +1111,101 @@ fn signed_noop_and_force_unprotect_only_remove_explicit_targets() {
     assert!(saved.sheet_protection("요약").unwrap().protected);
     assert!(!saved.sheet_protection("예산").unwrap().protected);
     assert!(!saved.info().digitally_signed);
+}
+
+#[test]
+fn view_meta_keeps_tab_order_visibility_and_active_tab() {
+    use bitefoundry_xlsx::SheetVisibility;
+
+    assert_eq!(open("budget_kr.xlsx").view_meta().active_tab, 0);
+    for (state, visibility) in [
+        ("hidden", SheetVisibility::Hidden),
+        ("veryHidden", SheetVisibility::VeryHidden),
+    ] {
+        let bytes = synth(
+            "budget_kr.xlsx",
+            &[
+                (
+                    BOOK,
+                    "<sheets>",
+                    r#"<bookViews><workbookView activeTab="1"/><workbookView activeTab="0"/></bookViews><sheets>"#,
+                ),
+                (
+                    BOOK,
+                    r#"sheetId="1""#,
+                    &format!(r#"sheetId="7" state="{state}""#),
+                ),
+            ],
+        );
+        let view = reopen(&bytes).view_meta();
+        assert_eq!(view.active_tab, 1);
+        assert_eq!(view.sheets[0].name, "예산");
+        assert_eq!(view.sheets[0].sheet_id, 7);
+        assert_eq!(view.sheets[0].visibility, visibility);
+        assert_eq!(view.sheets[1].visibility, SheetVisibility::Visible);
+    }
+}
+
+#[test]
+fn inline_runs_survive_overwrite_clear_undo_redo_and_save() {
+    let inline = "<is><r><rPr><b/></rPr><t>Bold</t></r><r><t> plain</t></r></is>";
+    for edit in [
+        set("A1", EditValue::Number(42.0)),
+        clear("A1", ClearKind::All),
+    ] {
+        let mut wb = sheet_xml(&format!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr">{inline}</c></row></sheetData></worksheet>"#
+        ));
+        let opts = EditOptions::default();
+        let undo = wb
+            .apply_in_memory(&[edit], &CalcDiff::default(), opts)
+            .unwrap();
+        let after = wb.get_cell("Sheet1", c("A1")).unwrap().value;
+        assert!(!part(wb.source_bytes(), SHEET1).contains(inline));
+        let redo = wb
+            .apply_in_memory(&undo.inverse_edits, &undo.inverse_calc_diff, opts)
+            .unwrap();
+        assert!(part(wb.source_bytes(), SHEET1).contains(inline));
+        let undo = wb
+            .apply_in_memory(&redo.inverse_edits, &redo.inverse_calc_diff, opts)
+            .unwrap();
+        assert_eq!(wb.get_cell("Sheet1", c("A1")).unwrap().value, after);
+        wb.apply_in_memory(&undo.inverse_edits, &undo.inverse_calc_diff, opts)
+            .unwrap();
+        wb.apply_in_memory(
+            &[set("B1", EditValue::Bool(true))],
+            &CalcDiff::default(),
+            opts,
+        )
+        .unwrap();
+        let bytes = wb.serialize_working_copy(opts).unwrap();
+        assert!(part(&bytes, SHEET1).contains(inline));
+        assert_eq!(
+            reopen(&bytes).get_cell("Sheet1", c("A1")).unwrap().value,
+            text("Bold plain")
+        );
+    }
+}
+
+#[test]
+fn inline_inverse_cannot_replace_sibling_cells() {
+    let mut wb = XlsxWorkbook::create_blank().unwrap();
+    let mut u = update("A1", Some(text("x")));
+    u.formula_write = FormulaWriteMode::WriteNormalized(
+        r#"<inverse /><is><t>x</t></is></c><c r="B1"><is/>"#.into(),
+    );
+    let diff = CalcDiff {
+        updates: vec![u],
+        ..Default::default()
+    };
+    assert!(matches!(
+        wb.apply_in_memory(
+            &[set("A1", EditValue::Text("x".into()))],
+            &diff,
+            Default::default()
+        ),
+        Err(XlsxError::Xml { .. })
+    ));
 }
 
 #[test]

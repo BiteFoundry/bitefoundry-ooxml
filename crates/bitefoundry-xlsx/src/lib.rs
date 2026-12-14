@@ -25,6 +25,7 @@ use std::path::Path;
 pub struct XlsxWorkbook {
     pub(crate) package: OpcPackage,
     pub(crate) info: WorkbookInfo,
+    pub(crate) active_tab: usize,
     pub(crate) shared_strings: Vec<String>,
     pub(crate) workbook_part: String,
     pub(crate) parsed: BTreeMap<String, reader::ParsedSheet>,
@@ -87,6 +88,43 @@ impl XlsxWorkbook {
     /// Returns workbook metadata (sheets, date1904 flag, signature flag, shared string count).
     pub fn info(&self) -> &WorkbookInfo {
         &self.info
+    }
+
+    /// Returns a snapshot of the saved view and visibility settings.
+    pub fn view_meta(&self) -> WorkbookViewMeta {
+        WorkbookViewMeta {
+            active_tab: self.active_tab,
+            sheets: self
+                .info
+                .sheets
+                .iter()
+                .map(|s| self.parsed[&s.part_path].view.clone())
+                .collect(),
+        }
+    }
+
+    /// Returns (anchor, saved range, is dynamic) for each array formula.
+    /// An omitted reference covers only the anchor.
+    pub fn array_ranges(&self, sheet_id: u32) -> Vec<(CellCoord, CellRange, bool)> {
+        let Some(sheet) = self.info.sheets.iter().find(|s| s.sheet_id == sheet_id) else {
+            return Vec::new();
+        };
+        self.parsed[&sheet.part_path]
+            .cells
+            .iter()
+            .filter_map(|c| {
+                let (range, dynamic) = match c.formula_kind? {
+                    FormulaKind::ArrayCse { ref_range } => (ref_range, false),
+                    FormulaKind::DynamicArray { ref_range, .. } => (ref_range, true),
+                    _ => return None,
+                };
+                Some((
+                    c.coord,
+                    range.unwrap_or(CellRange::single(c.coord)),
+                    dynamic,
+                ))
+            })
+            .collect()
     }
 
     /// Returns worksheet names in workbook tab order.

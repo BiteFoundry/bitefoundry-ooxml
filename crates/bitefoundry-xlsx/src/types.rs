@@ -1,5 +1,5 @@
 use bitefoundry_opc::OpcError;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// 1-based worksheet cell coordinate (`row >= 1`, `col >= 1`).
@@ -246,6 +246,40 @@ pub struct WorkbookInfo {
     pub sheets: Vec<SheetInfo>,
     pub shared_string_count: usize,
     pub digitally_signed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
+pub enum SheetVisibility {
+    #[default]
+    Visible,
+    Hidden,
+    VeryHidden,
+}
+
+/// First saved sheet view, with one-based row and column indices.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SheetViewMeta {
+    pub sheet_id: u32,
+    pub name: String,
+    pub visibility: SheetVisibility,
+    pub active_cell: Option<CellCoord>,
+    /// First range of the first selection.
+    pub selection: Option<CellRange>,
+    pub top_left: Option<CellCoord>,
+    pub hidden_rows: BTreeSet<u32>,
+    pub hidden_cols: BTreeSet<u32>,
+}
+
+/// Saved worksheet views in tab order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct WorkbookViewMeta {
+    /// Zero-based tab index in the first workbook view.
+    pub active_tab: usize,
+    pub sheets: Vec<SheetViewMeta>,
 }
 
 /// Sparse sheet cell map for viewport rendering and lookup.
