@@ -1,0 +1,92 @@
+//! Presentation, template and slide-show content types and VBA ownership.
+use crate::{
+    blank::{PPTM_CT, PPTX_CT},
+    overlay::{WorkingParts, CONTENT_TYPES},
+    xml_util::*,
+    Result,
+};
+use bitefoundry_opc::{rels_path_for, remove_content_type_default, resolve_rel_target, OpcPackage};
+
+pub fn has_vba_macros(pkg: &OpcPackage, main: &str) -> Result<bool> {
+    Ok(WorkingParts::new(pkg)
+        .read_rels(main)?
+        .iter()
+        .any(|r| !r.is_external() && r.rel_type.ends_with("/vbaProject")))
+}
+
+pub fn strip_vba_macros(w: &mut WorkingParts<'_>, main: &str) -> Result<()> {
+    let mut sources = vec![main.to_owned()];
+    let mut parts = std::collections::BTreeSet::new();
+    while let Some(source) = sources.pop() {
+        for rel in w.read_rels(&source)? {
+            let name = rel.rel_type.rsplit('/').next().unwrap_or_default();
+            if !rel.is_external()
+                && (matches!(name, "vbaProject" | "pptVbaData")
+                    || name.starts_with("vbaProjectSignature"))
+            {
+                let path = resolve_rel_target(&source, &rel.target)?;
+                if source == main {
+                    w.remove_rel(main, &rel.id)?;
+                }
+                if parts.insert(path.clone()) {
+                    sources.push(path);
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Ok(());
+    }
+    for part in parts {
+        w.remove(&part);
+        w.remove(&rels_path_for(&part));
+        w.remove_ct_override(&part)?;
+    }
+    if !w
+        .part_names()
+        .iter()
+        .any(|s| s.to_ascii_lowercase().ends_with(".bin"))
+    {
+        if let Some(ct) = remove_content_type_default(&w.read(CONTENT_TYPES)?, "bin")? {
+            w.stage(CONTENT_TYPES, ct);
+        }
+    }
+    Ok(())
+}
+
+pub fn presentation_content_type(w: &WorkingParts<'_>, main: &str) -> Result<Option<String>> {
+    let types = parse(&w.read_utf8(CONTENT_TYPES)?)?;
+    Ok(types
+        .children
+        .iter()
+        .find(|n| {
+            n.name == "Override"
+                && n.attr("PartName")
+                    .is_some_and(|p| p.trim_start_matches('/').eq_ignore_ascii_case(main))
+        })
+        .and_then(|n| n.attr("ContentType"))
+        .map(Into::into))
+}
+
+/// Instantiate .potx/.potm/.ppsx/.ppsm as a presentation.
+pub fn instantiate(w: &mut WorkingParts<'_>, main: &str, strip_macros: bool) -> Result<()> {
+    let ct = presentation_content_type(w, main)?.unwrap_or_default();
+    let enabled = ct.contains("macroEnabled")
+        || w.read_rels(main)?
+            .iter()
+            .any(|r| !r.is_external() && r.rel_type.ends_with("/vbaProject"));
+    if strip_macros {
+        strip_vba_macros(w, main)?;
+    }
+    let mime = if enabled && !strip_macros {
+        PPTM_CT
+    } else {
+        PPTX_CT
+    };
+    if ct != mime
+        && (ct.contains(".template.") || ct.contains(".slideshow.") || ct == PPTM_CT || enabled)
+    {
+        w.ensure_ct_override(main, mime)?;
+    }
+    Ok(())
+}
