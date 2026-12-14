@@ -6,10 +6,16 @@
 
 | Crate | Version | Status | Purpose | Use When |
 |---|---|---|---|---|
-| `bitefoundry-opc` | `0.11.0` | Shipped | Lossless OPC ZIP packaging: validated open & `OpcPackage::create`, part reads, multi-part patch save via `raw_copy_file`, BOM/paired-tag `.rels` & `[Content_Types].xml` helpers (`add_relationship`, `ensure_content_type_default`/`override`), opt-in full signature-graph stripping (`PackagePatch::strip_signatures`), streaming unpack budget, traversal/duplicate/XXE/signature guards, ordinary-path atomic replace | Any crate or app that reads, creates, or edits `.xlsx` / `.xlsm` / `.docx` / `.pptx` packages |
-| `bitefoundry-xlsx` | `0.11.0` | Shipped | Lossless `.xlsx`/`.xlsm` reader, number/date formatting (`1900` serial-60 + `date1904`), surgical cell editor (SST-safe `inlineStr`, `calcChain` cleanup), optional `ironcalc =0.9.1` recalculation (`calc`), optional `serde`, optional `ratatui 0.30` virtualized `SpreadsheetGrid` (`tui`) | Any crate or app that reads, previews, or edits `.xlsx` / `.xlsm` workbooks |
-| `bitefoundry-docx` | `0.11.0` | Shipped | Lossless `.docx`/`.docm` reading, blank document creation, rich run/style/numbering authoring, isolated header/footer/note story editing (`EditHeaderFooter`, `EditNoteStory`), multi-section breaks & page decorations, bookmarks & field refresh, inline/replace images (incl. GIF), DrawingML textboxes, OMML equations, chart data & cascade orphan GC, merged-table column & styling ops, tracked formatting & row/table insert/delete, Word 365 threaded/durable comments, core properties & passwordless protection settings, template fill and mail merge. Optional `serde` and `ratatui` `DocViewer` (`tui`). | Read, create, edit, review, fill or sanitize Word documents |
-| `bitefoundry-pptx` | — | Planned (Phase 3) | Slide/shape outline, lossless `set --text`, narrow PNG `render` | Not shipped — do not depend on it yet |
+| `bitefoundry-opc` | `0.16.0` | Shipped | Lossless OPC ZIP packaging: validated open & `OpcPackage::create`, part reads, multi-part patch save via `raw_copy_file`, BOM/paired-tag `.rels` & `[Content_Types].xml` helpers (`add_relationship`, `ensure_content_type_default`/`override`), opt-in full signature-graph stripping (`PackagePatch::strip_signatures`), streaming unpack budget, traversal/duplicate/XXE/signature guards, ordinary-path atomic replace | Any crate or app that reads, creates, or edits `.xlsx` / `.xlsm` / `.docx` / `.pptx` packages |
+| `bitefoundry-xlsx` | `0.16.0` | Shipped | Lossless `.xlsx`/`.xlsm` reader, number/date formatting (`1900` serial-60 + `date1904`), surgical cell editor (SST-safe `inlineStr`, `calcChain` cleanup), optional `ironcalc =0.9.1` recalculation (`calc`), optional `serde`, optional `ratatui 0.30` virtualized `SpreadsheetGrid` (`tui`) | Any crate or app that reads, previews, or edits `.xlsx` / `.xlsm` workbooks |
+| `bitefoundry-docx` | `0.16.0` | Shipped | Lossless `.docx`/`.docm` reading, blank document creation, rich run/style/numbering authoring, isolated header/footer/note story editing (`EditHeaderFooter`, `EditNoteStory`), multi-section breaks & page decorations, bookmarks & field refresh, inline/replace images (incl. GIF), DrawingML textboxes, OMML equations, chart data & cascade orphan GC, merged-table column & styling ops, tracked formatting & row/table insert/delete, Word 365 threaded/durable comments, core properties & passwordless protection settings, template fill and mail merge. Optional `serde` and `ratatui` `DocViewer` (`tui`). | Read, create, edit, review, fill or sanitize Word documents |
+| `bitefoundry-pptx` | `0.16.0` | Shipped | `PptxDeck` opens or creates widescreen presentations, resolves slide, layout and master inheritance, and batches `PptxEdit` operations into a `PackagePatch` and `EditReplay`. | Read, create, edit, fill or sanitize PowerPoint decks |
+
+## PowerPoint operations
+
+- Inspect slide order, sections, custom shows, layouts, themes, shapes, tables and styles, chart series, speaker notes and comments.
+- Use stable slide IDs in `apply_edits` to add, duplicate, reorder or delete slides, change backgrounds and transitions, and edit text, pictures, groups, connectors, hyperlinks and tables. Supply embedded XLSX bytes when editing chart series.
+- Edit speaker notes, add comments, reply to or resolve modern threads, fill templates, replace text and selectively remove metadata, notes, comments or hidden slides. Save with `save_patched` or `save_patched_to_bytes`.
 
 ## Word document operations
 
@@ -24,12 +30,13 @@
 
 ## `bitefoundry-opc` Public API
 
-- **Open, create & config** — `OpcPackage::{open, open_with_config, from_bytes, create}`, `OpcConfig { max_unpacked_bytes }`, `DEFAULT_MAX_UNPACKED_BYTES` (512 MiB).
-- **Read parts** — `entry_names`, `has_part`, `read_part`, `read_part_xml_utf8` (UTF-8 checked, DTD rejected), `strip_utf8_bom`.
+- **Open, create & config** — `OpcPackage::{open, open_with_config, from_bytes, create}`, `OpcConfig { max_unpacked_bytes, max_compressed_bytes }` (both default to 512 MiB).
+- **Read parts** — `source_bytes`, `entry_names`, `find_part_ci`, `has_part`, `read_part`, `read_part_xml_utf8` (UTF-8 checked, DTD rejected), `strip_utf8_bom`.
 - **Patch & save** — `PackagePatch::{replace, remove, add, strip_signatures}`, `OpcPackage::{save_patched, save_patched_to_bytes}`.
 - **Signatures** — `OpcPackage::is_digitally_signed` (`_xmlsignatures/` entries or a `_rels/.rels` `digital-signature/origin` relationship); default save refuses signed packages with `DigitallySigned`, while `PackagePatch::strip_signatures()` removes the full signature relationship graph cleanly.
-- **Relationships** — `Relationship`, `rels_path_for`, `parse_relationships`, `resolve_rel_target`, `add_relationship`, `remove_relationship_by_target`.
-- **Content types & XML** — `ContentTypeUpdate`, `ensure_content_type_default`, `ensure_content_type_override`, `remove_content_type_override`, `reject_doctype`, `xml_escape_text`.
+- **Relationships** — `Relationship::is_external`, `rels_path_for`, `rels_source`, `parse_relationships`, `related_part`, `resolve_rel_target`, `next_rel_id`, `add_relationship`, `add_external_relationship`, `remove_relationship_by_id`, `remove_relationship_by_target`, `remove_relationships_by_resolved_target`.
+- **Core properties** — `CoreProperties`, `read_core_properties`, `create_core_properties_xml`, `patch_core_properties_xml`.
+- **Content types & XML** — `ContentTypeUpdate`, `ensure_content_type_default`, `ensure_content_type_override`, `remove_content_type_override`, `remove_content_type_default`, `reject_doctype`, `xml_escape_text`, `xml_escape_attr`, `is_valid_xml10_char`, `validate_xml10_str`.
 - **Errors** — `OpcError` (`Io`, `Zip`, `UnsafeEntryPath`, `DuplicatePart`, `UnpackedBudgetExceeded`, `DigitallySigned`, `DtdForbidden`, `PartNotFound`, `InvalidUtf8`, `Xml`).
 
 ## Guarantees
@@ -48,10 +55,12 @@
 | `bitefoundry-opc` | — (none) | `zip` (`deflate-flate2-zlib-rs` only) + `quick-xml`. No TUI, HTTP, font, image, CLI, or formula-calc crates — enforced by the `opc-dep-hygiene` CI job (`ratatui`, `reqwest`, `axum`, `fontdb`, `ironcalc`, `cosmic-text`, `image`). |
 | `bitefoundry-xlsx` | `calc`, `serde`, `tui` (default: none) | `bitefoundry-opc` + `quick-xml` by default. `ironcalc` / `ironcalc_base` `=0.9.1` only behind `calc` (IronCalc's `.xlsx` exporter is never used); `ratatui`/`unicode-width`/`bitefoundry-theme` only behind `tui`. |
 | `bitefoundry-docx` | `serde`, `tui` (default: none) | `bitefoundry-opc` + `quick-xml` by default. `serde` only behind `serde`; `ratatui`/`unicode-width`/`bitefoundry-theme` only behind `tui`. |
-| `bitefoundry-pptx` (planned) | `render`, `tui` | Free-only (`OFL` / `Apache-2.0` / `MIT`) fonts behind `render`; no bundled commercial fonts. |
+| `bitefoundry-pptx` | `default = []`, `serde`, `tui` | Only `bitefoundry-opc` and `quick-xml` by default. `serde` enables model serialization. `tui` adds `SlideDeckOutline` with `ratatui`, `unicode-width` and `bitefoundry-theme`. |
 
 Each format crate must build with `default-features = false` without pulling `bitefoundry-runtime` updater/daemon, `bitefoundry-html` js/serve/graphics, or `bitefoundry-media` svg-graphics.
 
 ## Real Office Verification
 
 `scripts/verify-office-reopen.ps1` takes one or more of `-XlsxPath`, `-DocxPath` and `-PptxPath`. It reopens each file read-only in Excel, Word or PowerPoint via COM and fails on open errors or mismatched Word expectations (counts, bookmarks, table dimensions or cell text). When `officecli` is on PATH, it also runs `officecli validate` and `officecli close` and checks the validation report. Use `-RequireOfficeCli` to require that check.
+
+For PowerPoint, use `-PptxExpectSlides 2 -PptxExpectText @{1='Quarterly review'; 2='Outlook'} -PptxExpectNotes @{1='Review the figures'}` to check the count and literal substrings in slide text and speaker notes. Keys are 1-based slide positions. A mismatch fails the run. Hidden-window COM (`WithWindow=0`) checks opening and content. Check repair dialogs and the Microsoft 365 Modern Comments panel separately in the desktop UI.

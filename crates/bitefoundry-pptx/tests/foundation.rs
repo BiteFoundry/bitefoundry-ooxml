@@ -399,13 +399,17 @@ fn metadata_batch_and_modify_protection() {
     let core = d.core_properties().unwrap().unwrap();
     assert_eq!(core.title.as_deref(), Some("한글 <&>"));
     assert_eq!(core.creator.as_deref(), Some("me"));
-    assert!(matches!(
-        d.apply_edits(
+    let (patch, _) = d
+        .apply_edits(
             &[PptxEdit::DeleteSlide { slide_id: 256 }],
-            &Default::default()
-        ),
-        Err(PptxError::Unsupported(_))
-    ));
+            &Default::default(),
+        )
+        .unwrap();
+    let deleted = reopen(d.save_patched_to_bytes(&patch).unwrap());
+    assert!(deleted.slides().is_empty());
+    assert!(deleted.sections()[0].slide_ids.is_empty());
+    assert!(deleted.custom_shows()[0].slide_rel_ids.is_empty());
+    assert_package(deleted.package());
 }
 
 fn signed_pptm() -> Vec<u8> {

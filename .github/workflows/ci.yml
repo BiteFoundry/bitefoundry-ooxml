@@ -61,6 +61,11 @@ jobs:
         run: |
           cargo check -p bitefoundry-docx --profile ci --locked --features serde --all-targets
           cargo check -p bitefoundry-docx --profile ci --locked --features tui --all-targets
+      - name: Independent optional-feature checks (bitefoundry-pptx)
+        run: |
+          cargo check -p bitefoundry-pptx --profile ci --locked --no-default-features --all-targets
+          cargo check -p bitefoundry-pptx --profile ci --locked --features serde --all-targets
+          cargo check -p bitefoundry-pptx --profile ci --locked --features tui --all-targets
 
   opc-dep-hygiene:
     name: Default-feature dependency hygiene
@@ -76,7 +81,7 @@ jobs:
         run: rustup toolchain install --no-self-update
       - name: Reject TUI/HTTP/font/calc/serde crates in default builds
         run: |
-          for pkg in bitefoundry-opc bitefoundry-xlsx bitefoundry-docx; do
+          for pkg in bitefoundry-opc bitefoundry-xlsx bitefoundry-docx bitefoundry-pptx; do
             cargo tree -p "$pkg" --no-default-features -e normal --locked --prefix none > "${pkg}-tree.txt"
             cat "${pkg}-tree.txt"
             if grep -E '^(ratatui|reqwest|axum|fontdb|ironcalc[a-z_]*|serde|cosmic-text|image) v' "${pkg}-tree.txt"; then

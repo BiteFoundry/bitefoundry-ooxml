@@ -18,7 +18,10 @@ param(
     [hashtable]$DocxExpectBookmarks,
     [hashtable]$DocxExpectTableCells,
     [hashtable]$DocxExpectTableDims,
-    [hashtable]$DocxExpectCounts
+    [hashtable]$DocxExpectCounts,
+    [int]$PptxExpectSlides,
+    [hashtable]$PptxExpectText,
+    [hashtable]$PptxExpectNotes
 )
 
 $ErrorActionPreference = 'Stop'
@@ -129,6 +132,21 @@ function Test-Docx([string]$Path) {
     }
 }
 
+$checkSlideCount = $PSBoundParameters.ContainsKey('PptxExpectSlides')
+
+function Assert-PptxContent([string]$Kind, [hashtable]$Actual, [hashtable]$Expected) {
+    foreach ($key in $Expected.Keys) {
+        $index = [int]$key
+        if (-not $Actual.ContainsKey($index)) {
+            throw "pptx $Kind expectation refers to missing slide $index (1-based)"
+        }
+        $substring = [string]$Expected[$key]
+        if (-not $Actual[$index].Contains($substring)) {
+            throw "pptx slide $index $Kind mismatch: expected to contain '$substring', got '$($Actual[$index])'"
+        }
+    }
+}
+
 function Test-Pptx([string]$Path) {
     # PowerPoint refuses Visible = false; WithWindow = 0 keeps the presentation hidden instead.
     $ppt = New-Object -ComObject PowerPoint.Application
@@ -136,15 +154,24 @@ function Test-Pptx([string]$Path) {
     try {
         $ppt.DisplayAlerts = 1 # ppAlertsNone
         $pres = $ppt.Presentations.Open($Path, -1, 0, 0)
+        $slideText = @{}
+        $slideNotes = @{}
         foreach ($slide in $pres.Slides) {
             $text = ($slide.Shapes | Where-Object { $_.HasTextFrame -eq -1 } | ForEach-Object { $_.TextFrame.TextRange.Text }) -join ' | '
             $notes = ''
             if ($slide.HasNotesPage) {
                 $notes = ($slide.NotesPage.Shapes | Where-Object { $_.Type -eq 14 -and $_.PlaceholderFormat.Type -eq 2 } | ForEach-Object { $_.TextFrame.TextRange.Text }) -join ' '
             }
+            $slideText[$slide.SlideIndex] = $text
+            $slideNotes[$slide.SlideIndex] = $notes
             Write-Output ("  slide {0}: text='{1}', notes='{2}'" -f $slide.SlideIndex, $text, $notes)
         }
         Write-Output ('  slides={0}' -f $pres.Slides.Count)
+        if ($checkSlideCount -and $pres.Slides.Count -ne $PptxExpectSlides) {
+            throw "pptx slide count mismatch: expected $PptxExpectSlides, got $($pres.Slides.Count)"
+        }
+        Assert-PptxContent 'text' $slideText $PptxExpectText
+        Assert-PptxContent 'notes' $slideNotes $PptxExpectNotes
     } finally {
         if ($pres) { $pres.Close() }
         Close-OfficeApp $ppt $ppt.Presentations.Count
