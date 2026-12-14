@@ -25,7 +25,7 @@ pub use overlay::WorkingParts;
 use std::path::{Path, PathBuf};
 pub use theme::{ColorMap, Theme};
 pub use types::*;
-use xml_util::{REL_CORE, REL_OFFICE_DOCUMENT};
+use xml_util::{REL_CORE, REL_OFFICE_DOCUMENT, REL_TABLE_STYLES};
 
 #[cfg(feature = "tui")]
 pub mod tui;
@@ -103,21 +103,60 @@ impl PptxDeck {
     pub fn slide_resolved(&self, slide_id: u32) -> Result<SlideInheritance> {
         self.resolve_slide_inheritance(slide_id)
     }
-    pub fn notes(&self, _slide_id: u32) -> Result<Option<NotesData>> {
-        Err(PptxError::Unsupported("notes".into()))
-    }
-    pub fn comments(&self, _slide_id: u32) -> Result<Vec<CommentEntry>> {
-        Err(PptxError::Unsupported("comments".into()))
-    }
-    pub fn charts(&self, _slide_id: u32) -> Result<Vec<ChartSummary>> {
-        Err(PptxError::Unsupported("charts".into()))
-    }
-    pub fn tables(&self, _slide_id: u32) -> Result<Vec<(u32, TableData)>> {
-        Err(PptxError::Unsupported("tables".into()))
+    fn slide_part(&self, slide_id: u32) -> Result<&str> {
+        self.slides()
+            .iter()
+            .find(|s| s.slide_id == slide_id)
+            .map(|s| s.part_path.as_str())
+            .ok_or_else(|| PptxError::NotFound(format!("slide {slide_id}")))
     }
 
-    fn set_core(&self, w: &mut WorkingParts<'_>, props: &CoreProperties) -> Result<()> {
-        let related = opc::related_part(&self.package, "", REL_CORE)?;
+    pub fn shapes(&self, slide_id: u32) -> Result<Vec<ShapeNode>> {
+        let inheritance = self.resolve_slide_inheritance(slide_id)?.slide;
+        let ids = self
+            .slides()
+            .iter()
+            .map(|s| (s.part_path.clone(), s.slide_id))
+            .collect();
+        shapes::read_shapes(
+            &WorkingParts::new(&self.package),
+            &inheritance.part_path,
+            &inheritance,
+            &ids,
+        )
+    }
+    pub fn notes(&self, slide_id: u32) -> Result<Option<NotesData>> {
+        notes_comments::read_notes(
+            &WorkingParts::new(&self.package),
+            self.slide_part(slide_id)?,
+        )
+    }
+    pub fn comments(&self, slide_id: u32) -> Result<Vec<CommentEntry>> {
+        notes_comments::read_comments(
+            &WorkingParts::new(&self.package),
+            self.slide_part(slide_id)?,
+        )
+    }
+    pub fn charts(&self, slide_id: u32) -> Result<Vec<ChartSummary>> {
+        charts::read_charts(
+            &WorkingParts::new(&self.package),
+            self.slide_part(slide_id)?,
+        )
+    }
+    pub fn tables(&self, slide_id: u32) -> Result<Vec<(u32, TableData)>> {
+        tables::read_tables(
+            &WorkingParts::new(&self.package),
+            self.slide_part(slide_id)?,
+        )
+    }
+    pub fn table_styles(&self) -> Result<Option<tables::TableStyleSet>> {
+        opc::related_part(&self.package, &self.main_part, REL_TABLE_STYLES)?
+            .map(|part| tables::parse_table_styles(&self.package.read_part_xml_utf8(&part)?))
+            .transpose()
+    }
+
+    fn set_core(w: &mut WorkingParts<'_>, props: &CoreProperties) -> Result<()> {
+        let related = slide_ops::related(w, "", REL_CORE)?;
         let path = related.as_deref().unwrap_or("docProps/core.xml");
         let xml = if w.has_part(path) {
             opc::patch_core_properties_xml(&w.read_utf8(path)?, props)?
@@ -154,17 +193,203 @@ impl PptxDeck {
             }
         }
         for edit in edits {
-            match edit {
-                PptxEdit::SetCoreProperties(props) => self.set_core(&mut w, props)?,
-                _ => {
-                    return Err(PptxError::Unsupported(
-                        "presentation edit other than SetCoreProperties".into(),
-                    ))
-                }
-            }
+            self.apply_edit(&mut w, edit)?;
         }
         template::instantiate(&mut w, &self.main_part, opts.strip_macros)?;
         w.into_patch_and_replay(opts.strip_signatures)
+    }
+
+    fn apply_edit(&self, w: &mut WorkingParts<'_>, edit: &PptxEdit) -> Result<()> {
+        use PptxEdit::*;
+        let main = &self.main_part;
+        // Earlier edits can add, delete or reuse a slide ID in this batch.
+        let resolve = |slides: &[(u32, String, String)], id: u32| {
+            slides
+                .iter()
+                .find(|s| s.0 == id)
+                .map(|s| s.2.clone())
+                .ok_or_else(|| PptxError::NotFound(format!("slide {id}")))
+        };
+        let slide = |id: &u32| resolve(&slide_ops::slides(w, main)?, *id);
+        match edit {
+            SetCoreProperties(props) => Self::set_core(w, props)?,
+            AddSlide { index, layout_part } => {
+                slide_ops::add_slide(w, main, *index, layout_part)?;
+            }
+            DuplicateSlide { slide_id, index } => {
+                slide_ops::duplicate_slide(w, main, *slide_id, *index)?;
+            }
+            DeleteSlide { slide_id } => slide_ops::delete_slide(w, main, *slide_id)?,
+            ReorderSlide { slide_id, index } => {
+                slide_ops::reorder_slide(w, main, *slide_id, *index)?
+            }
+            SetSlideHidden { slide_id, hidden } => {
+                slide_ops::set_slide_hidden(w, &slide(slide_id)?, *hidden)?
+            }
+            SetSlideBackground { slide_id, fill } => {
+                shapes::set_slide_background(w, &slide(slide_id)?, fill)?
+            }
+            SetSlideLayout {
+                slide_id,
+                layout_part,
+            } => slide_ops::set_slide_layout(w, &slide(slide_id)?, layout_part)?,
+            SetTransition {
+                slide_id,
+                transition,
+            } => slide_ops::set_transition(w, &slide(slide_id)?, transition.as_ref())?,
+            AddShape { slide_id, shape } => {
+                shapes::add_shape(w, &slide(slide_id)?, shape)?;
+            }
+            UpdateShape { slide_id, shape } => shapes::update_shape(w, &slide(slide_id)?, shape)?,
+            MoveResizeRotateShape {
+                slide_id,
+                shape_id,
+                xfrm,
+            } => shapes::move_resize_rotate_shape(w, &slide(slide_id)?, *shape_id, xfrm)?,
+            ReorderShapeZ {
+                slide_id,
+                shape_id,
+                index,
+            } => shapes::reorder_shape_z(w, &slide(slide_id)?, *shape_id, *index)?,
+            DeleteShape { slide_id, shape_id } => {
+                let part = slide(slide_id)?;
+                let ids = shapes::delete_shape(w, &part, *shape_id)?;
+                slide_ops::prune_timing_for_shapes(w, &part, &ids)?;
+            }
+            GroupShapes {
+                slide_id,
+                shape_ids,
+            } => {
+                shapes::group_shapes(w, &slide(slide_id)?, shape_ids)?;
+            }
+            UngroupShapes { slide_id, shape_id } => {
+                shapes::ungroup_shapes(w, &slide(slide_id)?, *shape_id)?;
+            }
+            SetText {
+                slide_id,
+                shape_id,
+                text,
+            } => text::set_shape_text(w, &slide(slide_id)?, *shape_id, text)?,
+            SetTable {
+                slide_id,
+                shape_id,
+                xfrm,
+                table,
+            } => {
+                tables::set_table(w, &slide(slide_id)?, *shape_id, *xfrm, table)?;
+            }
+            UpsertChart {
+                slide_id,
+                shape_id,
+                xfrm,
+                payload,
+            } => {
+                charts::upsert_chart(w, &slide(slide_id)?, *shape_id, *xfrm, payload)?;
+            }
+            DeleteChart { slide_id, shape_id } => {
+                let part = slide(slide_id)?;
+                charts::delete_chart(w, &part, *shape_id)?;
+                slide_ops::prune_timing_for_shapes(w, &part, &[*shape_id])?;
+            }
+            AddPicture {
+                slide_id,
+                bytes,
+                xfrm,
+                alt_desc,
+            } => {
+                shapes::add_picture(w, &slide(slide_id)?, bytes, xfrm, alt_desc.as_deref())?;
+            }
+            UpdatePicture {
+                slide_id,
+                shape_id,
+                bytes,
+                crop,
+            } => shapes::update_picture(
+                w,
+                &slide(slide_id)?,
+                *shape_id,
+                bytes.as_deref(),
+                crop.as_ref(),
+            )?,
+            AddConnector { slide_id, shape } => {
+                shapes::add_connector(w, &slide(slide_id)?, shape)?;
+            }
+            UpdateConnector { slide_id, shape } => {
+                shapes::update_connector(w, &slide(slide_id)?, shape)?
+            }
+            SetNotes { slide_id, body } => notes_comments::set_notes(w, &slide(slide_id)?, body)?,
+            ClearNotes { slide_id } => notes_comments::clear_notes(w, &slide(slide_id)?)?,
+            AddComment {
+                slide_id,
+                author,
+                text,
+                anchor,
+            } => {
+                notes_comments::add_comment(w, &slide(slide_id)?, author, text, anchor)?;
+            }
+            ReplyComment {
+                slide_id,
+                id,
+                author,
+                text,
+            } => {
+                notes_comments::reply_comment(w, &slide(slide_id)?, id, author, text)?;
+            }
+            ResolveComment {
+                slide_id,
+                id,
+                resolved,
+            } => notes_comments::resolve_comment(w, &slide(slide_id)?, id, *resolved)?,
+            DeleteComment { slide_id, id } => {
+                notes_comments::delete_comment(w, &slide(slide_id)?, id)?
+            }
+            SetHyperlink {
+                slide_id,
+                shape_id,
+                paragraph,
+                run,
+                action,
+            } => {
+                let slides = slide_ops::slides(w, main)?;
+                text::set_run_hyperlink(
+                    w,
+                    &resolve(&slides, *slide_id)?,
+                    *shape_id,
+                    *paragraph,
+                    *run,
+                    action.as_ref(),
+                    |id| resolve(&slides, id),
+                )?;
+            }
+            UpsertSection(section) => slide_ops::upsert_section(w, main, section)?,
+            DeleteSection { id } => slide_ops::delete_section(w, main, id)?,
+            ApplyTheme {
+                master_part,
+                theme_xml,
+            } => slide_ops::apply_theme(w, master_part, theme_xml)?,
+            ReplaceText { find, replace } => {
+                fill::replace_text(w, main, find, replace)?;
+            }
+            FillTemplate { values } => {
+                fill::fill_template(w, main, values)?;
+            }
+            Sanitize {
+                doc_props,
+                thumbnail,
+                comments,
+                notes,
+                hidden_slides,
+            } => sanitize::sanitize(
+                w,
+                main,
+                *doc_props,
+                *thumbnail,
+                *comments,
+                *notes,
+                *hidden_slides,
+            )?,
+        }
+        Ok(())
     }
     pub fn save_patched_to_bytes(&self, patch: &PackagePatch) -> Result<Vec<u8>> {
         Ok(self.package.save_patched_to_bytes(patch)?)

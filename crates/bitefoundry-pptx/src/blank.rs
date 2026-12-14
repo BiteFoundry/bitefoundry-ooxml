@@ -91,9 +91,8 @@ pub fn blank_presentation_bytes() -> Result<Vec<u8>> {
         theme_part,
         "application/vnd.openxmlformats-officedocument.theme+xml",
     )?;
-    for part in [master, notes] {
-        w.ensure_rel(part, REL_THEME, "../theme/theme1.xml", false)?;
-    }
+    w.ensure_rel(master, REL_THEME, "../theme/theme1.xml", false)?;
+    crate::notes_comments::copy_notes_theme(&mut w, notes, theme_part)?;
     let ct = |kind: &str| {
         format!("application/vnd.openxmlformats-officedocument.presentationml.{kind}+xml")
     };

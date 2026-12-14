@@ -41,6 +41,19 @@ pub fn read_notes(w: &WorkingParts<'_>, slide: &str) -> Result<Option<NotesData>
             .unwrap_or_default(),
     }))
 }
+// PowerPoint rejects presentations where the slide and notes masters share a theme part.
+pub(crate) fn copy_notes_theme(w: &mut WorkingParts<'_>, master: &str, source: &str) -> Result<()> {
+    let theme = w.next_part_path("ppt/theme/theme", "xml");
+    w.stage(&theme, w.read(source)?);
+    copy_rels(w, source, &theme, &BTreeMap::new())?;
+    w.ensure_ct_override(
+        &theme,
+        "application/vnd.openxmlformats-officedocument.theme+xml",
+    )?;
+    link(w, master, REL_THEME, &theme)?;
+    Ok(())
+}
+
 fn notes_master(w: &mut WorkingParts<'_>) -> Result<String> {
     let main = main_part(w)?;
     if let Some(part) = related(w, &main, REL_NOTES_MASTER)? {
@@ -69,7 +82,7 @@ fn notes_master(w: &mut WorkingParts<'_>) -> Result<String> {
             map = xml[n.range()].into()
         }
         if let Some(theme) = related(w, &src, REL_THEME)? {
-            link(w, &master, REL_THEME, &theme)?;
+            copy_notes_theme(w, &master, &theme)?;
         }
     }
     w.stage(&master,format!(r#"<p:notesMaster xmlns:p="{NS_PML}" xmlns:a="{NS_DML}"><p:cSld><p:spTree>{TREE}</p:spTree></p:cSld>{map}</p:notesMaster>"#));

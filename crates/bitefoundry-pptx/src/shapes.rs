@@ -1,5 +1,7 @@
 //! Slide drawing tree, group transforms and span-based shape edits.
-use crate::{inherit, media, text, types::*, xml_util::*, Inheritance, WorkingParts};
+use crate::{
+    charts, inherit, media, tables, text, types::*, xml_util::*, Inheritance, WorkingParts,
+};
 use bitefoundry_opc::{resolve_rel_target, Relationship};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -254,6 +256,7 @@ fn descendant<'a>(n: &'a Element, uri: &str, key: &str) -> Option<&'a Element> {
 }
 
 struct Reader<'a> {
+    parts: &'a WorkingParts<'a>,
     xml: &'a str,
     part: &'a str,
     rels: &'a [Relationship],
@@ -277,23 +280,35 @@ impl Reader<'_> {
         let uri = data.attr("uri").unwrap_or_default();
         Ok(match uri {
             "http://schemas.openxmlformats.org/drawingml/2006/table" => {
-                GraphicFrameKind::Table(TableData::default())
+                GraphicFrameKind::Table(data.a("tbl").map(tables::parse_table).unwrap_or_default())
             }
             "http://schemas.openxmlformats.org/drawingml/2006/chart" => {
                 let rid = data
                     .child(uri, "chart")
                     .and_then(|c| c.attr_ns(NS_REL, "id"))
-                    .unwrap_or_default();
-                GraphicFrameKind::Chart(ChartSummary {
-                    shape_id,
-                    rel_id: rid.into(),
-                    part_path: self.target(rid)?.unwrap_or_default(),
-                    kind: ChartKind::Col,
-                    grouping: None,
-                    title: None,
-                    series: vec![],
-                    workbook_part: None,
-                    external_data: false,
+                    .ok_or_else(|| PptxError::InvalidPptx("missing chart reference".into()))?;
+                let rel = self
+                    .rels
+                    .iter()
+                    .find(|r| r.id == rid && r.rel_type == REL_CHART && !r.is_external())
+                    .ok_or_else(|| PptxError::NotFound(rid.into()))?;
+                let path = resolve_rel_target(self.part, &rel.target)?;
+                // Keep an unresolved frame discoverable in the drawing tree.
+                // Errors parsing an existing chart still propagate.
+                GraphicFrameKind::Chart(if self.parts.has_part(&path) {
+                    charts::parse_chart(self.parts, &path, shape_id, rid)?
+                } else {
+                    ChartSummary {
+                        shape_id,
+                        rel_id: rid.into(),
+                        part_path: path,
+                        kind: ChartKind::Col,
+                        grouping: None,
+                        title: None,
+                        series: vec![],
+                        workbook_part: None,
+                        external_data: false,
+                    }
                 })
             }
             "http://schemas.openxmlformats.org/drawingml/2006/diagram" => {
@@ -445,6 +460,7 @@ pub fn read_shapes(
     let xml = w.read_utf8(slide_part)?;
     let root = parse(&xml)?;
     Reader {
+        parts: w,
         xml: &xml,
         part: slide_part,
         rels: &w.read_rels(slide_part)?,
@@ -1040,6 +1056,7 @@ fn update_drawing(
         return Err(PptxError::InvalidPptx("wrong shape kind".into()));
     }
     let old_node = Reader {
+        parts: w,
         xml: &xml,
         part,
         rels: &w.read_rels(part)?,
