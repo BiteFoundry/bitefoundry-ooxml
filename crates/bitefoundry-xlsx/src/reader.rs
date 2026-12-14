@@ -1,4 +1,6 @@
+use crate::coords::shift_formula;
 use crate::format::format_cell_display;
+use crate::styles::{parse_styles, StylesTable};
 use crate::types::*;
 use crate::xml_util::unescape_xstring;
 use crate::XlsxWorkbook;
@@ -13,13 +15,13 @@ use quick_xml::{NsReader, XmlVersion};
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
-const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-const STRICT: &str = "http://purl.oclc.org/ooxml/spreadsheetml/main";
+pub(crate) const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+pub(crate) const STRICT: &str = "http://purl.oclc.org/ooxml/spreadsheetml/main";
 const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const STRICT_REL: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships";
-const XDA: &str = "http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray";
+pub(crate) const XDA: &str = "http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray";
 const WORKBOOK: &str = "xl/workbook.xml";
-const STYLES: &str = "xl/styles.xml";
+pub(crate) const STYLES: &str = "xl/styles.xml";
 const SHEET1: &str = "xl/worksheets/sheet1.xml";
 
 pub(crate) fn create_blank_package() -> Result<OpcPackage, XlsxError> {
@@ -43,16 +45,7 @@ pub(crate) fn create_blank_package() -> Result<OpcPackage, XlsxError> {
     let sheet = format!(
         r#"<worksheet xmlns="{MAIN}"><sheetViews><sheetView workbookViewId="0"><selection activeCell="A1" sqref="A1"/></sheetView></sheetViews><sheetData/></worksheet>"#
     );
-    let styles = format!(
-        r#"<styleSheet xmlns="{MAIN}">
-<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
-<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
-<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
-<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-<cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>
-<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
-</styleSheet>"#
-    );
+    let styles = crate::styles::blank_styles();
     Ok(OpcPackage::create(&[
         ("[Content_Types].xml", content_types),
         ("_rels/.rels", root.as_bytes()),
@@ -61,34 +54,6 @@ pub(crate) fn create_blank_package() -> Result<OpcPackage, XlsxError> {
         (SHEET1, sheet.as_bytes()),
         (STYLES, styles.as_bytes()),
     ])?)
-}
-
-#[derive(Default)]
-pub(crate) struct StylesTable {
-    custom_num_fmts: BTreeMap<u32, String>,
-    cell_xfs: Vec<CellXf>,
-}
-
-struct CellXf {
-    num_fmt_id: u32,
-    locked: bool,
-    hidden: bool,
-}
-
-impl StylesTable {
-    fn xf(&self, s: Option<u32>) -> Option<&CellXf> {
-        self.cell_xfs.get(s.unwrap_or(0) as usize)
-    }
-
-    pub(crate) fn locked(&self, s: Option<u32>) -> bool {
-        self.xf(s).is_none_or(|xf| xf.locked)
-    }
-
-    fn num_fmt(&self, s: Option<u32>) -> Option<String> {
-        let id = self.xf(s)?.num_fmt_id;
-        let custom = self.custom_num_fmts.get(&id).cloned();
-        custom.or_else(|| builtin_num_fmt(id).map(str::to_string))
-    }
 }
 
 #[derive(Default)]
@@ -121,7 +86,10 @@ pub(crate) struct RawCell {
     pub(crate) f_span: Option<Range<usize>>,
 }
 
-fn relationships(package: &OpcPackage, source: &str) -> Result<Vec<Relationship>, XlsxError> {
+pub(crate) fn relationships(
+    package: &OpcPackage,
+    source: &str,
+) -> Result<Vec<Relationship>, XlsxError> {
     let part = rels_path_for(source);
     let bytes = package.read_part(&part)?;
     let mut rels = parse_relationships(&part, strip_utf8_bom(&bytes).0)?;
@@ -133,7 +101,7 @@ fn relationships(package: &OpcPackage, source: &str) -> Result<Vec<Relationship>
     Ok(rels)
 }
 
-fn rel_kind(rel: &Relationship) -> Option<&str> {
+pub(crate) fn rel_kind(rel: &Relationship) -> Option<&str> {
     let (ns, kind) = rel.rel_type.rsplit_once('/')?;
     matches!(ns, REL | STRICT_REL).then_some(kind)
 }
@@ -162,12 +130,11 @@ pub(crate) fn load_workbook(package: OpcPackage) -> Result<XlsxWorkbook, XlsxErr
     let styles_path = related("styles")?.filter(|p| package.has_part(p));
     let strings_path = related("sharedStrings")?;
     let mut incompatible = part != WORKBOOK
-        || styles_path.as_deref() != Some(STYLES)
         || strings_path
             .as_deref()
             .is_some_and(|p| p != "xl/sharedStrings.xml");
-    let styles = match styles_path {
-        Some(p) => parse_styles(&p, &package.read_part_xml_utf8(&p)?)?,
+    let styles = match styles_path.as_deref() {
+        Some(p) => parse_styles(p, &package.read_part_xml_utf8(p)?)?,
         None => StylesTable::default(),
     };
     let shared_strings = match strings_path {
@@ -181,10 +148,16 @@ pub(crate) fn load_workbook(package: OpcPackage) -> Result<XlsxWorkbook, XlsxErr
     let mut protection = WorkbookProtection::default();
     let mut date1904 = false;
     let mut active_tab = None;
+    let mut defined_names = Vec::<DefinedNameInfo>::new();
+    let mut total_tabs = 0;
+    let mut tab_ids = HashSet::new();
     let mut sheets = Vec::new();
     let mut parsed = BTreeMap::new();
     walk(part, &package.read_part_xml_utf8(part)?, |path, node| {
         let Some(e) = node.tag else {
+            if path == "/workbook/definedNames/definedName" {
+                defined_names.last_mut().unwrap().formula = text(part, node.content)?;
+            }
             return Ok(());
         };
         match path {
@@ -198,7 +171,16 @@ pub(crate) fn load_workbook(package: OpcPackage) -> Result<XlsxWorkbook, XlsxErr
                     lock_windows: flag(part, e, "lockWindows", false)?,
                 }
             }
+            "/workbook/definedNames/definedName" => defined_names.push(DefinedNameInfo {
+                name: attr(part, e, "name")?.unwrap_or_default(),
+                formula: String::new(),
+                local_sheet_id: number(part, e, "localSheetId")?,
+                hidden: flag(part, e, "hidden", false)?,
+            }),
             "/workbook/sheets/sheet" => {
+                total_tabs += 1;
+                let sheet_id = number(part, e, "sheetId")?.unwrap_or(0);
+                tab_ids.insert(sheet_id);
                 let id = relationship_id(part, e, node.resolver)?;
                 let rel = rels.iter().find(|r| r.id == id).ok_or_else(|| {
                     xml_err(
@@ -211,13 +193,14 @@ pub(crate) fn load_workbook(package: OpcPackage) -> Result<XlsxWorkbook, XlsxErr
                 }
                 let part_path = resolve_rel_target(part, &rel.target)?;
                 let name = attr(part, e, "name")?.unwrap_or_default();
-                let sheet_id = number(part, e, "sheetId")?.unwrap_or(0);
                 let mut data = parse_sheet(
                     &part_path,
                     &package.read_part_xml_utf8(&part_path)?,
                     &name,
                     &dynamic,
                 )?;
+                data.view.workbook_tab_index = total_tabs - 1;
+                crate::sort_filter::read_tables(&package, &part_path, &mut data.view)?;
                 data.view.sheet_id = sheet_id;
                 data.view.name = name.clone();
                 data.view.visibility = match attr(part, e, "state")?.as_deref() {
@@ -254,6 +237,10 @@ pub(crate) fn load_workbook(package: OpcPackage) -> Result<XlsxWorkbook, XlsxErr
         active_tab: active_tab.unwrap_or_default(),
         shared_strings,
         styles,
+        styles_part: styles_path,
+        defined_names,
+        total_tabs,
+        tab_ids,
         workbook_part,
         protection,
         parsed,
@@ -373,23 +360,22 @@ fn cell_data(wb: &XlsxWorkbook, part: &str, c: &RawCell) -> Result<CellData, Xls
         display: format_cell_display(&value, num_fmt.as_deref(), wb.info.date1904),
         value,
         formula: c.formula.clone(),
-        formula_hidden: wb.parsed[part].protection.protected
-            && wb.styles.xf(c.s).is_some_and(|xf| xf.hidden),
+        formula_hidden: wb.parsed[part].protection.protected && wb.styles.hidden(c.s),
         style_index: c.s,
         num_fmt,
     })
 }
 
-struct Node<'a, 'i> {
-    tag: Option<&'a BytesStart<'i>>,
-    resolver: &'a NamespaceResolver,
-    span: Range<usize>,
-    content: &'i str,
+pub(crate) struct Node<'a, 'i> {
+    pub(crate) tag: Option<&'a BytesStart<'i>>,
+    pub(crate) resolver: &'a NamespaceResolver,
+    pub(crate) span: Range<usize>,
+    pub(crate) content: &'i str,
 }
 
 /// Emit an opening tag and a complete span at close, including for self-closing elements.
 /// A foreign namespace breaks the path even when its local names match SpreadsheetML.
-fn walk(
+pub(crate) fn walk(
     part: &str,
     xml: &str,
     mut visit: impl FnMut(&str, Node) -> Result<(), XlsxError>,
@@ -452,7 +438,7 @@ fn walk(
     }
 }
 
-fn relationship_id(
+pub(crate) fn relationship_id(
     part: &str,
     e: &BytesStart,
     resolver: &NamespaceResolver,
@@ -471,7 +457,7 @@ fn relationship_id(
     Err(xml_err(part, "<sheet> missing relationship r:id"))
 }
 
-fn number(part: &str, e: &BytesStart, key: &str) -> Result<Option<u32>, XlsxError> {
+pub(crate) fn number(part: &str, e: &BytesStart, key: &str) -> Result<Option<u32>, XlsxError> {
     attr(part, e, key)?
         .map(|s| {
             s.parse()
@@ -480,7 +466,12 @@ fn number(part: &str, e: &BytesStart, key: &str) -> Result<Option<u32>, XlsxErro
         .transpose()
 }
 
-fn flag(part: &str, e: &BytesStart, key: &str, default: bool) -> Result<bool, XlsxError> {
+pub(crate) fn flag(
+    part: &str,
+    e: &BytesStart,
+    key: &str,
+    default: bool,
+) -> Result<bool, XlsxError> {
     Ok(attr(part, e, key)?.map_or(default, |s| matches!(s.as_str(), "1" | "true" | "on")))
 }
 
@@ -502,37 +493,6 @@ fn parse_shared_strings(part: &str, xml: &str) -> Result<Vec<String>, XlsxError>
         Ok(())
     })?;
     Ok(out)
-}
-
-fn parse_styles(part: &str, xml: &str) -> Result<StylesTable, XlsxError> {
-    let mut table = StylesTable::default();
-    walk(part, xml, |path, node| {
-        let Some(e) = node.tag else {
-            return Ok(());
-        };
-        match path {
-            "/styleSheet/numFmts/numFmt" => {
-                if let (Some(id), Some(code)) =
-                    (number(part, e, "numFmtId")?, attr(part, e, "formatCode")?)
-                {
-                    table.custom_num_fmts.insert(id, code);
-                }
-            }
-            "/styleSheet/cellXfs/xf" => table.cell_xfs.push(CellXf {
-                num_fmt_id: number(part, e, "numFmtId")?.unwrap_or(0),
-                locked: true,
-                hidden: false,
-            }),
-            "/styleSheet/cellXfs/xf/protection" => {
-                let xf = table.cell_xfs.last_mut().unwrap();
-                xf.locked = flag(part, e, "locked", true)?;
-                xf.hidden = flag(part, e, "hidden", false)?;
-            }
-            _ => {}
-        }
-        Ok(())
-    })?;
-    Ok(table)
 }
 
 /// cm and metadata type indices are one-based. rc@v indexes futureMetadata from zero.
@@ -580,13 +540,24 @@ fn dynamic_indices(part: &str, xml: &str) -> Result<HashSet<u32>, XlsxError> {
         .collect())
 }
 
-fn parse_sheet(
+pub(crate) fn decimal(part: &str, e: &BytesStart, key: &str) -> Result<Option<f64>, XlsxError> {
+    Ok(attr(part, e, key)?.and_then(|s| s.parse().ok()))
+}
+
+fn outline(part: &str, e: &BytesStart) -> Result<Option<(u8, bool)>, XlsxError> {
+    let level = number(part, e, "outlineLevel")?.unwrap_or(0) as u8;
+    let collapsed = flag(part, e, "collapsed", false)?;
+    Ok((level > 0 || collapsed).then_some((level, collapsed)))
+}
+
+pub(crate) fn parse_sheet(
     part: &str,
     xml: &str,
     name: &str,
     dynamic: &HashSet<u32>,
 ) -> Result<ParsedSheet, XlsxError> {
     let mut data = ParsedSheet::default();
+    let mut filter = crate::sort_filter::FilterReader::default();
     let mut first_view = true;
     let mut first_selection = true;
     let mut seen = HashSet::new();
@@ -612,11 +583,44 @@ fn parse_sheet(
                     .and_then(|s| s.split_whitespace().next())
                     .and_then(CellRange::parse);
             }
-            ("/worksheet/cols/col", Some(e)) if flag(part, e, "hidden", false)? => {
+            ("/worksheet/sheetPr/tabColor", Some(e)) => {
+                data.view.tab_color = crate::styles::color(part, e)?
+            }
+            ("/worksheet/sheetViews/sheetView/pane", Some(e)) if first_view => {
+                if matches!(
+                    attr(part, e, "state")?.as_deref(),
+                    Some("frozen" | "frozenSplit")
+                ) {
+                    let rows = decimal(part, e, "ySplit")?.unwrap_or_default() as u32;
+                    let cols = decimal(part, e, "xSplit")?.unwrap_or_default() as u32;
+                    if rows != 0 || cols != 0 {
+                        data.view.freeze = Some(FreezePane {
+                            rows,
+                            cols,
+                            top_left: attr(part, e, "topLeftCell")?
+                                .as_deref()
+                                .and_then(CellCoord::from_a1),
+                        });
+                    }
+                }
+            }
+            ("/worksheet/mergeCells/mergeCell", Some(e)) => {
+                data.view
+                    .merges
+                    .extend(attr(part, e, "ref")?.as_deref().and_then(CellRange::parse));
+            }
+            ("/worksheet/cols/col", Some(e)) => {
                 if let (Some(min), Some(max)) = (number(part, e, "min")?, number(part, e, "max")?) {
-                    data.view
-                        .hidden_cols
-                        .extend(min.max(1)..=max.min(CellCoord::MAX_COL));
+                    let cols = min.max(1)..=max.min(CellCoord::MAX_COL);
+                    if flag(part, e, "hidden", false)? {
+                        data.view.hidden_cols.extend(cols.clone());
+                    }
+                    if let Some(w) = decimal(part, e, "width")? {
+                        data.view.col_widths.extend(cols.clone().map(|i| (i, w)));
+                    }
+                    if let Some(o) = outline(part, e)? {
+                        data.view.col_outline.extend(cols.map(|i| (i, o)));
+                    }
                 }
             }
             ("/worksheet/dimension", None) => data.dimension_span = Some(span),
@@ -627,6 +631,12 @@ fn parse_sheet(
                     select_locked_cells: flag(part, e, "selectLockedCells", false)?,
                     select_unlocked_cells: flag(part, e, "selectUnlockedCells", false)?,
                     format_cells: flag(part, e, "formatCells", true)?,
+                    format_columns: flag(part, e, "formatColumns", true)?,
+                    format_rows: flag(part, e, "formatRows", true)?,
+                    insert_columns: flag(part, e, "insertColumns", true)?,
+                    delete_columns: flag(part, e, "deleteColumns", true)?,
+                    objects: flag(part, e, "objects", false)?,
+                    scenarios: flag(part, e, "scenarios", false)?,
                     insert_rows: flag(part, e, "insertRows", true)?,
                     delete_rows: flag(part, e, "deleteRows", true)?,
                     sort: flag(part, e, "sort", true)?,
@@ -642,6 +652,12 @@ fn parse_sheet(
                     return Err(xml_err(part, format!("invalid row {row}")));
                 }
                 data.incompatible |= r.is_none();
+                if let Some(ht) = decimal(part, e, "ht")? {
+                    data.view.row_heights.insert(row, ht);
+                }
+                if let Some(o) = outline(part, e)? {
+                    data.view.row_outline.insert(row, o);
+                }
                 if flag(part, e, "hidden", false)? {
                     data.view.hidden_rows.insert(row);
                 }
@@ -730,10 +746,12 @@ fn parse_sheet(
                 c.formula = Some(formula);
                 c.f_span = Some(span);
             }
+            (_, Some(e)) => filter.read(part, path, e)?,
             _ => {}
         }
         Ok(())
     })?;
+    filter.finish(&mut data.view, FilterOwner::Worksheet);
     link_shared(name, &mut data.cells)?;
     Ok(data)
 }
@@ -767,124 +785,7 @@ fn link_shared(sheet: &str, cells: &mut [RawCell]) -> Result<(), XlsxError> {
     Ok(())
 }
 
-/// Whole-column and whole-row ranges only have one axis per endpoint.
-fn shift_axis(token: &str, from: CellCoord, to: CellCoord) -> Option<String> {
-    let (n, start, end, limit, column) = if let Some(col) = letters_to_col(token) {
-        (col, from.col, to.col, CellCoord::MAX_COL, true)
-    } else {
-        (
-            token.parse::<u32>().ok()?,
-            from.row,
-            to.row,
-            CellCoord::MAX_ROW,
-            false,
-        )
-    };
-    if !(1..=limit).contains(&n) {
-        return None;
-    }
-    let shifted = (n + end).saturating_sub(start);
-    Some(if !(1..=limit).contains(&shifted) {
-        "#REF!".into()
-    } else if column {
-        col_to_letters(shifted)
-    } else {
-        shifted.to_string()
-    })
-}
-
-/// Shift complete A1 tokens while leaving strings, sheet names, structured references
-/// and function names such as LOG10 intact. Doubled quotes start another quoted run.
-fn shift_formula(mut s: &str, from: CellCoord, to: CellCoord) -> String {
-    let mut out = String::with_capacity(s.len());
-    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '$' | '\\');
-    while let Some(ch) = s.chars().next() {
-        if matches!(ch, '"' | '\'' | '[') {
-            let close = if ch == '[' { ']' } else { ch };
-            let len = s[1..].find(close).map_or(s.len(), |i| i + 2);
-            out.push_str(&s[..len]);
-            s = &s[len..];
-        } else if word(ch) {
-            let (token, rest) = s.split_at(s.find(|c| !word(c)).unwrap_or(s.len()));
-            s = rest;
-            if let Some(coord) =
-                CellCoord::from_a1(token).filter(|_| !rest.starts_with(['!', '(', '[']))
-            {
-                let abs_col = token.starts_with('$');
-                let abs_row = token[1..].contains('$');
-                let col = if abs_col {
-                    coord.col
-                } else {
-                    (coord.col + to.col).saturating_sub(from.col)
-                };
-                let row = if abs_row {
-                    coord.row
-                } else {
-                    (coord.row + to.row).saturating_sub(from.row)
-                };
-                if let Some(new) = CellCoord::new(row, col) {
-                    if abs_col {
-                        out.push('$');
-                    }
-                    out.push_str(&col_to_letters(new.col));
-                    if abs_row {
-                        out.push('$');
-                    }
-                    out.push_str(&new.row.to_string());
-                } else {
-                    out.push_str("#REF!");
-                }
-            } else if (rest.starts_with(':') || out.ends_with(':')) && !rest.starts_with('!') {
-                out.push_str(&shift_axis(token, from, to).unwrap_or_else(|| token.into()));
-            } else {
-                out.push_str(token);
-            }
-        } else {
-            out.push(ch);
-            s = &s[ch.len_utf8()..];
-        }
-    }
-    out
-}
-
-/// ECMA-376 Part 1 §18.8.30 built-in formats. Locale-specific ids: 27–36 are East Asian
-/// dates/times; the currency ids 5–8 and 41–44 are given without a currency symbol.
-fn builtin_num_fmt(id: u32) -> Option<&'static str> {
-    Some(match id {
-        0 => "General",
-        1 => "0",
-        2 => "0.00",
-        3 | 5 | 6 | 41 | 42 => "#,##0",
-        4 | 7 | 8 | 43 | 44 => "#,##0.00",
-        9 => "0%",
-        10 => "0.00%",
-        11 => "0.00E+00",
-        12 => "# ?/?",
-        13 => "# ??/??",
-        14 => "mm-dd-yy",
-        15 => "d-mmm-yy",
-        16 => "d-mmm",
-        17 => "mmm-yy",
-        18 => "h:mm AM/PM",
-        19 => "h:mm:ss AM/PM",
-        20 | 32 => "h:mm",
-        21 | 33 => "h:mm:ss",
-        22 => "m/d/yy h:mm",
-        27..=31 | 34..=36 => "yyyy-mm-dd",
-        37 => "#,##0 ;(#,##0)",
-        38 => "#,##0 ;[Red](#,##0)",
-        39 => "#,##0.00;(#,##0.00)",
-        40 => "#,##0.00;[Red](#,##0.00)",
-        45 => "mm:ss",
-        46 => "[h]:mm:ss",
-        47 => "mmss.0",
-        48 => "##0.0E+0",
-        49 => "@",
-        _ => return None,
-    })
-}
-
-fn attr(part: &str, e: &BytesStart, local: &str) -> Result<Option<String>, XlsxError> {
+pub(crate) fn attr(part: &str, e: &BytesStart, local: &str) -> Result<Option<String>, XlsxError> {
     for a in e.attributes() {
         let a = a.map_err(|err| xml_err(part, err))?;
         if a.key.as_ref() == local {

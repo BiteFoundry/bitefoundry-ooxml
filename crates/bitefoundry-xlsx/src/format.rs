@@ -1,4 +1,16 @@
-use crate::types::CellValue;
+use crate::types::{CellValue, FormattedCell};
+
+pub fn format_cell_styled(
+    value: &CellValue,
+    num_fmt: Option<&str>,
+    date1904: bool,
+) -> FormattedCell {
+    FormattedCell {
+        text: format_cell_display(value, num_fmt, date1904),
+        color: None,
+        accounting_split: None,
+    }
+}
 
 /// Day numbers (days since 1970-01-01) of the two date-system origins.
 const DAY_1899_12_30: i64 = -25_569;

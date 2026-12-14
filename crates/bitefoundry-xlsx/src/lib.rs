@@ -1,9 +1,13 @@
 //! Lossless pure-Rust ISO/IEC 29500 (`.xlsx` / `.xlsm`) reader, surgical cell editor,
 //! optional `ironcalc` recalculation (`calc`), and `ratatui` virtualized grid widget (`tui`).
 
+pub mod coords;
 pub mod format;
 pub mod patch;
 pub mod reader;
+pub mod sort_filter;
+pub mod struct_edit;
+pub mod styles;
 pub mod types;
 pub mod xml_util;
 
@@ -14,7 +18,7 @@ pub mod calc;
 pub mod tui;
 
 pub use format::format_excel_date;
-pub use patch::AppliedBatch;
+pub use patch::{AppliedBatch, BatchReplay};
 use std::collections::BTreeMap;
 pub use types::*;
 
@@ -31,7 +35,11 @@ pub struct XlsxWorkbook {
     pub(crate) parsed: BTreeMap<String, reader::ParsedSheet>,
     pub(crate) protection: WorkbookProtection,
     pub(crate) has_importer_incompatible_layout: bool,
-    pub(crate) styles: reader::StylesTable,
+    pub(crate) styles: styles::StylesTable,
+    pub(crate) styles_part: Option<String>,
+    pub(crate) defined_names: Vec<DefinedNameInfo>,
+    pub(crate) total_tabs: usize,
+    pub(crate) tab_ids: std::collections::HashSet<u32>,
 }
 
 impl XlsxWorkbook {
@@ -61,7 +69,7 @@ impl XlsxWorkbook {
     }
 
     pub fn has_importer_incompatible_layout(&self) -> bool {
-        self.has_importer_incompatible_layout
+        self.has_importer_incompatible_layout || self.styles_part.as_deref() != Some(reader::STYLES)
     }
 
     pub(crate) fn read_sheet_internal(&self, sheet: &str) -> Result<SheetGridData, XlsxError> {
@@ -94,6 +102,8 @@ impl XlsxWorkbook {
     pub fn view_meta(&self) -> WorkbookViewMeta {
         WorkbookViewMeta {
             active_tab: self.active_tab,
+            defined_names: self.defined_names.clone(),
+            total_tabs: self.total_tabs,
             sheets: self
                 .info
                 .sheets

@@ -258,8 +258,268 @@ pub enum SheetVisibility {
     VeryHidden,
 }
 
+// These public data types share the same optional wire representation.
+macro_rules! xlsx_types {
+    ($($item:item)*) => {$(
+        #[derive(Debug, Clone, PartialEq)]
+        #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+        $item
+    )*};
+}
+
+xlsx_types! {
+    #[derive(Default)]
+    pub enum PatchField<T> {
+        #[default]
+        Keep,
+        Clear,
+        Set(T),
+    }
+    pub enum StyleColor {
+        Auto,
+        Rgb(String),
+        Theme { theme: u32, tint: Option<f64> },
+        Indexed(u32),
+    }
+    #[derive(Copy, Default)]
+    pub enum BorderLineStyle {
+        #[default]
+        None,
+        Thin, Medium, Dashed, Dotted, Thick, Double, Hair, MediumDashed,
+        DashDot, MediumDashDot, DashDotDot, MediumDashDotDot, SlantDashDot,
+    }
+    #[derive(Default)]
+    pub struct BorderEdge {
+        pub style: BorderLineStyle,
+        pub color: Option<StyleColor>,
+    }
+    #[derive(Copy, Default)]
+    pub enum HorizontalAlign {
+        #[default]
+        General,
+        Left, Center, Right, Fill, Justify, CenterContinuous, Distributed,
+    }
+    #[derive(Copy, Default)]
+    pub enum VerticalAlign {
+        Top, Center,
+        #[default]
+        Bottom,
+        Justify, Distributed,
+    }
+    #[derive(Default)]
+    pub struct FontStyle {
+        pub name: String,
+        pub size_pt: f64,
+        pub bold: bool,
+        pub italic: bool,
+        pub underline: bool,
+        pub strike: bool,
+        pub color: Option<StyleColor>,
+    }
+    #[derive(Default)]
+    pub struct FillStyle {
+        pub pattern: Option<String>,
+        pub fg_color: Option<StyleColor>,
+        pub bg_color: Option<StyleColor>,
+    }
+    #[derive(Default)]
+    pub struct BorderStyle {
+        pub left: BorderEdge,
+        pub right: BorderEdge,
+        pub top: BorderEdge,
+        pub bottom: BorderEdge,
+    }
+    #[derive(Default)]
+    pub struct AlignmentStyle {
+        pub horizontal: HorizontalAlign,
+        pub vertical: VerticalAlign,
+        pub wrap_text: bool,
+        pub indent: u32,
+        pub text_rotation: u32,
+    }
+    pub struct ProtectionStyle {
+        pub locked: bool,
+        pub hidden: bool,
+    }
+    #[derive(Default)]
+    pub struct ResolvedStyle {
+        pub num_fmt: Option<String>,
+        pub font: FontStyle,
+        pub fill: FillStyle,
+        pub border: BorderStyle,
+        pub alignment: AlignmentStyle,
+        pub protection: ProtectionStyle,
+    }
+    pub struct NormalFontSpec {
+        pub family: String,
+        pub size_pt: f64,
+    }
+    pub struct FormattedCell {
+        pub text: String,
+        pub color: Option<StyleColor>,
+        pub accounting_split: Option<(String, String)>,
+    }
+    #[derive(Default)]
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub struct StylePatch {
+        pub num_fmt: PatchField<String>,
+        pub font_name: PatchField<String>,
+        pub font_size_pt: PatchField<f64>,
+        pub bold: PatchField<bool>,
+        pub italic: PatchField<bool>,
+        pub underline: PatchField<bool>,
+        pub strike: PatchField<bool>,
+        pub font_color: PatchField<StyleColor>,
+        pub fill_color: PatchField<StyleColor>,
+        pub border_left: PatchField<BorderEdge>,
+        pub border_right: PatchField<BorderEdge>,
+        pub border_top: PatchField<BorderEdge>,
+        pub border_bottom: PatchField<BorderEdge>,
+        pub border_outline: PatchField<BorderEdge>,
+        pub border_inner: PatchField<BorderEdge>,
+        pub horizontal: PatchField<HorizontalAlign>,
+        pub vertical: PatchField<VerticalAlign>,
+        pub wrap_text: PatchField<bool>,
+        pub indent: PatchField<u32>,
+        pub text_rotation: PatchField<u32>,
+        pub locked: PatchField<bool>,
+        pub hidden: PatchField<bool>,
+    }
+}
+
+impl Default for ProtectionStyle {
+    fn default() -> Self {
+        Self {
+            locked: true,
+            hidden: false,
+        }
+    }
+}
+
+xlsx_types! {
+    #[derive(Copy, Default)]
+    pub struct FreezePane {
+        pub rows: u32,
+        pub cols: u32,
+        pub top_left: Option<CellCoord>,
+    }
+    /// One-based axes. Resize uses column width units or row height in points.
+    pub enum AxisEdit {
+        Insert { sheet_id: u32, at: u32, count: u32 },
+        Delete { sheet_id: u32, at: u32, count: u32 },
+        Resize { sheet_id: u32, start: u32, end: u32, size: f64 },
+        SetHidden { sheet_id: u32, start: u32, end: u32, hidden: bool },
+        SetOutline { sheet_id: u32, start: u32, end: u32, level: u8 },
+        SetCollapsed { sheet_id: u32, index: u32, collapsed: bool },
+    }
+    pub enum MergeEdit {
+        Merge { sheet_id: u32, range: CellRange, allow_data_loss: bool },
+        Unmerge { sheet_id: u32, range: CellRange },
+    }
+    pub enum PaneEdit {
+        /// Zero rows and zero columns unfreeze the pane.
+        Freeze { sheet_id: u32, rows: u32, cols: u32 },
+    }
+    pub enum SheetEdit {
+        Add { name: String, after_sheet_id: Option<u32>, sheet_id: Option<u32> },
+        Duplicate { source_sheet_id: u32, new_name: String, sheet_id: Option<u32> },
+        Rename { sheet_id: u32, new_name: String },
+        Delete { sheet_id: u32 },
+        Reorder { sheet_id: u32, to_index: usize },
+        SetVisibility { sheet_id: u32, visibility: SheetVisibility },
+        SetTabColor { sheet_id: u32, color: Option<StyleColor> },
+    }
+    /// local_sheet_id is the zero-based workbook tab index, including chartsheets.
+    pub struct DefinedNameInfo {
+        pub name: String,
+        pub formula: String,
+        pub local_sheet_id: Option<u32>,
+        pub hidden: bool,
+    }
+    pub enum NameEdit {
+        Set { name: String, formula: String, local_sheet_id: Option<u32>, hidden: bool },
+        Delete { name: String, local_sheet_id: Option<u32> },
+    }
+}
+
+xlsx_types! {
+    #[derive(Eq, Ord, PartialOrd, Hash)]
+    pub enum FilterOwner { Worksheet, Table { rel_id: String } }
+    #[derive(Copy)]
+    pub enum FilterOp {
+        Equal, NotEqual, LessThan, LessThanOrEqual, GreaterThan, GreaterThanOrEqual,
+    }
+    pub enum FilterColumnRule {
+        Clear,
+        Values { values: Vec<String>, include_blank: bool },
+        Custom { and: bool, predicates: Vec<(FilterOp, String)> },
+    }
+    pub enum FilterEdit {
+        Toggle { sheet_id: u32, owner: FilterOwner, range: CellRange },
+        SetColumn { sheet_id: u32, owner: FilterOwner, col_offset: u32, rule: FilterColumnRule },
+        ClearAllColumns { sheet_id: u32, owner: FilterOwner },
+    }
+    pub struct FilterColumnMeta {
+        pub col_offset: u32,
+        pub rule: FilterColumnRule,
+    }
+    #[derive(Copy)]
+    pub struct SortKey {
+        pub col_offset: u32,
+        pub descending: bool,
+    }
+    pub struct SortStateMeta {
+        pub range: CellRange,
+        pub case_sensitive: bool,
+        pub keys: Vec<SortKey>,
+    }
+    pub struct AutoFilterMeta {
+        pub owner: FilterOwner,
+        pub range: CellRange,
+        pub columns: Vec<FilterColumnMeta>,
+        pub sort_state: Option<SortStateMeta>,
+        pub header_row_count: u32,
+        pub totals_row_count: u32,
+    }
+    pub struct SortEdit {
+        pub sheet_id: u32,
+        pub owner: FilterOwner,
+        pub range: CellRange,
+        pub has_header: bool,
+        pub case_sensitive: bool,
+        pub keys: Vec<SortKey>,
+    }
+    #[derive(Copy)]
+    pub enum FindScope {
+        Workbook,
+        Sheet { sheet_id: u32 },
+        Range { sheet_id: u32, range: CellRange },
+    }
+    #[derive(Copy)]
+    pub enum FindMode { Values, Formulas }
+    pub struct FindQuery {
+        pub scope: FindScope,
+        pub mode: FindMode,
+        pub text: String,
+        pub case_sensitive: bool,
+        pub whole_cell: bool,
+    }
+    pub struct FindMatch {
+        pub sheet_id: u32,
+        pub coord: CellCoord,
+        pub text: String,
+    }
+    #[derive(Default)]
+    pub struct ReplacePlan {
+        pub matches: Vec<FindMatch>,
+        pub edits: Vec<XlsxEdit>,
+        pub skipped_formulas: usize,
+    }
+}
+
 /// First saved sheet view, with one-based row and column indices.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Outline entries store (level, collapsed). Tab indices are zero-based.
+#[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SheetViewMeta {
     pub sheet_id: u32,
@@ -271,15 +531,39 @@ pub struct SheetViewMeta {
     pub top_left: Option<CellCoord>,
     pub hidden_rows: BTreeSet<u32>,
     pub hidden_cols: BTreeSet<u32>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub freeze: Option<FreezePane>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub merges: Vec<CellRange>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub col_widths: BTreeMap<u32, f64>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub row_heights: BTreeMap<u32, f64>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub row_outline: BTreeMap<u32, (u8, bool)>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub col_outline: BTreeMap<u32, (u8, bool)>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub auto_filters: Vec<AutoFilterMeta>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub sort_state: Option<SortStateMeta>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub tab_color: Option<StyleColor>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub workbook_tab_index: usize,
 }
 
 /// Saved worksheet views in tab order.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct WorkbookViewMeta {
     /// Zero-based tab index in the first workbook view.
     pub active_tab: usize,
     pub sheets: Vec<SheetViewMeta>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub defined_names: Vec<DefinedNameInfo>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub total_tabs: usize,
 }
 
 /// Sparse sheet cell map for viewport rendering and lookup.
@@ -303,6 +587,7 @@ pub enum ClearKind {
 
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[allow(clippy::large_enum_variant)] // Keep the public Format patch inline.
 pub enum XlsxEdit {
     Set {
         sheet_id: u32,
@@ -314,6 +599,25 @@ pub enum XlsxEdit {
         range: CellRange,
         kind: ClearKind,
     },
+    Format {
+        sheet_id: u32,
+        range: CellRange,
+        patch: StylePatch,
+    },
+    Rows(AxisEdit),
+    Columns(AxisEdit),
+    Merge(MergeEdit),
+    Freeze(PaneEdit),
+    Sheet(SheetEdit),
+    Name(NameEdit),
+    MoveRange {
+        src_sheet_id: u32,
+        src_range: CellRange,
+        dst_sheet_id: u32,
+        dst_origin: CellCoord,
+    },
+    Sort(SortEdit),
+    Filter(FilterEdit),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -333,12 +637,14 @@ pub struct EditOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FormulaWriteMode {
     PreserveExisting,
     WriteNormalized(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CalcCellUpdate {
     pub sheet_id: u32,
     pub coord: CellCoord,
@@ -351,6 +657,7 @@ pub struct CalcCellUpdate {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CalcDiff {
     pub updates: Vec<CalcCellUpdate>,
     pub cleared_spills: Vec<(u32, CellCoord)>,
@@ -378,11 +685,18 @@ pub enum FormulaKind {
 
 /// Raw sheetProtection flags (true means the operation is restricted).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SheetProtection {
     pub protected: bool,
     pub select_locked_cells: bool,
     pub select_unlocked_cells: bool,
     pub format_cells: bool,
+    pub format_columns: bool,
+    pub format_rows: bool,
+    pub insert_columns: bool,
+    pub delete_columns: bool,
+    pub objects: bool,
+    pub scenarios: bool,
     pub insert_rows: bool,
     pub delete_rows: bool,
     pub sort: bool,
@@ -404,6 +718,7 @@ pub enum EditValue {
     Bool(bool),
     Formula(String),
     Empty,
+    Error(String),
 }
 
 impl EditValue {
@@ -493,6 +808,13 @@ pub enum XlsxError {
         coord: String,
         message: String,
     },
+    MergeDataLoss {
+        index: usize,
+        sheet: String,
+        range: String,
+        losing_coords: Vec<CellCoord>,
+    },
+    UnsupportedStructuralOp(String),
     CalcUnavailable,
 }
 
@@ -523,6 +845,8 @@ impl fmt::Display for XlsxError {
             Self::SharedFormulaError { sheet, si, coord, detail } => write!(f, "{sheet}!{coord}: shared formula {si}: {detail}"),
             Self::ArrayFormulaOverlap { sheet, coord, range } => write!(f, "{sheet}!{coord}: overlaps array formula {range}"),
             Self::BatchError { index, sheet, coord, message } => write!(f, "edit {index} ({sheet}!{coord}): {message}"),
+            Self::MergeDataLoss { index, sheet, range, losing_coords } => write!(f, "edit {index} ({sheet}!{range}): merge would discard {} cells", losing_coords.len()),
+            Self::UnsupportedStructuralOp(op) => write!(f, "unsupported structural operation: {op}"),
             Self::CalcUnavailable => {
                 write!(f, "formula recalculation requires the `calc` feature")
             }

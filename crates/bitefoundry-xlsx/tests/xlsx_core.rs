@@ -4,9 +4,9 @@
 use bitefoundry_opc::{OpcConfig, OpcPackage, PackagePatch};
 use bitefoundry_xlsx::format::format_cell_display;
 use bitefoundry_xlsx::{
-    format_excel_date, CalcCellUpdate, CalcDiff, CellChange, CellCoord, CellRange, CellValue,
-    ClearKind, EditOptions, EditValue, FormulaWriteMode, SheetTarget, XlsxEdit, XlsxError,
-    XlsxWorkbook,
+    format_excel_date, AppliedBatch, BatchReplay, CalcCellUpdate, CalcDiff, CellChange, CellCoord,
+    CellRange, CellValue, ClearKind, EditOptions, EditValue, FormulaWriteMode, SheetTarget,
+    XlsxEdit, XlsxError, XlsxWorkbook,
 };
 use std::fs;
 use std::io::{Cursor, Read};
@@ -560,6 +560,18 @@ const RELS: &str = "xl/_rels/workbook.xml.rels";
 const BOOK: &str = "xl/workbook.xml";
 const TYPES: &str = "[Content_Types].xml";
 
+fn replay(wb: &mut XlsxWorkbook, replay: BatchReplay, opts: EditOptions) -> AppliedBatch {
+    let BatchReplay::Edits {
+        inverse_edits,
+        inverse_calc_diff,
+    } = replay
+    else {
+        panic!("expected cell edits");
+    };
+    wb.apply_in_memory(&inverse_edits, &inverse_calc_diff, opts)
+        .unwrap()
+}
+
 fn set(a: &str, value: EditValue) -> XlsxEdit {
     XlsxEdit::Set {
         sheet_id: 1,
@@ -706,9 +718,7 @@ fn e3_shared_group_splits_on_master_middle_or_end_and_cache_only_keeps_group() {
             Default::default(),
         )
         .unwrap();
-    working
-        .apply_in_memory(&b.inverse_edits, &b.inverse_calc_diff, Default::default())
-        .unwrap();
+    replay(&mut working, b.replay, Default::default());
     assert!(part(working.source_bytes(), SHEET1).contains(group));
 }
 
@@ -960,14 +970,11 @@ fn working_copy_validation_is_atomic_and_inverse_restores_formula_style_and_cach
     );
     assert_eq!(wb.get_cell("예산", c("C2")).unwrap().style_index, None);
     assert_eq!(wb.info().sheets[0].max_col, 26);
-    let redo = wb
-        .apply_in_memory(&undo.inverse_edits, &undo.inverse_calc_diff, opts)
-        .unwrap();
+    let redo = replay(&mut wb, undo.replay, opts);
     for p in [SHEET1, SHEET2, "xl/sharedStrings.xml"] {
         assert_eq!(part(wb.source_bytes(), p), part(&original, p), "{p}");
     }
-    wb.apply_in_memory(&redo.inverse_edits, &redo.inverse_calc_diff, opts)
-        .unwrap();
+    replay(&mut wb, redo.replay, opts);
     for p in [SHEET1, SHEET2, "xl/sharedStrings.xml"] {
         assert_eq!(part(wb.source_bytes(), p), part(&edited, p), "{p}");
     }
@@ -1053,12 +1060,9 @@ fn dynamic_array_appends_to_existing_metadata_without_renumbering() {
     assert!(meta.contains(r#"<metadataTypes count="2"><metadataType name="OTHER"/>"#));
     assert!(meta.contains(r#"<cellMetadata count="2"><bk><rc t="1" v="9"/></bk><bk><rc t="2" v="0"/></bk></cellMetadata><extLst/>"#));
     assert!(part(wb.source_bytes(), SHEET1).contains(r#"cm="2""#));
-    let redo = wb
-        .apply_in_memory(&undo.inverse_edits, &undo.inverse_calc_diff, opts)
-        .unwrap();
+    let redo = replay(&mut wb, undo.replay, opts);
     assert_eq!(wb.info().sheets[0].cell_count, 0);
-    wb.apply_in_memory(&redo.inverse_edits, &redo.inverse_calc_diff, opts)
-        .unwrap();
+    replay(&mut wb, redo.replay, opts);
     assert_eq!(meta, part(wb.source_bytes(), "xl/other.xml"));
     assert!(part(wb.source_bytes(), SHEET1).contains(r#"cm="2""#));
 }
@@ -1162,16 +1166,11 @@ fn inline_runs_survive_overwrite_clear_undo_redo_and_save() {
             .unwrap();
         let after = wb.get_cell("Sheet1", c("A1")).unwrap().value;
         assert!(!part(wb.source_bytes(), SHEET1).contains(inline));
-        let redo = wb
-            .apply_in_memory(&undo.inverse_edits, &undo.inverse_calc_diff, opts)
-            .unwrap();
+        let redo = replay(&mut wb, undo.replay, opts);
         assert!(part(wb.source_bytes(), SHEET1).contains(inline));
-        let undo = wb
-            .apply_in_memory(&redo.inverse_edits, &redo.inverse_calc_diff, opts)
-            .unwrap();
+        let undo = replay(&mut wb, redo.replay, opts);
         assert_eq!(wb.get_cell("Sheet1", c("A1")).unwrap().value, after);
-        wb.apply_in_memory(&undo.inverse_edits, &undo.inverse_calc_diff, opts)
-            .unwrap();
+        replay(&mut wb, undo.replay, opts);
         wb.apply_in_memory(
             &[set("B1", EditValue::Bool(true))],
             &CalcDiff::default(),
@@ -1228,13 +1227,7 @@ fn format_only_undo_preserves_inline_runs_and_chain() {
         .unwrap();
     assert!(!undo.outcome.calc_chain_removed);
     assert!(part(wb.source_bytes(), SHEET1).contains("<b/>"));
-    let redo = wb
-        .apply_in_memory(
-            &undo.inverse_edits,
-            &undo.inverse_calc_diff,
-            Default::default(),
-        )
-        .unwrap();
+    let redo = replay(&mut wb, undo.replay, Default::default());
     assert!(!redo.outcome.calc_chain_removed);
     assert_eq!(part(wb.source_bytes(), SHEET1), part(&src, SHEET1));
     assert_raw_copied(&src, wb.source_bytes(), &[SHEET1]);
@@ -1346,11 +1339,285 @@ fn cse_clear_undo_redo_covers_unstored_followers() {
             opts,
         )
         .unwrap();
-    let redo = wb
-        .apply_in_memory(&undo.inverse_edits, &undo.inverse_calc_diff, opts)
-        .unwrap();
+    let redo = replay(&mut wb, undo.replay, opts);
     assert_eq!(part(wb.source_bytes(), SHEET1), original);
-    wb.apply_in_memory(&redo.inverse_edits, &redo.inverse_calc_diff, opts)
-        .unwrap();
+    replay(&mut wb, redo.replay, opts);
     assert_eq!(wb.info().sheets[0].cell_count, 0);
+}
+
+#[test]
+fn part_delta_replays_against_current_package_and_rolls_back_failed_reload() {
+    use std::collections::BTreeMap;
+    let mut wb = XlsxWorkbook::create_blank().unwrap();
+    let original = wb.source_bytes().to_vec();
+    let book = part(&original, BOOK);
+    let sheet = part(&original, SHEET1);
+    let new_sheet = sheet.replace(
+        "<sheetData/>",
+        r#"<sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData>"#,
+    );
+    let new_book = book.replace("Sheet1", "Data");
+    let extra = "xl/extra.xml";
+    let styles = "xl/styles.xml";
+    let replay = BatchReplay::PartDelta {
+        before: BTreeMap::from([
+            (BOOK.into(), Some(book.into_bytes())),
+            (SHEET1.into(), Some(sheet.into_bytes())),
+            (styles.into(), Some(part(&original, styles).into_bytes())),
+            (extra.into(), None),
+        ]),
+        after: BTreeMap::from([
+            (BOOK.into(), Some(new_book.into_bytes())),
+            (SHEET1.into(), Some(new_sheet.into_bytes())),
+            (styles.into(), None),
+            (extra.into(), Some(b"<extra/>".to_vec())),
+        ]),
+        stripped_signatures: false,
+    };
+    let BatchReplay::PartDelta {
+        before,
+        after,
+        stripped_signatures,
+    } = replay
+    else {
+        unreachable!()
+    };
+    wb.apply_part_delta(&after, stripped_signatures).unwrap();
+    assert_eq!(wb.sheet_names(), ["Data"]);
+    assert_eq!(wb.get_cell("Data", c("A1")).unwrap().value, num(42.0));
+    assert_eq!(part(wb.source_bytes(), extra), "<extra/>");
+    assert!(wb.has_importer_incompatible_layout());
+    assert_raw_copied(&original, wb.source_bytes(), &[BOOK, SHEET1, styles, extra]);
+    let current = wb.source_bytes().to_vec();
+    wb.apply_part_delta(&after, false).unwrap();
+    assert_eq!(wb.source_bytes(), current);
+    let broken = BTreeMap::from([
+        (SHEET1.into(), Some(b"<worksheet>".to_vec())),
+        (extra.into(), None),
+    ]);
+    assert!(wb.apply_part_delta(&broken, false).is_err());
+    assert_eq!(wb.source_bytes(), current);
+    assert_eq!(wb.get_cell("Data", c("A1")).unwrap().value, num(42.0));
+    wb.apply_part_delta(&before, false).unwrap();
+    assert_eq!(wb.sheet_names(), ["Sheet1"]);
+    assert!(!wb.has_importer_incompatible_layout());
+    assert_eq!(part(wb.source_bytes(), styles), part(&original, styles));
+    assert!(!raw_entries(wb.source_bytes())
+        .iter()
+        .any(|e| e.name == extra));
+    wb.apply_part_delta(&after, false).unwrap();
+    assert_eq!(wb.get_cell("Data", c("A1")).unwrap().value, num(42.0));
+}
+
+#[test]
+fn part_delta_signature_strip_requires_opt_in_again_after_undo() {
+    let mut wb = XlsxWorkbook::create_blank().unwrap();
+    let sig = "_xmlsignatures/sig.xml".to_owned();
+    let before = [(sig.clone(), Some(b"<Signature/>".to_vec()))].into();
+    let after = [(sig, None)].into();
+    for _ in 0..2 {
+        wb.apply_part_delta(&before, false).unwrap();
+        assert!(wb.info().digitally_signed);
+        let signed = wb.source_bytes().to_vec();
+        assert!(matches!(
+            wb.apply_part_delta(&after, false),
+            Err(XlsxError::Opc(bitefoundry_opc::OpcError::DigitallySigned(
+                _
+            )))
+        ));
+        assert_eq!(wb.source_bytes(), signed);
+        wb.apply_part_delta(&after, true).unwrap();
+        assert!(!wb.info().digitally_signed);
+    }
+}
+
+#[test]
+fn worksheet_and_table_metadata_use_real_tab_indices_and_filter_owners() {
+    use bitefoundry_xlsx::{
+        FilterColumnRule, FilterOp, FilterOwner, FreezePane, SortKey, StyleColor,
+    };
+    let mut wb = XlsxWorkbook::create_blank().unwrap();
+    let book = part(wb.source_bytes(), BOOK)
+        .replace(
+            "<sheets>",
+            r#"<sheets><sheet name="Chart" sheetId="17" r:id="chart"/>"#,
+        )
+        .replace(
+            "</sheets>",
+            r#"</sheets><definedNames>
+        <definedName name="Local" localSheetId="1" hidden="true">Sheet1!$B$2</definedName>
+        <definedName name="Global">1&lt;2</definedName></definedNames>"#,
+        );
+    let ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let links = part(wb.source_bytes(),RELS).replace("</Relationships>", &format!(r#"<Relationship Id="chart" Type="{rel}/chartsheet" Target="chartsheets/sheet1.xml"/></Relationships>"#));
+    let sheet = format!(
+        r#"<worksheet xmlns="{ns}" xmlns:r="{rel}">
+    <sheetPr><tabColor theme="3" tint="-0.25"/></sheetPr>
+    <sheetViews><sheetView><pane ySplit="2.0" xSplit="1" state="frozenSplit" topLeftCell="B3"/></sheetView>
+    <sheetView><pane ySplit="9" state="frozen"/></sheetView></sheetViews>
+    <cols><col min="2" max="4" width="14.25" outlineLevel="1" hidden="1"/></cols>
+    <sheetData><row ht="12.5" outlineLevel="2" collapsed="1"/></sheetData>
+    <sheetProtection sheet="1" formatColumns="0" insertColumns="0" objects="1" scenarios="true"/>
+    <autoFilter ref="B1:D5"><filterColumn colId="0"><filters blank="1"><filter val="A&amp;B"/></filters></filterColumn>
+    <sortState ref="B2:D5" caseSensitive="1"><sortCondition descending="1" ref="D2:D5"/></sortState></autoFilter>
+    <mergeCells><mergeCell ref="F2:G3"/></mergeCells>
+    <tableParts count="1"><tablePart r:id="t"/></tableParts></worksheet>"#
+    );
+    let table_rels = format!(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+    <Relationship Id="t" Type="{rel}/table" Target="../tables/table7.xml"/>
+    <Relationship Id="ext" Type="{rel}/table" TargetMode="External" Target="https://example.invalid/table.xml"/></Relationships>"#
+    );
+    let table = format!(
+        r#"<table xmlns="{ns}" ref="E6:G12" headerRowCount="1" totalsRowCount="1">
+    <autoFilter ref="E6:G11"><filterColumn colId="0"><customFilters and="1">
+    <customFilter operator="greaterThan" val="2"/><customFilter operator="lessThanOrEqual" val="8"/>
+    </customFilters></filterColumn></autoFilter><sortState ref="E7:G11"><sortCondition ref="F7:F11"/></sortState></table>"#
+    );
+    let parts = [
+        (BOOK, book),
+        (RELS, links),
+        (SHEET1, sheet),
+        ("xl/worksheets/_rels/sheet1.xml.rels", table_rels),
+        ("xl/tables/table7.xml", table),
+        (
+            "xl/chartsheets/sheet1.xml",
+            format!(r#"<chartsheet xmlns="{ns}"/>"#),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, xml)| (name.to_owned(), Some(xml.into_bytes())))
+    .collect();
+    wb.apply_part_delta(&parts, false).unwrap();
+    let view = wb.view_meta();
+    assert_eq!(
+        (view.total_tabs, view.sheets.len(), wb.next_sheet_id()),
+        (2, 1, 18)
+    );
+    assert_eq!(view.defined_names[0].local_sheet_id, Some(1));
+    assert!(view.defined_names[0].hidden);
+    assert_eq!(view.defined_names[0].formula, "Sheet1!$B$2");
+    assert_eq!(view.defined_names[1].formula, "1<2");
+    assert_eq!(view.defined_names[1].local_sheet_id, None);
+    let meta = &view.sheets[0];
+    assert_eq!(meta.workbook_tab_index, 1);
+    assert_eq!(
+        meta.tab_color,
+        Some(StyleColor::Theme {
+            theme: 3,
+            tint: Some(-0.25)
+        })
+    );
+    assert_eq!(
+        meta.freeze,
+        Some(FreezePane {
+            rows: 2,
+            cols: 1,
+            top_left: Some(c("B3"))
+        })
+    );
+    assert_eq!(meta.merges, [CellRange::parse("F2:G3").unwrap()]);
+    assert_eq!(meta.col_widths[&4], 14.25);
+    assert_eq!(meta.col_outline[&2], (1, false));
+    assert!(meta.hidden_cols.contains(&3));
+    assert_eq!(meta.row_heights[&1], 12.5);
+    assert_eq!(meta.row_outline[&1], (2, true));
+    let p = wb.sheet_protection("Sheet1").unwrap();
+    assert!(p.protected && p.objects && p.scenarios && p.format_rows && p.delete_columns);
+    assert!(!p.format_columns && !p.insert_columns);
+    assert_eq!(meta.auto_filters.len(), 2);
+    let f = &meta.auto_filters[0];
+    assert_eq!(f.owner, FilterOwner::Worksheet);
+    assert_eq!(
+        f.columns[0].rule,
+        FilterColumnRule::Values {
+            values: vec!["A&B".into()],
+            include_blank: true
+        }
+    );
+    let sort = f.sort_state.as_ref().unwrap();
+    assert!(sort.case_sensitive);
+    assert_eq!(
+        sort.keys,
+        [SortKey {
+            col_offset: 2,
+            descending: true
+        }]
+    );
+    let f = &meta.auto_filters[1];
+    assert_eq!(f.owner, FilterOwner::Table { rel_id: "t".into() });
+    assert_eq!((f.header_row_count, f.totals_row_count), (1, 1));
+    assert_eq!(
+        f.columns[0].rule,
+        FilterColumnRule::Custom {
+            and: true,
+            predicates: vec![
+                (FilterOp::GreaterThan, "2".into()),
+                (FilterOp::LessThanOrEqual, "8".into())
+            ]
+        }
+    );
+    assert_eq!(
+        f.sort_state.as_ref().unwrap().keys,
+        [SortKey {
+            col_offset: 1,
+            descending: false
+        }]
+    );
+}
+
+#[test]
+fn error_edits_survive_replay_and_unsupported_edits_are_atomic() {
+    let mut wb = XlsxWorkbook::create_blank().unwrap();
+    let opts = EditOptions::default();
+    let error = set("A1", EditValue::Error("#DIV/0!".into()));
+    let unsupported = XlsxEdit::Freeze(bitefoundry_xlsx::PaneEdit::Freeze {
+        sheet_id: 1,
+        rows: 1,
+        cols: 0,
+    });
+    let before = wb.source_bytes().to_vec();
+    assert!(matches!(
+        wb.apply_in_memory(
+            &[error.clone(), unsupported.clone()],
+            &CalcDiff::default(),
+            opts
+        ),
+        Err(XlsxError::UnsupportedStructuralOp(_))
+    ));
+    assert!(wb
+        .apply_edits_bytes(&[set("A1", EditValue::Error("bogus".into()))], opts)
+        .is_err());
+    assert_eq!(wb.source_bytes(), before);
+    #[cfg(feature = "calc")]
+    {
+        use bitefoundry_xlsx::calc::CalcSession;
+        let mut calc = CalcSession::open(&wb).unwrap();
+        assert!(matches!(
+            calc.apply_edits_and_evaluate(&wb, &[unsupported]),
+            Err(XlsxError::UnsupportedStructuralOp(_))
+        ));
+        let diff = calc
+            .apply_edits_and_evaluate(
+                &wb,
+                &[error.clone(), set("B1", EditValue::Formula("A1+1".into()))],
+            )
+            .unwrap();
+        assert!(diff
+            .updates
+            .iter()
+            .any(|u| u.coord == c("B1") && u.value == Some(CellValue::Error("#DIV/0!".into()))));
+    }
+    wb.apply_in_memory(&[error], &CalcDiff::default(), opts)
+        .unwrap();
+    let undo = wb
+        .apply_in_memory(&[set("A1", EditValue::Empty)], &CalcDiff::default(), opts)
+        .unwrap();
+    replay(&mut wb, undo.replay, opts);
+    assert_eq!(
+        wb.get_cell("Sheet1", c("A1")).unwrap().value,
+        CellValue::Error("#DIV/0!".into())
+    );
+    assert!(part(wb.source_bytes(), SHEET1).contains(r#"t="e"><v>#DIV/0!</v>"#));
 }

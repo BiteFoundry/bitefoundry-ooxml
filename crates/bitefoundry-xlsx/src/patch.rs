@@ -1,7 +1,10 @@
 //! Batch editing of existing SpreadsheetML parts using original byte offsets.
-use crate::reader::{self, ParsedSheet, RawCell};
+use crate::reader::{self, ParsedSheet, RawCell, MAIN, STRICT, XDA};
 use crate::types::*;
-use crate::xml_util::{escape_xstring, validate_xml10_str, xml_escape_text};
+use crate::xml_util::{
+    attr, attribute, elements, escape_xstring, prefix, splice, validate_xml10_str, xml_escape_text,
+    Element,
+};
 use crate::XlsxWorkbook;
 use bitefoundry_opc::{
     add_relationship, ensure_content_type_override, parse_relationships, rels_path_for,
@@ -9,8 +12,7 @@ use bitefoundry_opc::{
     OpcError, PackagePatch,
 };
 use quick_xml::events::Event;
-use quick_xml::name::{Namespace, ResolveResult};
-use quick_xml::{NsReader, Reader};
+use quick_xml::Reader;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::Path;
@@ -18,16 +20,33 @@ use std::path::Path;
 const CONTENT_TYPES: &str = "[Content_Types].xml";
 const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const STRICT_REL: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships";
-const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-const STRICT: &str = "http://purl.oclc.org/ooxml/spreadsheetml/main";
-const XDA: &str = "http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray";
 
-/// Replay both inverse fields together with apply_in_memory to undo (or redo).
+/// Replay cell edits with their cache diff, or restore complete changed parts.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum BatchReplay {
+    Edits {
+        inverse_edits: Vec<XlsxEdit>,
+        inverse_calc_diff: CalcDiff,
+    },
+    PartDelta {
+        before: BTreeMap<String, Option<Vec<u8>>>,
+        after: BTreeMap<String, Option<Vec<u8>>>,
+        stripped_signatures: bool,
+    },
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppliedBatch {
     pub outcome: EditOutcome,
-    pub inverse_edits: Vec<XlsxEdit>,
-    pub inverse_calc_diff: CalcDiff,
+    pub replay: BatchReplay,
+}
+
+struct CellBatch {
+    outcome: EditOutcome,
+    inverse_edits: Vec<XlsxEdit>,
+    inverse_calc_diff: CalcDiff,
 }
 
 #[derive(Default)]
@@ -57,15 +76,16 @@ fn contains(r: CellRange, c: CellCoord) -> bool {
     (r.start.row..=r.end.row).contains(&c.row) && (r.start.col..=r.end.col).contains(&c.col)
 }
 
-fn target(edit: &XlsxEdit) -> (u32, CellRange) {
-    match edit {
+fn target(edit: &XlsxEdit) -> Result<(u32, CellRange), XlsxError> {
+    Ok(match edit {
         XlsxEdit::Set {
             sheet_id, coord, ..
         } => (*sheet_id, CellRange::single(*coord)),
         XlsxEdit::Clear {
             sheet_id, range, ..
         } => (*sheet_id, *range),
-    }
+        _ => return Err(crate::struct_edit::unsupported()),
+    })
 }
 
 fn changes_contents(edit: &XlsxEdit) -> bool {
@@ -148,7 +168,7 @@ impl XlsxWorkbook {
         }
         let mut plan = Plan::new();
         for (i, edit) in edits.iter().enumerate() {
-            let (id, range) = target(edit);
+            let (id, range) = target(edit)?;
             let result = (|| {
                 let data = self.check_target(id, range, opts)?;
                 let writes = plan.entry(id).or_default();
@@ -162,6 +182,9 @@ impl XlsxWorkbook {
                             EditValue::Number(n) => CellValue::Number(*n),
                             EditValue::Text(s) => CellValue::Text(s.clone()),
                             EditValue::Bool(b) => CellValue::Bool(*b),
+                            EditValue::Error(s) => {
+                                CellValue::Error(crate::xml_util::error_literal(s, *coord)?.into())
+                            }
                             EditValue::Empty => CellValue::Empty,
                             EditValue::Formula(s) => {
                                 validate_xml10_str(&coord.to_a1(), s)?;
@@ -193,6 +216,7 @@ impl XlsxWorkbook {
                             }
                         }
                     }
+                    _ => return Err(crate::struct_edit::unsupported()),
                 }
                 Ok::<_, XlsxError>(())
             })();
@@ -203,7 +227,7 @@ impl XlsxWorkbook {
             for c in &self.parsed[&sheet.part_path].cells {
                 if let Some(FormulaKind::ArrayCse { ref_range: Some(r) }) = c.formula_kind {
                     if let Some(i) = partial_array(edits, id, r) {
-                        let range = target(&edits[i]).1;
+                        let range = target(&edits[i])?.1;
                         let err = XlsxError::ArrayFormulaOverlap {
                             sheet: sheet.name.clone(),
                             coord: address(range),
@@ -440,10 +464,39 @@ impl XlsxWorkbook {
     ) -> Result<AppliedBatch, XlsxError> {
         let plan = self.plan(edits, opts, true)?;
         let (patch, batch) = self.build(plan, diff, opts, true)?;
-        if patch != PackagePatch::default() {
-            *self = Self::from_bytes(self.bytes(&patch)?, OpcConfig::default())?;
-        }
+        self.apply_patch(&patch)?;
         Ok(batch)
+    }
+
+    /// Restore a history snapshot against the current package, reloading atomically.
+    pub fn apply_part_delta(
+        &mut self,
+        parts: &BTreeMap<String, Option<Vec<u8>>>,
+        strip_signatures: bool,
+    ) -> Result<(), XlsxError> {
+        let mut patch = PackagePatch::default();
+        for (name, bytes) in parts {
+            match (self.package.has_part(name), bytes) {
+                (true, None) => patch.remove(name),
+                (false, Some(data)) => patch.add(name, data.clone()),
+                (true, Some(data)) if self.package.read_part(name)? != *data => {
+                    patch.replace(name, data.clone())
+                }
+                _ => continue,
+            };
+        }
+        if strip_signatures && self.info.digitally_signed {
+            patch.strip_signatures();
+        }
+        self.apply_patch(&patch)
+    }
+
+    fn apply_patch(&mut self, patch: &PackagePatch) -> Result<(), XlsxError> {
+        if patch != &PackagePatch::default() {
+            let bytes = self.package.save_patched_to_bytes(patch)?;
+            *self = Self::from_bytes(bytes, OpcConfig::default())?;
+        }
+        Ok(())
     }
 
     /// Serializes the current package without changing the working copy.
@@ -481,7 +534,7 @@ impl XlsxWorkbook {
         } else {
             (false, 0, None)
         };
-        let mut batch = AppliedBatch {
+        let mut batch = CellBatch {
             outcome: EditOutcome {
                 edited: Vec::new(),
                 recalculated: Vec::new(),
@@ -608,7 +661,12 @@ impl XlsxWorkbook {
                 }
             }
         }
-        Ok((patch, batch))
+        let replay = BatchReplay::Edits {
+            inverse_edits: batch.inverse_edits,
+            inverse_calc_diff: batch.inverse_calc_diff,
+        };
+        let outcome = batch.outcome;
+        Ok((patch, AppliedBatch { outcome, replay }))
     }
 
     fn related_parts(
@@ -779,7 +837,7 @@ fn partial_array(edits: &[XlsxEdit], id: u32, array: CellRange) -> Option<usize>
     let mut uncovered = vec![array];
     let mut first = None;
     for (i, e) in edits.iter().enumerate() {
-        let (sheet, r) = target(e);
+        let (sheet, r) = target(e).ok()?;
         if sheet != id || !changes_contents(e) {
             continue;
         }
@@ -908,7 +966,7 @@ impl Attributes {
     }
 }
 
-impl AppliedBatch {
+impl CellBatch {
     fn capture(
         &mut self,
         xml: &str,
@@ -976,7 +1034,8 @@ impl AppliedBatch {
             EditValue::Formula(f)
         } else {
             match before {
-                CellValue::Empty | CellValue::Error(_) => EditValue::Empty,
+                CellValue::Empty => EditValue::Empty,
+                CellValue::Error(s) => EditValue::Error(s.clone()),
                 CellValue::Text(s) => EditValue::Text(s.clone()),
                 CellValue::Bool(b) => EditValue::Bool(*b),
                 CellValue::Number(n) => EditValue::Number(*n),
@@ -989,60 +1048,6 @@ impl AppliedBatch {
         });
         self.inverse_calc_diff.updates.push(update);
     }
-}
-
-// Use the parser's borrowed slices to change only the attribute value, retaining original
-// quoting, namespace declarations and whitespace on all other attributes.
-fn attr_span(tag: &str, key: &str) -> Option<(usize, Range<usize>)> {
-    let mut rd = Reader::from_str(tag);
-    let (Event::Start(e) | Event::Empty(e)) = rd.read_event().ok()? else {
-        return None;
-    };
-    let a = e.try_get_attribute(key).ok()??;
-    let start = a.key.0.as_ptr() as usize - e.as_ptr() as usize + 1;
-    let value = a.value.as_ptr() as usize - e.as_ptr() as usize + 1;
-    Some((start, value..value + a.value.len()))
-}
-
-fn attr<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
-    attr_span(tag, key).map(|(_, r)| &tag[r])
-}
-
-fn attribute(tag: &str, key: &str, value: Option<&str>) -> String {
-    let mut out = tag.to_owned();
-    match (attr_span(tag, key), value) {
-        (Some((_, r)), Some(s)) => out.replace_range(r, s),
-        (Some((k, r)), None) => out.replace_range(tag[..k].trim_end().len()..r.end + 1, ""),
-        (None, Some(s)) => {
-            let i = tag.len() - if tag.ends_with("/>") { 2 } else { 1 };
-            out.insert_str(i, &format!(r#" {key}="{s}""#));
-        }
-        _ => {}
-    }
-    out
-}
-
-fn prefix(xml: &str) -> &str {
-    let name = xml[1..]
-        .split([' ', '\t', '\r', '\n', '/', '>'])
-        .next()
-        .unwrap();
-    &name[..name.find(':').map_or(0, |i| i + 1)]
-}
-
-type Splices = Vec<(Range<usize>, String)>;
-
-fn splice(xml: &str, mut changes: Splices) -> String {
-    changes.sort_by_key(|(span, _)| (span.start, span.end));
-    let mut out = String::with_capacity(xml.len());
-    let mut pos = 0;
-    for (span, s) in changes {
-        out.push_str(&xml[pos..span.start]);
-        out.push_str(&s);
-        pos = span.end;
-    }
-    out.push_str(&xml[pos..]);
-    out
 }
 
 fn write_cell(
@@ -1322,74 +1327,6 @@ fn write_sheet(
     let sheet = merge_children(&xml[span.clone()], "sheetData", None, &existing, rows)?;
     changes.push((span, sheet));
     Ok(splice(xml, changes))
-}
-
-// Only small auxiliary XML parts need a fresh namespace-aware scan.
-struct Element {
-    name: String,
-    depth: usize,
-    start: usize,
-    body: usize,
-    close: usize,
-    end: usize,
-}
-
-impl Element {
-    fn open<'a>(&self, xml: &'a str) -> &'a str {
-        &xml[self.start..self.body]
-    }
-    fn children<'a>(&'a self, nodes: &'a [Self], name: &'a str) -> impl Iterator<Item = &'a Self> {
-        nodes.iter().filter(move |n| {
-            n.depth == self.depth + 1
-                && n.start >= self.body
-                && n.end <= self.close
-                && n.name == name
-        })
-    }
-}
-
-fn elements(xml: &str) -> Result<Vec<Element>, XlsxError> {
-    let (_, offset) = bitefoundry_opc::strip_utf8_bom(xml.as_bytes());
-    let mut rd = NsReader::from_str(&xml[offset..]);
-    rd.config_mut().expand_empty_elements = true;
-    let mut nodes = Vec::new();
-    let mut stack = Vec::new();
-    loop {
-        let start = offset + rd.buffer_position() as usize;
-        let event = rd
-            .read_event()
-            .map_err(|e| reader::xml_err("spreadsheet", e))?;
-        let end = offset + rd.buffer_position() as usize;
-        match event {
-            Event::Start(e) => {
-                let (ns, local) = rd.resolver().resolve_element(e.name());
-                let name = match ns {
-                    ResolveResult::Bound(Namespace(MAIN | STRICT | XDA)) => local.as_ref(),
-                    _ => "?",
-                };
-                nodes.push(Element {
-                    name: name.to_owned(),
-                    depth: stack.len(),
-                    start,
-                    body: end,
-                    close: end,
-                    end,
-                });
-                // A shared string edit touches only the root count, regardless of table size.
-                if stack.is_empty() && name == "sst" {
-                    return Ok(nodes);
-                }
-                stack.push(nodes.len() - 1);
-            }
-            Event::End(_) => {
-                let i = stack.pop().unwrap();
-                nodes[i].close = start;
-                nodes[i].end = end;
-            }
-            Event::Eof => return Ok(nodes),
-            _ => {}
-        }
-    }
 }
 
 fn defer(xml: &str) -> Result<String, XlsxError> {
