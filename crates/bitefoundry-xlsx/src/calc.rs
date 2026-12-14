@@ -1,87 +1,708 @@
 use crate::reader;
-use crate::types::{CellCoord, CellValue, EditValue, XlsxError};
+use crate::types::{
+    CalcCellUpdate, CalcDiff, CellCoord, CellRange, CellValue, ClearKind, EditValue, FormulaKind,
+    FormulaWriteMode, XlsxEdit, XlsxError,
+};
 use crate::XlsxWorkbook;
-use ironcalc_base::expressions::token::Error as CalcError;
-use ironcalc_base::types::{Cell, FormulaValue};
+use ironcalc_base::expressions::{
+    parser::{
+        new_parser_english,
+        stringify::{to_excel_array_formula_string, to_excel_string},
+        CompletionContext, Node,
+    },
+    token::{get_error_by_english_name, Error as CalcError},
+    types::{Area, CellReferenceRC},
+};
+use ironcalc_base::language::get_default_language;
+use ironcalc_base::types::{ArrayKind, Cell, FormulaValue, SpillValue, Worksheet};
 use ironcalc_base::Model;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+type Key = (u32, CellCoord);
+
+/// A live calculation model. Pass the original workbook and successive edit batches.
+pub struct CalcSession {
+    model: Model<'static>,
+    sheet_id_to_index: BTreeMap<u32, u32>,
+    index_to_sheet_id: Vec<u32>,
+    spills: BTreeMap<Key, CellRange>,
+    // Compare with XML on the first pass and the last successful evaluation thereafter.
+    cached: BTreeMap<Key, (CellValue, Option<CellCoord>)>,
+}
+
+impl CalcSession {
+    pub fn open(wb: &XlsxWorkbook) -> Result<Self, XlsxError> {
+        if wb.info().date1904 {
+            return Err(XlsxError::Date1904RecalcUnsupported);
+        }
+        let imported = if wb.has_importer_incompatible_layout() {
+            None
+        } else {
+            ironcalc::import::load_from_xlsx_bytes(wb.source_bytes(), "workbook", "en", "UTC").ok()
+        };
+        let model = match imported {
+            Some(book) => Model::from_workbook(book, "en").map_err(engine_error)?,
+            None => from_reader(wb)?,
+        };
+        if model.workbook.get_worksheet_names() != wb.sheet_names() {
+            return Err(reader::xml_err(
+                &wb.workbook_part,
+                "IronCalc worksheet order mismatch",
+            ));
+        }
+        let mut session = Self {
+            model,
+            sheet_id_to_index: BTreeMap::new(),
+            index_to_sheet_id: Vec::new(),
+            spills: BTreeMap::new(),
+            cached: BTreeMap::new(),
+        };
+        for (idx, info) in wb.info().sheets.iter().enumerate() {
+            let id = info.sheet_id;
+            if session.sheet_id_to_index.insert(id, idx as u32).is_some() {
+                return Err(reader::xml_err(
+                    &wb.workbook_part,
+                    format!("duplicate sheetId {id}"),
+                ));
+            }
+            session.index_to_sheet_id.push(id);
+            let ws = &session.model.workbook.worksheets[idx];
+            for raw in &wb.parsed[&info.part_path].cells {
+                let key = (id, raw.coord);
+                let (row, col) = position(raw.coord);
+                let owner = match ws.cell(row, col).as_deref() {
+                    Some(Cell::ArrayFormula {
+                        r,
+                        kind: ArrayKind::Dynamic,
+                        ..
+                    }) => {
+                        session.spills.insert(key, rectangle(raw.coord, *r));
+                        None
+                    }
+                    Some(Cell::SpillCell { a, .. }) => Some(from_position(*a)),
+                    Some(Cell::CellFormula { .. } | Cell::ArrayFormula { .. }) => None,
+                    _ => continue,
+                };
+                let value = reader::cell_value(wb, &info.part_path, raw)?;
+                session.cached.insert(key, (value, owner));
+            }
+        }
+        Ok(session)
+    }
+
+    fn index(&self, id: u32) -> Result<u32, XlsxError> {
+        self.sheet_id_to_index
+            .get(&id)
+            .copied()
+            .ok_or_else(|| XlsxError::SheetNotFound(id.to_string()))
+    }
+
+    /// Evaluate once after applying the edits in order. Reopen after a failed batch.
+    pub fn apply_edits_and_evaluate(
+        &mut self,
+        wb: &XlsxWorkbook,
+        edits: &[XlsxEdit],
+    ) -> Result<CalcDiff, XlsxError> {
+        let mut formulas = BTreeSet::new();
+        let mut changed = false;
+        for edit in edits {
+            match edit {
+                XlsxEdit::Clear {
+                    kind: ClearKind::Formats,
+                    ..
+                } => continue,
+                XlsxEdit::Clear {
+                    sheet_id, range, ..
+                } => {
+                    let index = self.index(*sheet_id)?;
+                    let ws = &mut self.model.workbook.worksheets[index as usize];
+                    clear_sparse(wb, ws, *range)?;
+                }
+                XlsxEdit::Set {
+                    sheet_id,
+                    coord,
+                    value,
+                } => {
+                    let index = self.index(*sheet_id)?;
+                    validate(*coord)?;
+                    if matches!(value, EditValue::Number(n) if !n.is_finite()) {
+                        return Err(XlsxError::NonFiniteNumber {
+                            address: coord.to_a1(),
+                        });
+                    }
+                    let (row, col) = position(*coord);
+                    release_array(&mut self.model.workbook.worksheets[index as usize], *coord)?;
+                    match value {
+                        EditValue::Number(n) => {
+                            self.model.update_cell_with_number(index, row, col, *n)
+                        }
+                        EditValue::Text(s) => self.model.update_cell_with_text(index, row, col, s),
+                        EditValue::Bool(b) => self.model.update_cell_with_bool(index, row, col, *b),
+                        EditValue::Formula(f) => {
+                            formulas.insert((*sheet_id, *coord));
+                            self.model
+                                .update_cell_with_formula(index, row, col, with_equals(f))
+                        }
+                        EditValue::Empty => self.model.range_clear_contents(&Area {
+                            sheet: index,
+                            row,
+                            column: col,
+                            width: 1,
+                            height: 1,
+                        }),
+                    }
+                    .map_err(engine_error)?;
+                }
+            }
+            changed = true;
+        }
+        if !changed {
+            return Ok(CalcDiff::default());
+        }
+        self.model.evaluate();
+        self.diff(wb, &formulas)
+    }
+
+    fn diff(&mut self, wb: &XlsxWorkbook, formulas: &BTreeSet<Key>) -> Result<CalcDiff, XlsxError> {
+        let mut diff = CalcDiff::default();
+        let mut spills = BTreeMap::new();
+        let mut cached = BTreeMap::new();
+        for (idx, ws) in self.model.workbook.worksheets.iter().enumerate() {
+            let sheet_id = self.index_to_sheet_id[idx];
+            for (row, column, cell) in ws.sheet_data.cells() {
+                let coord = from_position((row, column));
+                let key = (sheet_id, coord);
+                let fail = |detail| XlsxError::UncomputableFormula {
+                    sheet: ws.name.clone(),
+                    coord: coord.to_a1(),
+                    detail,
+                };
+                let (value, owner_anchor, array_range, dynamic_array) = match &*cell {
+                    Cell::CellFormula { v, .. } => {
+                        (excel_value(wb, v).map_err(fail)?, None, None, false)
+                    }
+                    Cell::ArrayFormula { r, v, kind, .. } => {
+                        let range = rectangle(coord, *r);
+                        let dynamic = *kind == ArrayKind::Dynamic;
+                        if dynamic {
+                            spills.insert(key, range);
+                        }
+                        (
+                            excel_value(wb, v).map_err(fail)?,
+                            None,
+                            Some(range),
+                            dynamic,
+                        )
+                    }
+                    Cell::SpillCell { a, v, .. } => {
+                        let anchor = from_position(*a);
+                        let dynamic = spills.contains_key(&(sheet_id, anchor));
+                        (spill_value(v).map_err(fail)?, Some(anchor), None, dynamic)
+                    }
+                    _ => continue,
+                };
+                let write = formulas.contains(&key) && owner_anchor.is_none();
+                let resized = owner_anchor.is_none() && self.spills.get(&key) != spills.get(&key);
+                let entry = (value, owner_anchor);
+                if write || resized || self.cached.get(&key) != Some(&entry) {
+                    let formula_write = if write {
+                        let f = cell.get_formula().expect("formula anchor");
+                        let node = &self.model.parsed_formulas[idx][f as usize].0;
+                        FormulaWriteMode::WriteNormalized(serialize(
+                            node,
+                            ws,
+                            coord,
+                            array_range.is_some(),
+                        ))
+                    } else {
+                        FormulaWriteMode::PreserveExisting
+                    };
+                    diff.updates.push(CalcCellUpdate {
+                        sheet_id,
+                        coord,
+                        value: Some(entry.0.clone()),
+                        owner_anchor,
+                        array_range,
+                        dynamic_array,
+                        formula_write,
+                    });
+                }
+                cached.insert(key, entry);
+            }
+        }
+        // Only visit materialized followers. An edit may have replaced one with an obstacle.
+        for (&key @ (id, at), (_, owner)) in &self.cached {
+            let Some(anchor) = owner else { continue };
+            if spills.get(&(id, *anchor)).is_some_and(|r| contains(*r, at)) {
+                continue;
+            }
+            let ws = &self.model.workbook.worksheets[self.sheet_id_to_index[&id] as usize];
+            let (row, col) = position(at);
+            if matches!(
+                ws.cell(row, col).as_deref(),
+                None | Some(Cell::EmptyCell { .. })
+            ) {
+                diff.cleared_spills.push(key);
+            }
+        }
+        self.spills = spills;
+        self.cached = cached;
+        Ok(diff)
+    }
+
+    pub fn formula_completion(
+        &mut self,
+        sheet_id: u32,
+        row: u32,
+        col: u32,
+        draft: &str,
+        cursor_chars: usize,
+    ) -> Result<CompletionContext, XlsxError> {
+        let index = self.index(sheet_id)?;
+        validate(CellCoord { row, col })?;
+        let body = draft.strip_prefix('=').unwrap_or(draft);
+        let offset = draft.len() - body.len();
+        let mut context = self
+            .model
+            .formula_completion(
+                index,
+                row as i32,
+                col as i32,
+                body,
+                cursor_chars.saturating_sub(offset),
+            )
+            .map_err(engine_error)?;
+        context.replace_from += offset;
+        Ok(context)
+    }
+
+    pub fn cycle_reference(
+        &self,
+        draft: &str,
+        start_chars: usize,
+        end_chars: usize,
+    ) -> Result<(String, usize, usize), XlsxError> {
+        let (value, start, end) = self
+            .model
+            .cycle_reference(draft, start_chars, end_chars)
+            .map_err(engine_error)?;
+        if value == draft || start < 0 || end < 0 {
+            return Ok((draft.into(), start_chars, end_chars));
+        }
+        Ok((value, start as usize, end as usize))
+    }
+
+    pub fn extend_to(
+        &self,
+        sheet_id: u32,
+        from: CellCoord,
+        to: CellCoord,
+    ) -> Result<String, XlsxError> {
+        validate(from)?;
+        validate(to)?;
+        self.model
+            .extend_to(
+                self.index(sheet_id)?,
+                from.row as i32,
+                from.col as i32,
+                to.row as i32,
+                to.col as i32,
+            )
+            .map_err(engine_error)
+    }
+
+    pub fn canonicalize_formula(
+        &mut self,
+        sheet_id: u32,
+        coord: CellCoord,
+        formula: &str,
+        is_array: bool,
+    ) -> Result<String, XlsxError> {
+        validate(coord)?;
+        let book = &self.model.workbook;
+        let ws = &book.worksheets[self.index(sheet_id)? as usize];
+        let mut parser = new_parser_english(
+            book.get_worksheet_names(),
+            book.get_defined_names_with_scope(),
+            book.tables.clone(),
+        );
+        let node = parser.parse(
+            formula.strip_prefix('=').unwrap_or(formula),
+            &context(ws, coord),
+        );
+        if let Node::ParseErrorKind {
+            message, formula, ..
+        } = node
+        {
+            if formula == "#GETTING_DATA" {
+                return Ok(formula);
+            }
+            return Err(XlsxError::UncomputableFormula {
+                sheet: ws.name.clone(),
+                coord: coord.to_a1(),
+                detail: message,
+            });
+        }
+        Ok(serialize(&node, ws, coord, is_array))
+    }
+}
+
+fn context(ws: &Worksheet, coord: CellCoord) -> CellReferenceRC {
+    CellReferenceRC {
+        sheet: ws.name.clone(),
+        row: coord.row as i32,
+        column: coord.col as i32,
+    }
+}
+
+fn serialize(node: &Node, ws: &Worksheet, coord: CellCoord, array: bool) -> String {
+    let origin = context(ws, coord);
+    if array {
+        to_excel_array_formula_string(node, &origin)
+    } else {
+        to_excel_string(node, &origin)
+    }
+}
+
+pub fn lookup_builtin_function(name: &str) -> Option<String> {
+    let language = get_default_language();
+    language
+        .functions
+        .lookup(&name.to_ascii_uppercase())
+        .map(|f| f.to_localized_name(language))
+}
+
+fn engine_error(message: String) -> XlsxError {
+    reader::xml_err("IronCalc", message)
+}
+
+fn validate(at: CellCoord) -> Result<(), XlsxError> {
+    if !at.is_valid() {
+        return Err(XlsxError::InvalidAddress(at.to_a1()));
+    }
+    Ok(())
+}
+
+fn position(at: CellCoord) -> (i32, i32) {
+    (at.row as i32, at.col as i32)
+}
+
+fn from_position((row, col): (i32, i32)) -> CellCoord {
+    CellCoord {
+        row: row as u32,
+        col: col as u32,
+    }
+}
+
+fn rectangle(start: CellCoord, (w, h): (i32, i32)) -> CellRange {
+    CellRange::new(
+        start,
+        CellCoord {
+            row: start.row + h as u32 - 1,
+            col: start.col + w as u32 - 1,
+        },
+    )
+}
+
+fn contains(range: CellRange, at: CellCoord) -> bool {
+    (range.start.row..=range.end.row).contains(&at.row)
+        && (range.start.col..=range.end.col).contains(&at.col)
+}
+
+fn with_equals(f: &str) -> String {
+    format!("={}", f.strip_prefix('=').unwrap_or(f))
+}
+
+fn overlap(ws: &Worksheet, at: CellCoord, array: CellRange) -> XlsxError {
+    XlsxError::ArrayFormulaOverlap {
+        sheet: ws.name.clone(),
+        coord: at.to_a1(),
+        range: format!("{}:{}", array.start, array.end),
+    }
+}
+
+fn release_array(ws: &mut Worksheet, at: CellCoord) -> Result<(), XlsxError> {
+    let (row, col) = position(at);
+    match ws.cell(row, col).as_deref() {
+        Some(Cell::SpillCell { a, .. }) => {
+            if let Some(Cell::ArrayFormula {
+                kind: ArrayKind::Cse,
+                r,
+                ..
+            }) = ws.cell(a.0, a.1).as_deref()
+            {
+                return Err(overlap(ws, at, rectangle(from_position(*a), *r)));
+            }
+        }
+        Some(Cell::ArrayFormula { r, .. }) if *r != (1, 1) => {
+            // A previous edit in this batch may already have replaced a follower.
+            let owned: Vec<_> = ws
+                .sheet_data
+                .cells()
+                .filter_map(|(r, c, cell)| {
+                    matches!(&*cell, Cell::SpillCell { a, .. } if *a == (row, col))
+                        .then_some((r, c))
+                })
+                .collect();
+            for (r, c) in owned {
+                ws.cell_clear_contents(r, c).map_err(engine_error)?;
+            }
+            ws.cell_clear_contents(row, col).map_err(engine_error)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn clear_sparse(wb: &XlsxWorkbook, ws: &mut Worksheet, range: CellRange) -> Result<(), XlsxError> {
+    if !range.is_valid() {
+        return Err(XlsxError::InvalidAddress(format!(
+            "{}:{}",
+            range.start, range.end
+        )));
+    }
+    let grid = wb.read_sheet_internal(&ws.name)?;
+    let mut targets: BTreeSet<_> = grid
+        .cells
+        .values()
+        .map(|c| c.coord)
+        .filter(|&at| contains(range, at))
+        .collect();
+    for (row, column, cell) in ws.sheet_data.cells() {
+        let at = from_position((row, column));
+        match &*cell {
+            Cell::ArrayFormula {
+                kind: ArrayKind::Cse,
+                r,
+                ..
+            } => {
+                let array = rectangle(at, *r);
+                let first = CellCoord {
+                    row: range.start.row.max(at.row),
+                    col: range.start.col.max(at.col),
+                };
+                if contains(range, first)
+                    && contains(array, first)
+                    && !(contains(range, at) && contains(range, array.end))
+                {
+                    return Err(overlap(ws, first, array));
+                }
+            }
+            Cell::SpillCell { a, .. } if contains(range, from_position(*a)) => {
+                targets.insert(at);
+            }
+            Cell::EmptyCell { .. } => continue,
+            _ => {}
+        }
+        if contains(range, at) {
+            targets.insert(at);
+        }
+    }
+    for at in targets {
+        let (row, col) = position(at);
+        ws.cell_clear_contents(row, col).map_err(engine_error)?;
+    }
+    Ok(())
+}
+
+fn from_reader(wb: &XlsxWorkbook) -> Result<Model<'static>, XlsxError> {
+    let mut model = Model::new_empty("workbook", "en", "UTC", "en").map_err(engine_error)?;
+    // Create every tab before parsing any cross-sheet references.
+    for (index, sheet) in wb.info().sheets.iter().enumerate() {
+        if index == 0 {
+            model.rename_sheet_by_index(0, &sheet.name)
+        } else {
+            model.add_sheet(&sheet.name)
+        }
+        .map_err(engine_error)?;
+    }
+    for (index, sheet) in wb.info().sheets.iter().enumerate() {
+        let idx = index as u32;
+        let grid = wb.read_sheet_internal(&sheet.name)?;
+        for c in grid.cells.values() {
+            let (row, col) = position(c.coord);
+            if c.formula.is_some() {
+                continue;
+            }
+            match &c.value {
+                CellValue::Empty => continue,
+                CellValue::Bool(b) => model.update_cell_with_bool(idx, row, col, *b),
+                CellValue::Number(n) => model.update_cell_with_number(idx, row, col, *n),
+                CellValue::Text(s) => model.update_cell_with_text(idx, row, col, s),
+                CellValue::Error(e) => model.workbook.worksheets[index].set_cell_with_error(
+                    row,
+                    col,
+                    get_error_by_english_name(e).unwrap_or(CalcError::ERROR),
+                    0,
+                ),
+            }
+            .map_err(engine_error)?;
+        }
+        for raw in &wb.parsed[&sheet.part_path].cells {
+            let at = raw.coord;
+            let Some(f) = &grid.cells[&(at.row, at.col)].formula else {
+                continue;
+            };
+            let (row, col) = position(at);
+            let formula = with_equals(f);
+            let range = match raw.formula_kind {
+                Some(
+                    FormulaKind::ArrayCse { ref_range }
+                    | FormulaKind::DynamicArray { ref_range, .. },
+                ) => ref_range.unwrap_or(CellRange::single(at)),
+                _ => CellRange::single(at),
+            };
+            if range.start != at {
+                return Err(reader::xml_err(
+                    &sheet.part_path,
+                    format!("{at}: array starts at {}", range.start),
+                ));
+            }
+            let (width, height) = dimensions(range);
+            if matches!(raw.formula_kind, Some(FormulaKind::ArrayCse { .. })) {
+                model
+                    .set_user_array_formula(idx, row, col, width, height, &formula)
+                    .map_err(engine_error)?;
+                continue;
+            }
+            model
+                .update_cell_with_formula(idx, row, col, formula)
+                .map_err(engine_error)?;
+            if matches!(raw.formula_kind, Some(FormulaKind::DynamicArray { .. })) {
+                let ws = &mut model.workbook.worksheets[index];
+                let f = ws
+                    .cell(row, col)
+                    .and_then(|c| c.get_formula())
+                    .expect("just set formula");
+                ws.set_cell_with_dynamic_formula(row, col, f, 0, width, height)
+                    .map_err(engine_error)?;
+                // Cached followers belong to this anchor. Treating them as constants blocks the spill.
+                for (_, c) in grid
+                    .cells
+                    .range((at.row, at.col)..=(range.end.row, range.end.col))
+                {
+                    if c.coord != at && contains(range, c.coord) {
+                        let (r, c) = position(c.coord);
+                        ws.sheet_data.set_cell(
+                            r,
+                            c,
+                            Cell::SpillCell {
+                                s: 0,
+                                a: (row, col),
+                                v: SpillValue::Number(0.0),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(model)
+}
+
+fn dimensions(range: CellRange) -> (i32, i32) {
+    (
+        (range.end.col - range.start.col + 1) as i32,
+        (range.end.row - range.start.row + 1) as i32,
+    )
+}
+
+pub(crate) fn evaluate_batch(wb: &XlsxWorkbook, edits: &[XlsxEdit]) -> Result<CalcDiff, XlsxError> {
+    if edits.iter().all(|e| {
+        matches!(
+            e,
+            XlsxEdit::Clear {
+                kind: ClearKind::Formats,
+                ..
+            }
+        )
+    }) || (wb.info().date1904
+        && wb.info().sheets.iter().all(|s| s.formula_count == 0)
+        && !edits.iter().any(|e| {
+            matches!(
+                e,
+                XlsxEdit::Set {
+                    value: EditValue::Formula(_),
+                    ..
+                }
+            )
+        }))
+    {
+        return Ok(CalcDiff::default());
+    }
+    CalcSession::open(wb)?.apply_edits_and_evaluate(wb, edits)
+}
 
 /// Recalculated formula cell values keyed by `(sheet_part_path, coord)`.
 pub(crate) type RecalcMap = BTreeMap<(String, CellCoord), CellValue>;
 
-/// Applies the edit in IronCalc, evaluates, and returns every formula cell whose result differs
-/// from the value cached in the sheet XML.
 pub(crate) fn recalculate_after_edit(
     wb: &XlsxWorkbook,
     sheet: &str,
     coord: CellCoord,
     value: &EditValue,
 ) -> Result<RecalcMap, XlsxError> {
-    // IronCalc only knows the 1900 date system: date results would be 1462 days off.
-    if wb.info.date1904 {
-        return Err(XlsxError::Date1904RecalcUnsupported);
-    }
-    let engine_err = |e: String| reader::xml_err(&wb.workbook_part, format!("IronCalc: {e}"));
-    let src = wb.package.source_bytes();
-    let workbook = ironcalc::import::load_from_xlsx_bytes(src, "workbook", "en", "UTC")
-        .map_err(|e| engine_err(e.to_string()))?;
-    let mut model = Model::from_workbook(workbook, "en").map_err(engine_err)?;
-    let worksheets = &model.workbook.worksheets;
-    let index = worksheets.iter().position(|w| w.name == sheet);
-    let index = index.ok_or_else(|| XlsxError::SheetNotFound(sheet.to_string()))? as u32;
-    let (row, col) = (coord.row as i32, coord.col as i32);
-    match value {
-        EditValue::Number(n) => model.update_cell_with_number(index, row, col, *n),
-        EditValue::Text(s) => model.update_cell_with_text(index, row, col, s),
-        EditValue::Bool(b) => model.update_cell_with_bool(index, row, col, *b),
-        EditValue::Empty => model.workbook.worksheets[index as usize].cell_clear_contents(row, col),
-        EditValue::Formula(_) => {
-            return Err(XlsxError::UncomputableFormula {
-                sheet: sheet.into(),
-                coord: coord.to_a1(),
-                detail: "set_cell accepts scalar values only".into(),
-            })
-        }
-    }
-    .map_err(engine_err)?;
-    model.evaluate();
-
+    let (info, _) = reader::sheet_cells(wb, sheet)?;
+    let edit = XlsxEdit::Set {
+        sheet_id: info.sheet_id,
+        coord,
+        value: value.clone(),
+    };
+    let diff = evaluate_batch(wb, &[edit])?;
     let mut changed = RecalcMap::new();
-    for info in &wb.info.sheets {
-        let ws = model
-            .workbook
-            .worksheets
-            .iter()
-            .find(|w| w.name == info.name);
-        let ws = ws.ok_or_else(|| XlsxError::SheetNotFound(info.name.clone()))?;
-        let cells = &wb.parsed[&info.part_path].cells;
-        for c in cells.iter().filter(|c| c.formula.is_some()) {
-            // The internal cell, not `get_cell_value`, which turns errors into text.
-            let Some(cell) = ws.cell(c.coord.row as i32, c.coord.col as i32) else {
-                continue;
-            };
-            let (Cell::CellFormula { v, .. } | Cell::ArrayFormula { v, .. }) = &*cell else {
-                continue; // the edited cell, whose formula the new value replaced
-            };
-            let new = excel_value(v).map_err(|detail| XlsxError::UncomputableFormula {
-                sheet: info.name.clone(),
-                coord: c.coord.to_a1(),
-                detail,
-            })?;
-            if reader::cell_value(wb, &info.part_path, c)? != new {
-                changed.insert((info.part_path.clone(), c.coord), new);
-            }
+    for update in diff.updates {
+        if let (Some(value), None) = (update.value, update.owner_anchor) {
+            let sheet = wb
+                .info()
+                .sheets
+                .iter()
+                .find(|s| s.sheet_id == update.sheet_id)
+                .expect("session sheet");
+            changed.insert((sheet.part_path.clone(), update.coord), value);
         }
     }
     Ok(changed)
 }
 
+fn spill_value(v: &SpillValue) -> Result<CellValue, String> {
+    Ok(match v {
+        SpillValue::Number(n) => CellValue::Number(*n),
+        SpillValue::Text(s) => CellValue::Text(s.clone()),
+        SpillValue::Boolean(b) => CellValue::Bool(*b),
+        SpillValue::Error(e @ (CalcError::NIMPL | CalcError::ERROR | CalcError::CIRC)) => {
+            return Err(e.to_string())
+        }
+        SpillValue::Error(e) => CellValue::Error(e.to_string()),
+    })
+}
+
+// 0.9.1 has no GETTING_DATA token. Its generic error includes the origin address.
+fn getting_data_source(wb: &XlsxWorkbook, origin: &str) -> bool {
+    let Some((sheet, address)) = origin.rsplit_once('!') else {
+        return false;
+    };
+    let Some(at) = CellCoord::from_a1(address) else {
+        return false;
+    };
+    reader::read_cell(wb, sheet, at).is_ok_and(|c| {
+        c.formula.is_none() && matches!(c.value, CellValue::Error(e) if e == "#GETTING_DATA")
+    })
+}
+
 /// The Excel value of a formula result, or why IronCalc could not really compute it.
-fn excel_value(v: &FormulaValue) -> Result<CellValue, String> {
+fn excel_value(wb: &XlsxWorkbook, v: &FormulaValue) -> Result<CellValue, String> {
     Ok(match v {
         FormulaValue::Number(n) => CellValue::Number(*n),
         FormulaValue::Boolean(b) => CellValue::Bool(*b),
         FormulaValue::Text(s) => CellValue::Text(s.clone()),
+        FormulaValue::Error {
+            ei: CalcError::ERROR,
+            d,
+        } if d.m.starts_with("Error parsing #GETTING_DATA:")
+            || (d.m == "#ERROR!" && getting_data_source(wb, &d.o)) =>
+        {
+            CellValue::Error("#GETTING_DATA".into())
+        }
         // IronCalc-only codes: not Excel error values, so no cached value can be written.
         FormulaValue::Error {
             ei: ei @ (CalcError::NIMPL | CalcError::ERROR | CalcError::CIRC),
@@ -94,4 +715,413 @@ fn excel_value(v: &FormulaValue) -> Result<CellValue, String> {
         FormulaValue::Error { ei, .. } => CellValue::Error(ei.to_string()),
         FormulaValue::Unevaluated => return Err("not evaluated".into()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitefoundry_opc::{OpcConfig, PackagePatch};
+    use ironcalc_base::expressions::parser::ExpectedTokens;
+
+    fn workbook(rows: &str) -> XlsxWorkbook {
+        let package = reader::create_blank_package().unwrap();
+        let mut patch = PackagePatch::default();
+        let sheet = "xl/worksheets/sheet1.xml";
+        let xml = package
+            .read_part_xml_utf8(sheet)
+            .unwrap()
+            .replace("<sheetData/>", &format!("<sheetData>{rows}</sheetData>"));
+        patch.replace(sheet, xml);
+        XlsxWorkbook::from_bytes(
+            package.save_patched_to_bytes(&patch).unwrap(),
+            OpcConfig::default(),
+        )
+        .unwrap()
+    }
+
+    fn at(address: &str) -> CellCoord {
+        CellCoord::from_a1(address).unwrap()
+    }
+
+    fn set(address: &str, value: EditValue) -> XlsxEdit {
+        XlsxEdit::Set {
+            sheet_id: 1,
+            coord: at(address),
+            value,
+        }
+    }
+
+    fn formula(address: &str, f: &str) -> XlsxEdit {
+        set(address, EditValue::Formula(f.into()))
+    }
+
+    fn clear(range: &str, kind: ClearKind) -> XlsxEdit {
+        XlsxEdit::Clear {
+            sheet_id: 1,
+            range: CellRange::parse(range).unwrap(),
+            kind,
+        }
+    }
+
+    fn update<'a>(diff: &'a CalcDiff, address: &str) -> &'a CalcCellUpdate {
+        diff.updates
+            .iter()
+            .find(|c| c.coord == at(address))
+            .unwrap()
+    }
+
+    #[test]
+    fn warm_batches_compare_against_the_last_evaluation() {
+        let wb =
+            workbook(r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>A1*2</f><v>2</v></c></row>"#);
+        let mut session = CalcSession::open(&wb).unwrap();
+        let diff = session
+            .apply_edits_and_evaluate(
+                &wb,
+                &[formula("C1", "B1+1"), set("A1", EditValue::Number(3.0))],
+            )
+            .unwrap();
+        assert_eq!(update(&diff, "B1").value, Some(CellValue::Number(6.0)));
+        assert_eq!(
+            update(&diff, "B1").formula_write,
+            FormulaWriteMode::PreserveExisting
+        );
+        assert_eq!(update(&diff, "C1").value, Some(CellValue::Number(7.0)));
+        let diff = session
+            .apply_edits_and_evaluate(&wb, &[set("A1", EditValue::Number(1.0))])
+            .unwrap();
+        assert_eq!(update(&diff, "B1").value, Some(CellValue::Number(2.0)));
+        assert_eq!(update(&diff, "C1").value, Some(CellValue::Number(3.0)));
+        let diff = session
+            .apply_edits_and_evaluate(&wb, &[set("D1", EditValue::Bool(true))])
+            .unwrap();
+        assert_eq!(diff, CalcDiff::default());
+    }
+
+    #[test]
+    fn full_sheet_clear_visits_populated_cells_only() {
+        let wb = workbook(
+            r#"<row r="1"><c r="A1"><v>2</v></c></row><row r="1048576"><c r="XFD1048576"><f>A1*3</f><v>6</v></c></row>"#,
+        );
+        let mut session = CalcSession::open(&wb).unwrap();
+        let all = |kind| XlsxEdit::Clear {
+            sheet_id: 1,
+            range: CellRange::new(at("A1"), at("XFD1048576")),
+            kind,
+        };
+        session
+            .apply_edits_and_evaluate(&wb, &[set("C4", EditValue::Text("new".into()))])
+            .unwrap();
+        assert_eq!(
+            session
+                .apply_edits_and_evaluate(&wb, &[all(ClearKind::Formats)])
+                .unwrap(),
+            CalcDiff::default()
+        );
+        assert_eq!(
+            session
+                .model
+                .get_formatted_cell_value(0, 1048576, 16384)
+                .unwrap(),
+            "6"
+        );
+        session
+            .apply_edits_and_evaluate(&wb, &[all(ClearKind::Contents)])
+            .unwrap();
+        for address in ["A1", "C4", "XFD1048576"] {
+            let (r, c) = position(at(address));
+            assert!(session.model.is_empty_cell(0, r, c).unwrap());
+        }
+    }
+
+    #[test]
+    fn importer_error_uses_reader_for_an_array_without_ref() {
+        let wb = workbook(r#"<row r="1"><c r="A1"><f t="array">1+2</f></c></row>"#);
+        assert!(!wb.has_importer_incompatible_layout());
+        assert!(
+            ironcalc::import::load_from_xlsx_bytes(wb.source_bytes(), "workbook", "en", "UTC")
+                .is_err()
+        );
+        let diff = evaluate_batch(&wb, &[set("D1", EditValue::Bool(true))]).unwrap();
+        assert_eq!(update(&diff, "A1").value, Some(CellValue::Number(3.0)));
+    }
+
+    #[test]
+    fn omitted_coordinates_and_legacy_arrays() {
+        let wb = workbook(
+            r#"<row><c><v>5</v></c><c><f>A1+2</f></c><c><f t="array" ref="C1:C2">A1*2</f></c></row>"#,
+        );
+        assert!(wb.has_importer_incompatible_layout());
+        let mut session = CalcSession::open(&wb).unwrap();
+        let diff = session
+            .apply_edits_and_evaluate(&wb, &[set("D1", EditValue::Bool(true))])
+            .unwrap();
+        assert_eq!(update(&diff, "B1").value, Some(CellValue::Number(7.0)));
+        assert_eq!(update(&diff, "C2").value, Some(CellValue::Number(10.0)));
+        assert_eq!(update(&diff, "C2").owner_anchor, Some(at("C1")));
+        assert!(!update(&diff, "C1").dynamic_array);
+        for partial in ["C1", "B2:D2"] {
+            assert!(matches!(
+                session.apply_edits_and_evaluate(&wb, &[clear(partial, ClearKind::All)]),
+                Err(XlsxError::ArrayFormulaOverlap { .. })
+            ));
+        }
+        session
+            .apply_edits_and_evaluate(&wb, &[clear("B1:D2", ClearKind::All)])
+            .unwrap();
+        assert!(session.model.is_empty_cell(0, 2, 3).unwrap());
+    }
+
+    #[test]
+    fn spill_shrink_obstacle_and_anchor_removal() {
+        let wb = XlsxWorkbook::create_blank().unwrap();
+        let mut session = CalcSession::open(&wb).unwrap();
+        let diff = session
+            .apply_edits_and_evaluate(&wb, &[formula("B2", "=SEQUENCE(3,2)")])
+            .unwrap();
+        assert_eq!(diff.updates.len(), 6);
+        let anchor = update(&diff, "B2");
+        assert_eq!(anchor.array_range, CellRange::parse("B2:C4"));
+        assert!(anchor.dynamic_array);
+        assert_eq!(
+            anchor.formula_write,
+            FormulaWriteMode::WriteNormalized("_xlfn.SEQUENCE(3,2)".into())
+        );
+        assert_eq!(update(&diff, "C4").owner_anchor, Some(at("B2")));
+        assert_eq!(update(&diff, "C4").value, Some(CellValue::Number(6.0)));
+        let diff = session
+            .apply_edits_and_evaluate(&wb, &[formula("B2", "=SEQUENCE(2,1)")])
+            .unwrap();
+        assert_eq!(
+            diff.cleared_spills,
+            ["C2", "C3", "B4", "C4"].map(|s| (1, at(s)))
+        );
+        assert_eq!(update(&diff, "B2").array_range, CellRange::parse("B2:B3"));
+        assert_eq!(update(&diff, "B3").value, Some(CellValue::Number(2.0)));
+        let diff = session
+            .apply_edits_and_evaluate(&wb, &[set("B3", EditValue::Number(9.0))])
+            .unwrap();
+        assert_eq!(
+            update(&diff, "B2").value,
+            Some(CellValue::Error("#SPILL!".into()))
+        );
+        assert!(diff.cleared_spills.is_empty());
+        let diff = session
+            .apply_edits_and_evaluate(&wb, &[set("B3", EditValue::Empty)])
+            .unwrap();
+        assert_eq!(update(&diff, "B3").value, Some(CellValue::Number(2.0)));
+        let diff = session
+            .apply_edits_and_evaluate(&wb, &[clear("B2", ClearKind::Contents)])
+            .unwrap();
+        assert_eq!(diff.cleared_spills, [(1, at("B3"))]);
+    }
+
+    #[test]
+    fn authoring_uses_character_offsets_and_xml_formulas() {
+        let wb = XlsxWorkbook::create_blank().unwrap();
+        let mut session = CalcSession::open(&wb).unwrap();
+        let completion = session.formula_completion(1, 1, 1, "=SU", 3).unwrap();
+        assert_eq!(completion.replace_from, 1);
+        assert_eq!(
+            completion.expecting,
+            [ExpectedTokens::FunctionName("SU".into())]
+        );
+        let mut draft = "='서울'!A1".to_string();
+        for reference in ["$A$1", "A$1", "$A1", "A1"] {
+            let pos = draft.chars().count();
+            let (next, start, end) = session.cycle_reference(&draft, pos, pos).unwrap();
+            assert_eq!(next, format!("='서울'!{reference}"));
+            assert_eq!((start, end), (next.chars().count(), next.chars().count()));
+            draft = next;
+        }
+        assert_eq!(
+            session.cycle_reference("=123", 2, 2).unwrap(),
+            ("=123".into(), 2, 2)
+        );
+        session
+            .apply_edits_and_evaluate(&wb, &[formula("B1", "=A1+$C$3")])
+            .unwrap();
+        assert_eq!(
+            session.extend_to(1, at("B1"), at("B2")).unwrap(),
+            "=A2+$C$3"
+        );
+        assert_eq!(
+            session
+                .canonicalize_formula(1, at("B1"), "=sum(A1:A5)", false)
+                .unwrap(),
+            "SUM(A1:A5)"
+        );
+        assert_eq!(
+            session
+                .canonicalize_formula(1, at("B1"), "SEQUENCE(2)", true)
+                .unwrap(),
+            "_xlfn.SEQUENCE(2)"
+        );
+        for name in ["SUM", "TRUE", "FALSE"] {
+            assert_eq!(
+                lookup_builtin_function(&name.to_lowercase()).as_deref(),
+                Some(name)
+            );
+        }
+        assert_eq!(lookup_builtin_function("NO_SUCH_BUILTIN"), None);
+    }
+
+    #[test]
+    fn date1904_only_blocks_calculation() {
+        let mut wb = XlsxWorkbook::create_blank().unwrap();
+        wb.info.date1904 = true;
+        let scalar = set("A1", EditValue::Number(2.0));
+        assert_eq!(
+            evaluate_batch(&wb, std::slice::from_ref(&scalar)).unwrap(),
+            CalcDiff::default()
+        );
+        assert!(matches!(
+            evaluate_batch(&wb, &[formula("B1", "A1")]),
+            Err(XlsxError::Date1904RecalcUnsupported)
+        ));
+        let mut wb = workbook(r#"<row r="1"><c r="B1"><f>A1</f></c></row>"#);
+        wb.info.date1904 = true;
+        assert!(matches!(
+            evaluate_batch(&wb, &[scalar]),
+            Err(XlsxError::Date1904RecalcUnsupported)
+        ));
+        assert_eq!(
+            evaluate_batch(&wb, &[clear("A1:C2", ClearKind::Formats)]).unwrap(),
+            CalcDiff::default()
+        );
+    }
+
+    #[test]
+    fn fallback_restores_cached_dynamic_followers_before_first_edit() {
+        let wb = workbook(concat!(
+            r#"<row><c><v>3</v></c><c cm="2"><f t="array" ref="B1:B3">_xlfn.SEQUENCE(A1)</f><v>1</v></c></row>"#,
+            r#"<row><c r="B2"><v>2</v></c></row><row><c r="B3"><v>3</v></c></row>"#,
+        ));
+        let mut patch = PackagePatch::default();
+        let path = "xl/_rels/workbook.xml.rels";
+        patch.replace(path, wb.package.read_part_xml_utf8(path).unwrap().replace("</Relationships>",
+            r#"<Relationship Id="m" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata" Target="metadata.xml"/></Relationships>"#));
+        patch.add("xl/metadata.xml",r#"<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xda="http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray">
+            <metadataTypes><metadataType name="OTHER"/><metadataType name="XLDAPR"/></metadataTypes>
+            <futureMetadata name="XLDAPR"><bk><extLst><ext><xda:dynamicArrayProperties fDynamic="1"/></ext></extLst></bk></futureMetadata>
+            <cellMetadata><bk><rc t="1" v="0"/></bk><bk><rc t="2" v="0"/></bk></cellMetadata></metadata>"#);
+        let wb = XlsxWorkbook::from_bytes(
+            wb.package.save_patched_to_bytes(&patch).unwrap(),
+            OpcConfig::default(),
+        )
+        .unwrap();
+        assert!(wb.has_importer_incompatible_layout());
+        let diff = evaluate_batch(&wb, &[set("A1", EditValue::Number(2.0))]).unwrap();
+        assert_eq!(diff.cleared_spills, [(1, at("B3"))]);
+        assert_eq!(update(&diff, "B1").array_range, CellRange::parse("B1:B2"));
+        assert_eq!(diff.updates.len(), 1);
+    }
+
+    #[test]
+    fn fallback_resolves_forward_references_by_tab_and_edits_by_sheet_id() {
+        let wb = workbook(r#"<row><c><f>'서울'!A1*2</f></c></row>"#);
+        let mut patch = PackagePatch::default();
+        let book = "xl/workbook.xml";
+        patch.replace(
+            book,
+            wb.package
+                .read_part_xml_utf8(book)
+                .unwrap()
+                .replace("Sheet1", "Summary")
+                .replace(
+                    "</sheets>",
+                    r#"<sheet name="서울" sheetId="42" r:id="second"/></sheets>"#,
+                ),
+        );
+        let path = "xl/_rels/workbook.xml.rels";
+        patch.replace(path, wb.package.read_part_xml_utf8(path).unwrap().replace("</Relationships>",
+            r#"<Relationship Id="second" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="data/input.xml"/></Relationships>"#));
+        patch.add("xl/data/input.xml", r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#);
+        let wb = XlsxWorkbook::from_bytes(
+            wb.package.save_patched_to_bytes(&patch).unwrap(),
+            OpcConfig::default(),
+        )
+        .unwrap();
+        let mut session = CalcSession::open(&wb).unwrap();
+        let edit = XlsxEdit::Set {
+            sheet_id: 42,
+            coord: at("A1"),
+            value: EditValue::Number(7.0),
+        };
+        let diff = session.apply_edits_and_evaluate(&wb, &[edit]).unwrap();
+        assert_eq!(update(&diff, "A1").sheet_id, 1);
+        assert_eq!(update(&diff, "A1").value, Some(CellValue::Number(14.0)));
+        assert!(matches!(
+            session.extend_to(2, at("A1"), at("A2")),
+            Err(XlsxError::SheetNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_input_is_rejected_before_replacing_a_spill() {
+        let wb = XlsxWorkbook::create_blank().unwrap();
+        let mut session = CalcSession::open(&wb).unwrap();
+        session
+            .apply_edits_and_evaluate(&wb, &[formula("A1", "SEQUENCE(2)")])
+            .unwrap();
+        for bad in [f64::NAN, f64::INFINITY] {
+            let edit = set("A1", EditValue::Number(bad));
+            assert!(matches!(
+                session.apply_edits_and_evaluate(&wb, &[edit]),
+                Err(XlsxError::NonFiniteNumber { .. })
+            ));
+        }
+        let invalid = XlsxEdit::Set {
+            sheet_id: 1,
+            coord: CellCoord { row: 0, col: 1 },
+            value: EditValue::Empty,
+        };
+        assert!(matches!(
+            session.apply_edits_and_evaluate(&wb, &[invalid]),
+            Err(XlsxError::InvalidAddress(_))
+        ));
+        assert_eq!(
+            session.model.get_formatted_cell_value(0, 2, 1).unwrap(),
+            "2"
+        );
+    }
+
+    #[test]
+    fn getting_data_is_an_excel_error() {
+        let wb = workbook(r#"<row><c t="e"><v>#GETTING_DATA</v></c></row>"#);
+        let diff =
+            evaluate_batch(&wb, &[formula("B1", "A1"), formula("C1", "=#GETTING_DATA")]).unwrap();
+        for address in ["B1", "C1"] {
+            assert_eq!(
+                update(&diff, address).value,
+                Some(CellValue::Error("#GETTING_DATA".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn engine_failures_and_excel_errors_are_distinct() {
+        let wb = XlsxWorkbook::create_blank().unwrap();
+        for f in ["SHEETS(B2)", "UNKNOWN_CUSTOM_FUNC(B2)", "A1+1"] {
+            assert!(matches!(evaluate_batch(&wb, &[formula("A1", f)]),
+                    Err(XlsxError::UncomputableFormula { sheet, coord, .. }) if sheet == "Sheet1" && coord == "A1"));
+        }
+        for (f, expected) in [
+            ("1/0", "#DIV/0!"),
+            ("#REF!", "#REF!"),
+            ("NA()", "#N/A"),
+            ("#VALUE!", "#VALUE!"),
+            ("#NAME?", "#NAME?"),
+            ("#NUM!", "#NUM!"),
+            ("#NULL!", "#NULL!"),
+            ("#SPILL!", "#SPILL!"),
+            ("#CALC!", "#CALC!"),
+        ] {
+            let diff = evaluate_batch(&wb, &[formula("A1", f)]).unwrap();
+            assert_eq!(
+                update(&diff, "A1").value,
+                Some(CellValue::Error(expected.into()))
+            );
+        }
+    }
 }
