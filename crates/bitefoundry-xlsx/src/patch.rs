@@ -1,12 +1,16 @@
 //! Batch editing of existing SpreadsheetML parts using original byte offsets.
-use crate::reader::{self, ParsedSheet, RawCell, MAIN, STRICT, XDA};
+use crate::reader::{self, ParsedSheet, RawCell, MAIN, REL, STRICT, STRICT_REL, XDA};
 use crate::sort_filter::HiddenRowReasons;
 use crate::types::*;
 use crate::xml_util::{
     attr, attribute, elements, escape_xstring, prefix, splice, validate_xml10_str, xml_escape_text,
     Element,
 };
-use crate::{sort_filter, struct_edit::WorkingParts, styles, XlsxWorkbook};
+use crate::{
+    sort_filter,
+    struct_edit::{rel_uri, strict, WorkingParts},
+    styles, XlsxWorkbook,
+};
 use bitefoundry_opc::{
     add_relationship, ensure_content_type_override, parse_relationships, rels_path_for,
     remove_content_type_override, remove_relationship_by_id, resolve_rel_target, OpcConfig,
@@ -19,9 +23,6 @@ use std::ops::Range;
 use std::path::Path;
 
 const CONTENT_TYPES: &str = "[Content_Types].xml";
-const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-const STRICT_REL: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships";
-
 /// Replay cell edits with their cache diff, or restore complete changed parts.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -135,6 +136,14 @@ pub(crate) fn batch_calc_policy(edits: &[XlsxEdit], wb: &XlsxWorkbook) -> CalcPo
                 kind: ClearKind::Formats,
                 ..
             }
+            | ConditionalFormat(_)
+            | Validation(_)
+            | Comment(_)
+            | Hyperlink(_)
+            | Chart(_)
+            | Sparkline(_)
+            | PageSetup(_)
+            | Protection(_)
             | Freeze(_)
             | Sheet(SheetEdit::SetTabColor { .. } | SheetEdit::SetVisibility { .. })
             | Rows(AxisEdit::Resize { .. } | AxisEdit::SetOutline { .. })
@@ -316,7 +325,8 @@ impl XlsxWorkbook {
                             Filter(
                                 FilterEdit::Toggle { sheet_id, .. }
                                 | FilterEdit::SetColumn { sheet_id, .. }
-                                | FilterEdit::ClearAllColumns { sheet_id, .. },
+                                | FilterEdit::ClearAllColumns { sheet_id, .. }
+                                | FilterEdit::Reapply { sheet_id, .. },
                             ) => *sheet_id,
                             Sort(s) => s.sheet_id,
                             _ => unreachable!(),
@@ -345,7 +355,12 @@ impl XlsxWorkbook {
                 Ok::<_, XlsxError>(next)
             })();
             current = Some(step.map_err(|err| {
-                if !indexed || matches!(err, XlsxError::MergeDataLoss { .. }) {
+                if !indexed
+                    || matches!(
+                        err,
+                        XlsxError::MergeDataLoss { .. } | XlsxError::ValidationFailed { .. }
+                    )
+                {
                     return err;
                 }
                 if let Ok((id, r)) = target(e) {
@@ -380,11 +395,8 @@ impl XlsxWorkbook {
             resolve_rel_target(&self.workbook_part, &rel.target)?
         } else {
             let links = w.xml(&relpath)?;
-            let id = (1..)
-                .map(|i| format!("rId{i}"))
-                .find(|id| !links.contains(id))
-                .unwrap();
-            let ns = if x.contains(STRICT) { STRICT_REL } else { REL };
+            let id = w.next_rel_id(&self.workbook_part)?;
+            let ns = rel_uri(strict(&x));
             w.put(
                 &relpath,
                 add_relationship(
@@ -608,7 +620,7 @@ impl XlsxWorkbook {
         r: CellRange,
         err: XlsxError,
     ) -> XlsxError {
-        if !indexed {
+        if !indexed || matches!(err, XlsxError::ValidationFailed { .. }) {
             return err;
         }
         XlsxError::BatchError {
@@ -1053,6 +1065,7 @@ impl XlsxWorkbook {
         };
         let mut batch = CellBatch {
             outcome: EditOutcome {
+                objects: Vec::new(),
                 edited: Vec::new(),
                 recalculated: Vec::new(),
                 calc_chain_removed: chain,
@@ -1193,7 +1206,7 @@ impl XlsxWorkbook {
     ) -> Result<(bool, u32, Option<String>), XlsxError> {
         let path = rels_path_for(&self.workbook_part);
         let original_links = w.xml(&path)?.into_bytes();
-        let rels = parse_relationships(&path, &original_links)?;
+        let rels = parse_relationships(&path, bitefoundry_opc::strip_utf8_bom(&original_links).0)?;
         let find = |kind: &str| {
             rels.iter().find(|r| {
                 !r.target_mode
@@ -2005,4 +2018,63 @@ fn metadata(xml: &str) -> Result<(String, u32), XlsxError> {
         records.len() + 1
     };
     Ok((splice(xml, changes), cm as u32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_edits_only_require_calculation_when_mixed_with_values() {
+        let wb = XlsxWorkbook::create_blank().unwrap();
+        let coord = CellCoord::new(1, 1).unwrap();
+        let mut edits = vec![
+            XlsxEdit::ConditionalFormat(RuleEdit::Delete {
+                sheet_id: 1,
+                id: "r".into(),
+            }),
+            XlsxEdit::Validation(ValidationEdit::Delete {
+                sheet_id: 1,
+                id: "v".into(),
+            }),
+            XlsxEdit::Comment(CommentEdit::DeleteNote { sheet_id: 1, coord }),
+            XlsxEdit::Hyperlink(LinkEdit::Delete {
+                sheet_id: 1,
+                range: CellRange::single(coord),
+            }),
+            XlsxEdit::Chart(ChartEdit::Delete {
+                sheet_id: 1,
+                id: "c".into(),
+            }),
+            XlsxEdit::Sparkline(SparklineEdit::Delete { sheet_id: 1, coord }),
+            XlsxEdit::PageSetup(PageEdit::Clear { sheet_id: 1 }),
+            XlsxEdit::Protection(ProtectionEdit::ClearWorkbook),
+        ];
+        assert!(batch_calc_policy(&edits, &wb) == CalcPolicy::None);
+        edits.push(XlsxEdit::Set {
+            sheet_id: 1,
+            coord,
+            value: EditValue::Number(3.0),
+        });
+        assert!(batch_calc_policy(&edits, &wb) == CalcPolicy::Full);
+    }
+
+    #[test]
+    fn validation_errors_retain_their_original_index_and_address() {
+        let wb = XlsxWorkbook::create_blank().unwrap();
+        let err = XlsxError::ValidationFailed {
+            index: 4,
+            sheet: "Sheet1".into(),
+            coord: "C5".into(),
+            style: ValidationAlert::Stop,
+            title: Some("Limit".into()),
+            message: "Too high".into(),
+        };
+        let err = wb.edit_error(true, 0, 1, CellRange::parse("A1").unwrap(), err);
+        assert!(matches!(err, XlsxError::ValidationFailed { index: 4, .. }));
+        assert_eq!(
+            err.to_string(),
+            "edit 4 (Sheet1!C5): validation Stop: Limit: Too high"
+        );
+    }
 }

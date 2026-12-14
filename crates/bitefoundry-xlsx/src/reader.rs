@@ -18,8 +18,8 @@ use std::ops::Range;
 
 pub(crate) const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 pub(crate) const STRICT: &str = "http://purl.oclc.org/ooxml/spreadsheetml/main";
-const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-const STRICT_REL: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships";
+pub(crate) const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+pub(crate) const STRICT_REL: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships";
 pub(crate) const XDA: &str = "http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray";
 const WORKBOOK: &str = "xl/workbook.xml";
 pub(crate) const STYLES: &str = "xl/styles.xml";
@@ -104,7 +104,18 @@ pub(crate) fn relationships(
 
 pub(crate) fn rel_kind(rel: &Relationship) -> Option<&str> {
     let (ns, kind) = rel.rel_type.rsplit_once('/')?;
-    matches!(ns, REL | STRICT_REL).then_some(kind)
+    match (ns, kind) {
+        (REL | STRICT_REL, _)
+        | (
+            "http://schemas.microsoft.com/office/2017/10/relationships",
+            "threadedComment" | "person",
+        )
+        | (
+            "http://schemas.microsoft.com/office/2011/relationships",
+            "chartStyle" | "chartColorStyle",
+        ) => Some(kind),
+        _ => None,
+    }
 }
 
 pub(crate) fn load_workbook(package: OpcPackage) -> Result<XlsxWorkbook, XlsxError> {
