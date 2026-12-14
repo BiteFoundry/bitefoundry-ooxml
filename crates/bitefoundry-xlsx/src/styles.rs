@@ -849,10 +849,6 @@ fn patch_edges(border: &mut Node, edges: [&PatchField<BorderEdge>; 4]) {
 type PatchedStyles = (String, BTreeMap<CellCoord, u32>, StylesTable);
 
 /// The table must correspond to the supplied styles part. Missing cells use xf 0.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "called by the subsequent patch.rs integration")
-)]
 pub(crate) fn apply_style_patch(
     styles_xml: Option<&str>,
     table: &StylesTable,
@@ -993,10 +989,6 @@ fn wrap_fragment(fragment: &str) -> String {
     format!("{start}{fragment}</root>")
 }
 
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "called by the subsequent patch.rs integration")
-)]
 pub(crate) fn patch_inline_rich_runs(is_xml: &str, patch: &StylePatch) -> String {
     if !font_changed(patch) {
         return is_xml.into();
@@ -1046,21 +1038,35 @@ fn subtract(rect: CellRange, cut: CellRange, out: &mut Vec<String>) -> bool {
     true
 }
 
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "called by the subsequent patch.rs integration")
-)]
 pub(crate) fn subtract_range_from_conditional_formatting(
     sheet_xml: &str,
     range: CellRange,
+    all: bool,
 ) -> Result<String, XlsxError> {
     let mut changes = Vec::new();
     let mut open_end = 0;
+    let mut validations = None;
+    let mut count = 0;
+    let mut removed = false;
     walk("worksheet", sheet_xml, |path, event| {
-        if path != "/worksheet/conditionalFormatting" {
+        let validation = all && path == "/worksheet/dataValidations/dataValidation";
+        if all && path == "/worksheet/dataValidations" && event.tag.is_some() {
+            validations = Some(event.span.clone());
+        }
+        if all && path == "/worksheet/hyperlinks/hyperlink" && event.tag.is_none() {
+            if xml::attr(&sheet_xml[event.span.clone()], "ref")
+                .and_then(CellRange::parse)
+                .is_some_and(|a| crate::sort_filter::intersects(a, range))
+            {
+                changes.push((event.span, String::new()));
+            }
+            return Ok(());
+        }
+        if !validation && path != "/worksheet/conditionalFormatting" {
             return Ok(());
         }
         if event.tag.is_some() {
+            count += usize::from(validation);
             open_end = event.span.end;
             return Ok(());
         }
@@ -1081,6 +1087,10 @@ pub(crate) fn subtract_range_from_conditional_formatting(
         }
         if changed {
             if cells.is_empty() {
+                if validation {
+                    count -= 1;
+                    removed = true;
+                }
                 changes.push((event.span, String::new()));
             } else {
                 changes.push((
@@ -1091,6 +1101,10 @@ pub(crate) fn subtract_range_from_conditional_formatting(
         }
         Ok(())
     })?;
+    if let Some(span) = validations.filter(|_| removed) {
+        let tag = attribute(&sheet_xml[span.clone()], "count", Some(&count.to_string()));
+        changes.push((span, tag));
+    }
     Ok(xml::splice(sheet_xml, changes))
 }
 
@@ -1404,13 +1418,14 @@ mod tests {
         let source = format!(
             r#"<worksheet xmlns="{MAIN}"><conditionalFormatting sqref="A1:E5 F7 $G$8"><cfRule priority="1"/></conditionalFormatting><conditionalFormatting sqref="B2 C3:D4"><cfRule priority="2"/></conditionalFormatting><conditionalFormatting sqref='Z1'/><extLst><conditionalFormatting sqref="C3"/></extLst></worksheet>"#
         );
-        let out = subtract_range_from_conditional_formatting(&source, range("B2:D4")).unwrap();
+        let out =
+            subtract_range_from_conditional_formatting(&source, range("B2:D4"), false).unwrap();
         assert!(out.contains(r#"sqref="A1:E1 A2:A4 E2:E4 A5:E5 F7 $G$8"><cfRule priority="1"/>"#));
         assert!(!out.contains("priority=\"2\""));
         assert!(out.contains("sqref='Z1'"));
         assert!(out.contains(r#"<extLst><conditionalFormatting sqref="C3"/></extLst>"#));
         assert_eq!(
-            subtract_range_from_conditional_formatting(&out, range("B2:D4")).unwrap(),
+            subtract_range_from_conditional_formatting(&out, range("B2:D4"), false).unwrap(),
             out
         );
     }

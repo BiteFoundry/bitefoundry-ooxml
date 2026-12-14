@@ -261,7 +261,7 @@ fn display_formats() {
     assert_eq!(show(45678.0, Some("mm-dd-yy")), "2025-01-21");
     assert_eq!(show(45678.5, Some("m/d/yy h:mm")), "2025-01-21 12:00");
     assert_eq!(show(0.75, Some("h:mm:ss")), "18:00:00");
-    assert_eq!(show(1234.5, Some("0.00E+00")), "1234.5");
+    assert_eq!(show(1234.5, Some("0.00E+00")), "1.23E+03");
     assert_eq!(show(7.0, Some("@")), "7");
     assert_eq!(
         format_cell_display(&CellValue::Bool(false), None, false),
@@ -1568,23 +1568,23 @@ fn worksheet_and_table_metadata_use_real_tab_indices_and_filter_owners() {
 }
 
 #[test]
-fn error_edits_survive_replay_and_unsupported_edits_are_atomic() {
+fn error_edits_survive_replay_and_invalid_pane_edits_are_atomic() {
     let mut wb = XlsxWorkbook::create_blank().unwrap();
     let opts = EditOptions::default();
     let error = set("A1", EditValue::Error("#DIV/0!".into()));
-    let unsupported = XlsxEdit::Freeze(bitefoundry_xlsx::PaneEdit::Freeze {
+    let invalid_pane = XlsxEdit::Freeze(bitefoundry_xlsx::PaneEdit::Freeze {
         sheet_id: 1,
-        rows: 1,
+        rows: CellCoord::MAX_ROW,
         cols: 0,
     });
     let before = wb.source_bytes().to_vec();
     assert!(matches!(
         wb.apply_in_memory(
-            &[error.clone(), unsupported.clone()],
+            &[error.clone(), invalid_pane.clone()],
             &CalcDiff::default(),
             opts
         ),
-        Err(XlsxError::UnsupportedStructuralOp(_))
+        Err(XlsxError::BatchError { index: 2, .. })
     ));
     assert!(wb
         .apply_edits_bytes(&[set("A1", EditValue::Error("bogus".into()))], opts)
@@ -1595,8 +1595,8 @@ fn error_edits_survive_replay_and_unsupported_edits_are_atomic() {
         use bitefoundry_xlsx::calc::CalcSession;
         let mut calc = CalcSession::open(&wb).unwrap();
         assert!(matches!(
-            calc.apply_edits_and_evaluate(&wb, &[unsupported]),
-            Err(XlsxError::UnsupportedStructuralOp(_))
+            calc.apply_edits_and_evaluate(&wb, &[invalid_pane]),
+            Err(XlsxError::BatchError { index: 1, .. })
         ));
         let diff = calc
             .apply_edits_and_evaluate(
@@ -1620,4 +1620,677 @@ fn error_edits_survive_replay_and_unsupported_edits_are_atomic() {
         CellValue::Error("#DIV/0!".into())
     );
     assert!(part(wb.source_bytes(), SHEET1).contains(r#"t="e"><v>#DIV/0!</v>"#));
+}
+
+mod wave3 {
+    use super::*;
+    use bitefoundry_xlsx::{
+        AxisEdit, FilterColumnRule, FilterEdit, FilterOwner, FindMode, FindQuery, FindScope,
+        MergeEdit, NameEdit, PaneEdit, PatchField, SheetEdit, SortEdit, SortKey, StylePatch,
+    };
+
+    const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const NOTES: &str = "xl/comments1.xml";
+    const LINKS: &str = "xl/worksheets/_rels/sheet1.xml.rels";
+    const STYLES: &str = "xl/styles.xml";
+
+    fn range(r: &str) -> CellRange {
+        CellRange::parse(r).unwrap()
+    }
+    fn grid(rows: &str, extra: &str) -> XlsxWorkbook {
+        sheet_xml(&format!(
+            r#"<worksheet xmlns="{NS}" xmlns:r="{REL}"><sheetData>{rows}</sheetData>{extra}</worksheet>"#
+        ))
+    }
+    fn replace(wb: &mut XlsxWorkbook, parts: &[(&str, &str)]) {
+        wb.apply_part_delta(
+            &parts
+                .iter()
+                .map(|(p, x)| (p.to_string(), Some(x.as_bytes().to_vec())))
+                .collect(),
+            false,
+        )
+        .unwrap()
+    }
+    fn insert(at: u32, count: u32) -> XlsxEdit {
+        XlsxEdit::Rows(AxisEdit::Insert {
+            sheet_id: 1,
+            at,
+            count,
+        })
+    }
+    fn bold(r: &str) -> XlsxEdit {
+        XlsxEdit::Format {
+            sheet_id: 1,
+            range: range(r),
+            patch: StylePatch {
+                bold: PatchField::Set(true),
+                ..Default::default()
+            },
+        }
+    }
+    fn freeze() -> XlsxEdit {
+        XlsxEdit::Freeze(PaneEdit::Freeze {
+            sheet_id: 1,
+            rows: 1,
+            cols: 0,
+        })
+    }
+    fn cell(wb: &XlsxWorkbook, a: &str) -> bitefoundry_xlsx::CellData {
+        wb.get_cell("Sheet1", c(a)).unwrap()
+    }
+    fn apply_batch(wb: &mut XlsxWorkbook, edits: &[XlsxEdit]) -> AppliedBatch {
+        wb.apply_in_memory(edits, &CalcDiff::default(), Default::default())
+            .unwrap()
+    }
+    fn snapshot(wb: &XlsxWorkbook) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let pkg = OpcPackage::from_bytes(wb.source_bytes().to_vec(), Default::default()).unwrap();
+        pkg.entry_names()
+            .iter()
+            .map(|p| (p.clone(), pkg.read_part(p).unwrap()))
+            .collect()
+    }
+    // Compare all payloads in both directions, including removed and added parts.
+    fn round_trip(wb: &mut XlsxWorkbook, edits: &[XlsxEdit]) {
+        let original = snapshot(wb);
+        let batch = apply_batch(wb, edits);
+        let updated = snapshot(wb);
+        let BatchReplay::PartDelta {
+            before,
+            after,
+            stripped_signatures,
+        } = batch.replay
+        else {
+            panic!("expected part delta")
+        };
+        assert_eq!(
+            before.keys().collect::<Vec<_>>(),
+            after.keys().collect::<Vec<_>>()
+        );
+        for (name, old) in &before {
+            assert_ne!(old, &after[name]);
+            assert_eq!(original.get(name), old.as_ref());
+            assert_eq!(updated.get(name), after[name].as_ref());
+        }
+        wb.apply_part_delta(&before, false).unwrap();
+        assert_eq!(snapshot(wb), original);
+        wb.apply_part_delta(&after, stripped_signatures).unwrap();
+        assert_eq!(snapshot(wb), updated);
+    }
+
+    #[test]
+    fn sequential_rows_styles_and_delete() {
+        let mut wb = grid(
+            r#"<row r="2"><c r="A2"><v>7</v></c><c r="B2"><v>9</v></c></row>"#,
+            "",
+        );
+        round_trip(&mut wb, &[bold("B2"), clear("B2", ClearKind::Formats)]);
+        assert_eq!(cell(&wb, "B2").style_index, None);
+        assert_eq!(cell(&wb, "B2").value, num(9.));
+        round_trip(&mut wb, &[clear("B2", ClearKind::Formats), bold("B2")]);
+        assert!(cell(&wb, "B2").style_index.is_some());
+        round_trip(&mut wb, &[insert(2, 1), set("A2", EditValue::Number(42.))]);
+        assert_eq!(cell(&wb, "A2").value, num(42.));
+        assert_eq!(cell(&wb, "A3").value, num(7.));
+        round_trip(
+            &mut wb,
+            &[XlsxEdit::Rows(AxisEdit::Delete {
+                sheet_id: 1,
+                at: 2,
+                count: 1,
+            })],
+        );
+        assert_eq!(cell(&wb, "A2").value, num(7.));
+    }
+
+    #[test]
+    fn live_sheet_id_and_atomic_failure() {
+        let mut wb = XlsxWorkbook::create_blank().unwrap();
+        let id = wb.next_sheet_id();
+        let add = XlsxEdit::Sheet(SheetEdit::Add {
+            name: "Data".into(),
+            after_sheet_id: Some(1),
+            sheet_id: Some(id),
+        });
+        let edit = XlsxEdit::Set {
+            sheet_id: id,
+            coord: c("A1"),
+            value: EditValue::Number(15.),
+        };
+        round_trip(
+            &mut wb,
+            &[
+                add,
+                edit.clone(),
+                set("B1", EditValue::Formula("Data!A1+2".into())),
+            ],
+        );
+        assert_eq!(wb.get_cell("Data", c("A1")).unwrap().value, num(15.));
+        #[cfg(feature = "calc")]
+        assert_eq!(cell(&wb, "B1").value, num(17.));
+        let delete = XlsxEdit::Sheet(SheetEdit::Delete { sheet_id: id });
+        let bad = [delete.clone(), edit];
+        let original = wb.source_bytes().to_vec();
+        let dst = scratch("wave3_atomic").join("test.xlsx");
+        fs::write(&dst, &original).unwrap();
+        assert!(matches!(
+            wb.apply_in_memory(&bad, &Default::default(), Default::default()),
+            Err(XlsxError::BatchError { index: 2, .. })
+        ));
+        assert!(wb.apply_edits_save(&dst, &bad, Default::default()).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), original);
+        assert_eq!(wb.source_bytes(), original);
+        round_trip(
+            &mut wb,
+            &[XlsxEdit::Sheet(SheetEdit::Rename {
+                sheet_id: id,
+                new_name: "Renamed".into(),
+            })],
+        );
+        assert!(cell(&wb, "B1").formula.unwrap().contains("Renamed"));
+        round_trip(&mut wb, &[delete]);
+        assert!(cell(&wb, "B1").formula.unwrap().contains("#REF!"));
+        assert_eq!(wb.sheet_names(), ["Sheet1"]);
+    }
+
+    #[test]
+    fn merge_data_loss_and_confirmed_replay() {
+        let mut wb = grid(
+            r#"<row r="1"><c r="B1"><v>4</v></c><c r="C1"><f>1+1</f><v>2</v></c></row>"#,
+            "",
+        );
+        let merge = |allow_data_loss| {
+            XlsxEdit::Merge(MergeEdit::Merge {
+                sheet_id: 1,
+                range: range("A1:C1"),
+                allow_data_loss,
+            })
+        };
+        let err = wb
+            .apply_in_memory(
+                &[freeze(), merge(false)],
+                &Default::default(),
+                Default::default(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err,XlsxError::MergeDataLoss{index:2,losing_coords,..} if losing_coords==[c("B1"),c("C1")])
+        );
+        assert!(wb.view_meta().sheets[0].freeze.is_none());
+        round_trip(&mut wb, &[merge(true)]);
+        assert_eq!(cell(&wb, "B1").value, CellValue::Empty);
+        assert_eq!(cell(&wb, "C1").formula, None);
+    }
+
+    #[test]
+    fn sort_uses_live_keys_and_coordinates() {
+        let rows = r#"<row r="2"><c r="A2"><v>3</v></c><c r="B2"><v>30</v></c></row>
+        <row r="3"><c r="A3"><v>1</v></c><c r="B3"><v>10</v></c></row>
+        <row r="4"><c r="A4"><v>2</v></c><c r="B4"><v>20</v></c></row>"#;
+        let sort = XlsxEdit::Sort(SortEdit {
+            sheet_id: 1,
+            range: range("A2:C4"),
+            has_header: false,
+            case_sensitive: false,
+            owner: FilterOwner::Worksheet,
+            keys: vec![SortKey {
+                col_offset: 0,
+                descending: false,
+            }],
+        });
+        let mut wb = grid(rows, "");
+        round_trip(&mut wb, &[sort.clone(), set("B2", EditValue::Number(5.))]);
+        for (a, n) in [("A2", 1.), ("B2", 5.), ("B4", 30.)] {
+            assert_eq!(cell(&wb, a).value, num(n));
+        }
+        let mut wb = grid(rows, "");
+        round_trip(&mut wb, &[set("A2", EditValue::Number(0.)), sort]);
+        for (a, n) in [("A2", 0.), ("B2", 30.), ("B4", 20.)] {
+            assert_eq!(cell(&wb, a).value, num(n));
+        }
+    }
+
+    #[test]
+    fn style_bootstrap_and_rich_text() {
+        let mut wb = grid(
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><r><rPr><i/></rPr><t>Rich</t></r></is></c></row>"#,
+            "",
+        );
+        let mut patch = PackagePatch::default();
+        let links = part(wb.source_bytes(), RELS);
+        let id = bitefoundry_opc::parse_relationships(RELS, links.as_bytes())
+            .unwrap()
+            .into_iter()
+            .find(|r| r.rel_type.ends_with("/styles"))
+            .unwrap()
+            .id;
+        patch
+            .remove(STYLES)
+            .replace(
+                RELS,
+                bitefoundry_opc::remove_relationship_by_id(links.as_bytes(), &id)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .replace(
+                TYPES,
+                bitefoundry_opc::remove_content_type_override(
+                    part(wb.source_bytes(), TYPES).as_bytes(),
+                    STYLES,
+                )
+                .unwrap()
+                .unwrap(),
+            );
+        wb = reopen(
+            &OpcPackage::from_bytes(wb.source_bytes().to_vec(), Default::default())
+                .unwrap()
+                .save_patched_to_bytes(&patch)
+                .unwrap(),
+        );
+        round_trip(&mut wb, &[bold("A1:J100")]);
+        assert_eq!(wb.info().sheets[0].cell_count, 1000);
+        assert_eq!(cell(&wb, "A1").style_index, cell(&wb, "J100").style_index);
+        assert!(cell(&wb, "A1").style_index.is_some());
+        assert_eq!(cell(&wb, "A1").value, text("Rich"));
+        let x = part(wb.source_bytes(), SHEET1);
+        assert!(x.contains("<i/>") && x.contains("<b"));
+        assert!(part(wb.source_bytes(), RELS).contains("/styles"));
+        assert!(part(wb.source_bytes(), TYPES).contains("/xl/styles.xml"));
+    }
+
+    fn linked_grid() -> XlsxWorkbook {
+        let mut wb = grid(
+            r#"<row r="2"><c r="B2"><v>4</v></c></row><row r="4"><c r="C4"><v>9</v></c></row>
+        <row r="6"><c r="B6"><f>SUM($B$2:$B$5)</f><v>4</v></c></row>"#,
+            r#"<autoFilter ref="A1:C5"/><conditionalFormatting sqref="B2:B5"><cfRule type="expression" priority="1"><formula>B2&gt;2</formula></cfRule></conditionalFormatting>
+        <dataValidations count="1"><dataValidation sqref="C4 D4"/></dataValidations><hyperlinks><hyperlink ref="C4" location="A1"/></hyperlinks>"#,
+        );
+        let links = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="notes" Type="{REL}/comments" Target="../comments1.xml"/></Relationships>"#
+        );
+        let comments = format!(
+            r#"<comments xmlns="{NS}"><authors><author>A</author></authors><commentList><comment ref="C4" authorId="0"><text><t>note</t></text></comment></commentList></comments>"#
+        );
+        replace(&mut wb, &[(LINKS, &links), (NOTES, &comments)]);
+        wb
+    }
+    #[test]
+    fn worked_example_and_multipart_clear() {
+        let mut wb = linked_grid();
+        round_trip(&mut wb, &[insert(4, 2)]);
+        assert_eq!(cell(&wb, "B8").formula.as_deref(), Some("SUM($B$2:$B$7)"));
+        assert_eq!(
+            wb.view_meta().sheets[0].auto_filters[0].range,
+            range("A1:C7")
+        );
+        assert!(part(wb.source_bytes(), SHEET1).contains(r#"sqref="B2:B7""#));
+        assert!(part(wb.source_bytes(), NOTES).contains(r#"ref="C6""#));
+        let mut wb = linked_grid();
+        round_trip(&mut wb, &[clear("B2", ClearKind::Formats)]);
+        assert!(part(wb.source_bytes(), SHEET1).contains(r#"sqref="B3:B5""#));
+        round_trip(&mut wb, &[clear("B3:C5", ClearKind::All)]);
+        let x = part(wb.source_bytes(), SHEET1);
+        assert!(!x.contains("conditionalFormatting") && !x.contains("<hyperlink ref="));
+        assert!(x.contains(r#"sqref="D4""#));
+        assert!(!part(wb.source_bytes(), NOTES).contains("note"));
+        assert_eq!(cell(&wb, "C4").value, CellValue::Empty);
+    }
+
+    fn filter() -> XlsxEdit {
+        XlsxEdit::Filter(FilterEdit::SetColumn {
+            sheet_id: 1,
+            owner: FilterOwner::Worksheet,
+            col_offset: 0,
+            rule: FilterColumnRule::Values {
+                values: vec!["1".into()],
+                include_blank: false,
+            },
+        })
+    }
+    fn subtotal(code: u32) -> XlsxWorkbook {
+        grid(
+            &format!(
+                r#"<row r="2"><c r="A2"><v>1</v></c></row><row r="3"><c r="A3"><v>2</v></c></row>
+        <row r="4" hidden="1"><c r="A4"><v>1</v></c></row><row r="5"><c r="A5"><f>SUBTOTAL({code},A2:A4)</f><v>3</v></c></row>"#
+            ),
+            r#"<autoFilter ref="A1:A4"/>"#,
+        )
+    }
+    #[test]
+    fn filters_preserve_manual_rows() {
+        let mut wb = subtotal(109);
+        round_trip(&mut wb, &[filter()]);
+        assert_eq!(wb.view_meta().sheets[0].hidden_rows, [3, 4].into());
+        #[cfg(feature = "calc")]
+        assert_eq!(cell(&wb, "A5").value, num(1.));
+        #[cfg(not(feature = "calc"))]
+        assert_eq!(cell(&wb, "A5").value, CellValue::Empty);
+        round_trip(
+            &mut wb,
+            &[XlsxEdit::Filter(FilterEdit::ClearAllColumns {
+                sheet_id: 1,
+                owner: FilterOwner::Worksheet,
+            })],
+        );
+        assert_eq!(wb.view_meta().sheets[0].hidden_rows, [4].into());
+        #[cfg(feature = "calc")]
+        assert_eq!(cell(&wb, "A5").value, num(3.));
+    }
+    #[cfg(feature = "calc")]
+    #[test]
+    fn unsupported_visibility_defers_without_mutating_warm_session() {
+        let mut wb = subtotal(9);
+        let mut session = bitefoundry_xlsx::calc::CalcSession::open(&wb).unwrap();
+        let bytes = wb.source_bytes().to_vec();
+        assert!(matches!(
+            session.apply_edits_and_evaluate(&wb, &[filter()]),
+            Err(XlsxError::UncomputableFormula { .. })
+        ));
+        assert!(matches!(
+            wb.apply_edits_bytes(&[filter()], Default::default()),
+            Err(XlsxError::UncomputableFormula { .. })
+        ));
+        assert_eq!(bytes, wb.source_bytes());
+        let batch = wb
+            .apply_in_memory(
+                &[filter()],
+                &CalcDiff {
+                    deferred: true,
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .unwrap();
+        assert!(batch.outcome.deferred_recalc);
+        assert!(part(wb.source_bytes(), BOOK).contains("fullCalcOnLoad"));
+    }
+
+    fn query(text: &str, mode: FindMode) -> FindQuery {
+        FindQuery {
+            scope: FindScope::Workbook,
+            text: text.into(),
+            mode,
+            case_sensitive: false,
+            whole_cell: false,
+        }
+    }
+    #[test]
+    fn protected_actions_and_hidden_formulas() {
+        let mut wb = grid(
+            r#"<row r="1"><c r="A1"><f>123+1</f><v>124</v></c></row>"#,
+            "",
+        );
+        apply_batch(
+            &mut wb,
+            &[XlsxEdit::Format {
+                sheet_id: 1,
+                range: range("A1"),
+                patch: StylePatch {
+                    hidden: PatchField::Set(true),
+                    locked: PatchField::Set(false),
+                    ..Default::default()
+                },
+            }],
+        );
+        let sheet = part(wb.source_bytes(), SHEET1).replace(
+            "</worksheet>",
+            r#"<sheetProtection sheet="1" formatCells="0" formatRows="0"/></worksheet>"#,
+        );
+        let book = part(wb.source_bytes(), BOOK).replace(
+            "<sheets>",
+            r#"<workbookProtection lockStructure="1"/><sheets>"#,
+        );
+        replace(&mut wb, &[(SHEET1, &sheet), (BOOK, &book)]);
+        assert!(!wb.is_cell_locked("Sheet1", c("A1")).unwrap());
+        assert!(cell(&wb, "A1").formula.is_none());
+        let f = query("123", FindMode::Formulas);
+        assert!(wb.find_cells(&f).unwrap().is_empty());
+        assert!(wb.plan_replace(&f, "x").unwrap().edits.is_empty());
+        let plan = wb
+            .plan_replace(&query("124", FindMode::Values), "x")
+            .unwrap();
+        assert_eq!(plan.skipped_formulas, 1);
+        assert!(plan.edits.is_empty());
+        let opts = Default::default();
+        wb.apply_edits_bytes(
+            &[
+                bold("B1"),
+                XlsxEdit::Rows(AxisEdit::Resize {
+                    sheet_id: 1,
+                    start: 1,
+                    end: 1,
+                    size: 20.,
+                }),
+            ],
+            opts,
+        )
+        .unwrap();
+        assert!(matches!(
+            wb.apply_edits_bytes(&[insert(1, 1)], opts),
+            Err(XlsxError::ProtectedSheet { .. })
+        ));
+        assert!(matches!(
+            wb.apply_edits_bytes(
+                &[XlsxEdit::Sheet(SheetEdit::Rename {
+                    sheet_id: 1,
+                    new_name: "New".into()
+                })],
+                opts
+            ),
+            Err(XlsxError::ProtectedWorkbook)
+        ));
+    }
+    #[test]
+    fn mixed_force_unprotect_leaves_downstream_locked() {
+        let p = r#"</sheetData><sheetProtection sheet="1"/>"#;
+        let wb = reopen(&synth(
+            "budget_kr.xlsx",
+            &[(SHEET1, "</sheetData>", p), (SHEET2, "</sheetData>", p)],
+        ));
+        let (bytes, _) = wb
+            .apply_edits_bytes(
+                &[bold("B2"), set("B2", EditValue::Number(5.))],
+                EditOptions {
+                    force_unprotect: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let wb = reopen(&bytes);
+        assert!(!wb.sheet_protection("예산").unwrap().protected);
+        assert!(wb.sheet_protection("요약").unwrap().protected);
+        #[cfg(feature = "calc")]
+        assert_eq!(
+            wb.get_cell("요약", c("B2")).unwrap().value,
+            num(3005. * 1.1)
+        );
+    }
+    #[test]
+    fn signature_strip_in_delta() {
+        let mut wb = XlsxWorkbook::create_blank().unwrap();
+        replace(&mut wb, &[("_xmlsignatures/sig1.xml", "<Signature/>")]);
+        let original = snapshot(&wb);
+        assert!(wb
+            .apply_edits_bytes(&[freeze()], Default::default())
+            .is_err());
+        let batch = wb
+            .apply_in_memory(
+                &[freeze()],
+                &Default::default(),
+                EditOptions {
+                    strip_signatures: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let BatchReplay::PartDelta {
+            before,
+            after,
+            stripped_signatures,
+        } = batch.replay
+        else {
+            panic!()
+        };
+        assert!(stripped_signatures);
+        assert_eq!(after["_xmlsignatures/sig1.xml"], None);
+        wb.apply_part_delta(&before, false).unwrap();
+        assert_eq!(snapshot(&wb), original);
+        assert!(wb.apply_part_delta(&after, false).is_err());
+        wb.apply_part_delta(&after, true).unwrap();
+        assert!(!wb.info().digitally_signed);
+    }
+    #[test]
+    fn view_and_styles_keep_chain_even_in_1904() {
+        let wb = open("budget_date1904.xlsx");
+        let (bytes, out) = wb
+            .apply_edits_bytes(&[bold("A1"), freeze()], Default::default())
+            .unwrap();
+        assert!(!out.deferred_recalc && !out.calc_chain_removed && out.recalculated.is_empty());
+        assert_eq!(
+            part(&bytes, "xl/calcChain.xml"),
+            part(wb.source_bytes(), "xl/calcChain.xml")
+        );
+        #[cfg(feature = "calc")]
+        assert!(matches!(
+            wb.apply_edits_bytes(&[insert(2, 1)], Default::default()),
+            Err(XlsxError::Date1904RecalcUnsupported)
+        ));
+    }
+    #[test]
+    fn names_and_post_shift_formula() {
+        let mut wb = XlsxWorkbook::create_blank().unwrap();
+        round_trip(
+            &mut wb,
+            &[
+                set("A1", EditValue::Number(3.)),
+                XlsxEdit::Name(NameEdit::Set {
+                    name: "Amount".into(),
+                    formula: "Sheet1!$A$1".into(),
+                    local_sheet_id: Some(0),
+                    hidden: false,
+                }),
+                set("B2", EditValue::Formula("=sum(Amount,A1)".into())),
+                insert(2, 1),
+            ],
+        );
+        assert_eq!(cell(&wb, "B2").value, CellValue::Empty);
+        #[cfg(feature = "calc")]
+        {
+            assert_eq!(cell(&wb, "B3").formula.as_deref(), Some("SUM(Amount,A1)"));
+            assert_eq!(cell(&wb, "B3").value, num(6.));
+        }
+    }
+    #[cfg(not(feature = "calc"))]
+    #[test]
+    fn deferred_strips_only_dependencies_and_keeps_value_replace() {
+        let wb = grid(
+            r#"<row r="1"><c r="A1"><v>12</v></c><c r="B1"><f>SUM(A1:A4)</f><v>12</v></c><c r="C1"><f>B1+1</f><v>13</v></c><c r="D1"><f>7+1</f><v>8</v></c></row>"#,
+            "",
+        );
+        assert!(matches!(
+            wb.plan_replace(&query("SUM", FindMode::Formulas), "MAX"),
+            Err(XlsxError::CalcUnavailable)
+        ));
+        let edits = wb
+            .plan_replace(&query("12", FindMode::Values), "15")
+            .unwrap()
+            .edits;
+        assert_eq!(edits.len(), 1);
+        let (bytes, out) = wb.apply_edits_bytes(&edits, Default::default()).unwrap();
+        assert!(out.deferred_recalc);
+        let saved = reopen(&bytes);
+        assert_eq!(cell(&saved, "A1").value, num(15.));
+        assert_eq!(cell(&saved, "B1").value, CellValue::Empty);
+        assert_eq!(cell(&saved, "C1").value, CellValue::Empty);
+        assert_eq!(cell(&saved, "D1").value, num(8.));
+        assert!(part(&bytes, BOOK).contains(r#"fullCalcOnLoad="1""#));
+        let (bytes, _) = open("budget_kr.xlsx")
+            .apply_edits_bytes(&[insert(2, 1)], Default::default())
+            .unwrap();
+        assert!(!part(&bytes, RELS).contains("calcChain"));
+        assert!(!part(&bytes, TYPES).contains("calcChain"));
+        assert!(!raw_entries(&bytes)
+            .iter()
+            .any(|e| e.name.contains("calcChain")));
+    }
+
+    #[test]
+    fn manual_filter_overlap_survives_reload_and_replay() {
+        let mut wb = subtotal(109);
+        let hide = XlsxEdit::Rows(AxisEdit::SetHidden {
+            sheet_id: 1,
+            start: 3,
+            end: 3,
+            hidden: true,
+        });
+        apply_batch(&mut wb, &[hide]);
+        round_trip(&mut wb, &[filter()]);
+        apply_batch(&mut wb, &[set("D1", EditValue::Bool(true))]);
+        apply_batch(
+            &mut wb,
+            &[XlsxEdit::Filter(FilterEdit::ClearAllColumns {
+                sheet_id: 1,
+                owner: FilterOwner::Worksheet,
+            })],
+        );
+        assert_eq!(wb.view_meta().sheets[0].hidden_rows, [3, 4].into());
+    }
+
+    #[cfg(feature = "calc")]
+    #[test]
+    fn working_table_visibility_and_structured_references() {
+        let mut wb = grid(
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>Cost</t></is></c></row>
+        <row r="2"><c r="A2"><v>1</v></c></row><row r="3"><c r="A3"><v>2</v></c></row>
+        <row r="4"><c r="A4"><f>SUBTOTAL(9,A2:A3)</f><v>3</v></c><c r="B4"><f>SUM(Sales[Cost])</f><v>3</v></c></row>"#,
+            r#"<tableParts count="1"><tablePart r:id="t"/></tableParts>"#,
+        );
+        let links = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="t" Type="{REL}/table" Target="../tables/table1.xml"/></Relationships>"#
+        );
+        let table = format!(
+            r#"<table xmlns="{NS}" ref="A1:A4" name="Sales" displayName="Sales" totalsRowCount="1"><autoFilter ref="A1:A3"/><tableColumns count="1"><tableColumn id="1" name="Cost" totalsRowFunction="sum"/></tableColumns></table>"#
+        );
+        replace(
+            &mut wb,
+            &[(LINKS, &links), ("xl/tables/table1.xml", &table)],
+        );
+        let mut f = filter();
+        if let XlsxEdit::Filter(FilterEdit::SetColumn { owner, .. }) = &mut f {
+            *owner = FilterOwner::Table { rel_id: "t".into() };
+        }
+        round_trip(&mut wb, &[set("A3", EditValue::Number(5.)), f]);
+        assert_eq!(wb.view_meta().sheets[0].hidden_rows, [3].into());
+        assert_eq!(cell(&wb, "A4").value, num(1.));
+        assert_eq!(cell(&wb, "B4").value, num(6.));
+    }
+
+    #[cfg(feature = "calc")]
+    #[test]
+    fn warm_structural_edits_evaluate_once_on_final_grid() {
+        use bitefoundry_xlsx::calc::CalcSession;
+        let mut wb = grid(
+            r#"<row r="2"><c r="A2"><v>3</v></c><c r="B2"><f>A2*2</f><v>6</v></c></row>"#,
+            "",
+        );
+        let mut session = CalcSession::open(&wb).unwrap();
+        let edits = [insert(2, 1), set("A3", EditValue::Number(8.))];
+        let diff = session.apply_edits_and_evaluate(&wb, &edits).unwrap();
+        assert_eq!(diff.updates.len(), 1);
+        assert_eq!(diff.updates[0].coord, c("B3"));
+        wb.apply_in_memory(&edits, &diff, Default::default())
+            .unwrap();
+        assert_eq!(cell(&wb, "B3").value, num(16.));
+        assert_eq!(session.recalculate_all(&wb).unwrap(), CalcDiff::default());
+        let err = session.apply_edits_and_evaluate(
+            &wb,
+            &[
+                set("A3", EditValue::Number(2.)),
+                set("A4", EditValue::Number(f64::NAN)),
+            ],
+        );
+        assert!(err.is_err());
+        assert_eq!(session.recalculate_all(&wb).unwrap(), CalcDiff::default());
+    }
 }

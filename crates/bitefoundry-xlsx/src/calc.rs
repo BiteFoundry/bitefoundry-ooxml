@@ -1,4 +1,7 @@
+use crate::patch::{batch_calc_policy, CalcPolicy};
 use crate::reader;
+use crate::struct_edit::WorkingParts;
+use crate::types::FilterOwner;
 use crate::types::{
     CalcCellUpdate, CalcDiff, CellCoord, CellRange, CellValue, ClearKind, EditValue, FormulaKind,
     FormulaWriteMode, XlsxEdit, XlsxError,
@@ -16,6 +19,7 @@ use ironcalc_base::expressions::{
 };
 use ironcalc_base::language::get_default_language;
 use ironcalc_base::types::{ArrayKind, Cell, FormulaValue, SpillValue, Worksheet};
+use ironcalc_base::types::{DefinedName, Table, TableColumn};
 use ironcalc_base::Model;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,14 +47,12 @@ impl CalcSession {
         };
         let model = match imported {
             Some(book) => Model::from_workbook(book, "en").map_err(engine_error)?,
-            None => from_reader(wb)?,
+            None => from_reader(wb, &WorkingParts::new(&wb.package))?,
         };
-        if model.workbook.get_worksheet_names() != wb.sheet_names() {
-            return Err(reader::xml_err(
-                &wb.workbook_part,
-                "IronCalc worksheet order mismatch",
-            ));
-        }
+        Self::from_model(wb, model)
+    }
+
+    fn from_model(wb: &XlsxWorkbook, model: Model<'static>) -> Result<Self, XlsxError> {
         let mut session = Self {
             model,
             sheet_id_to_index: BTreeMap::new(),
@@ -90,6 +92,37 @@ impl CalcSession {
     // A previous evaluation may have resized a spill before its diff was applied.
     // Use the saved ranges and visit only materialized followers.
     fn load_cache(&mut self, wb: &XlsxWorkbook) -> Result<(), XlsxError> {
+        if self.model.workbook.get_worksheet_names() != wb.sheet_names()
+            || self
+                .index_to_sheet_id
+                .iter()
+                .copied()
+                .ne(wb.info.sheets.iter().map(|s| s.sheet_id))
+        {
+            return Err(reader::xml_err(
+                &wb.workbook_part,
+                "IronCalc worksheet order mismatch",
+            ));
+        }
+        for (s, ws) in wb.info.sheets.iter().zip(&self.model.workbook.worksheets) {
+            let actual: BTreeSet<_> = ws
+                .sheet_data
+                .cells()
+                .filter_map(|(r, c, v)| v.has_formula().then_some(from_position((r, c))))
+                .collect();
+            let expected = wb.parsed[&s.part_path]
+                .cells
+                .iter()
+                .filter(|v| v.formula.is_some())
+                .map(|v| v.coord)
+                .collect();
+            if actual != expected {
+                return Err(reader::xml_err(
+                    &s.part_path,
+                    "IronCalc formula coordinates or sheet order mismatch",
+                ));
+            }
+        }
         self.cached.clear();
         self.spills.clear();
         for info in &wb.info().sheets {
@@ -126,8 +159,37 @@ impl CalcSession {
             .ok_or_else(|| XlsxError::SheetNotFound(id.to_string()))
     }
 
-    /// Evaluate once after applying the edits in order. Reopen after a failed batch.
+    /// Evaluate once, committing the new model only on success.
     pub fn apply_edits_and_evaluate(
+        &mut self,
+        wb: &XlsxWorkbook,
+        edits: &[XlsxEdit],
+    ) -> Result<CalcDiff, XlsxError> {
+        let policy = batch_calc_policy(edits, wb);
+        if edits
+            .iter()
+            .any(|e| !matches!(e, XlsxEdit::Set { .. } | XlsxEdit::Clear { .. }))
+        {
+            let mut w = WorkingParts::new(&wb.package);
+            let (live, _, _) = wb.stage(&mut w, edits, Default::default(), true)?;
+            let (diff, next) = evaluate_working(wb, &live, &w, edits, policy)?;
+            if let Some(next) = next {
+                *self = next;
+            }
+            return Ok(diff);
+        }
+        if policy == CalcPolicy::None {
+            return Ok(CalcDiff::default());
+        }
+        let original = self.model.workbook.clone();
+        let result = self.apply_cells(wb, edits);
+        if result.is_err() {
+            self.model = Model::from_workbook(original, "en").map_err(engine_error)?;
+        }
+        result
+    }
+
+    fn apply_cells(
         &mut self,
         wb: &XlsxWorkbook,
         edits: &[XlsxEdit],
@@ -202,6 +264,12 @@ impl CalcSession {
     }
 
     fn diff(&mut self, wb: &XlsxWorkbook, formulas: &BTreeSet<Key>) -> Result<CalcDiff, XlsxError> {
+        let filtered = wb.parsed.values().any(|d| {
+            d.view
+                .auto_filters
+                .iter()
+                .any(|f| f.owner == FilterOwner::Worksheet && !f.columns.is_empty())
+        });
         let mut diff = CalcDiff::default();
         let mut spills = BTreeMap::new();
         let mut cached = BTreeMap::new();
@@ -239,6 +307,17 @@ impl CalcSession {
                     }
                     _ => continue,
                 };
+                if let Some(i) = cell.get_formula().filter(|_| filtered) {
+                    let node = &self.model.parsed_formulas[idx][i as usize].0;
+                    let f = serialize(node, ws, coord, false);
+                    let mut codes = f
+                        .split("SUBTOTAL(")
+                        .skip(1)
+                        .filter_map(|a| a.split_once(','));
+                    if codes.any(|(n, _)| !matches!(n.trim().parse::<u32>(), Ok(101..=111))) {
+                        return Err(fail("worksheet AutoFilter cannot distinguish filtered and manually hidden rows".into()));
+                    }
+                }
                 let write = formulas.contains(&key) && owner_anchor.is_none();
                 let resized = owner_anchor.is_none() && self.spills.get(&key) != spills.get(&key);
                 let entry = (value, owner_anchor);
@@ -543,7 +622,7 @@ fn clear_sparse(wb: &XlsxWorkbook, ws: &mut Worksheet, range: CellRange) -> Resu
     Ok(())
 }
 
-fn from_reader(wb: &XlsxWorkbook) -> Result<Model<'static>, XlsxError> {
+fn from_reader(wb: &XlsxWorkbook, w: &WorkingParts) -> Result<Model<'static>, XlsxError> {
     let mut model = Model::new_empty("workbook", "en", "UTC", "en").map_err(engine_error)?;
     // Create every tab before parsing any cross-sheet references.
     for (index, sheet) in wb.info().sheets.iter().enumerate() {
@@ -554,6 +633,78 @@ fn from_reader(wb: &XlsxWorkbook) -> Result<Model<'static>, XlsxError> {
         }
         .map_err(engine_error)?;
     }
+    for name in &wb.defined_names {
+        let sheet_id =
+            if let Some(local) = name.local_sheet_id {
+                let Some(i) = wb.info.sheets.iter().position(|s| {
+                    wb.parsed[&s.part_path].view.workbook_tab_index == local as usize
+                }) else {
+                    continue;
+                };
+                Some(model.workbook.worksheets[i].sheet_id)
+            } else {
+                None
+            };
+        model.workbook.defined_names.push(DefinedName {
+            name: name.name.clone(),
+            formula: name.formula.clone(),
+            sheet_id,
+        });
+    }
+    for (index, sheet) in wb.info.sheets.iter().enumerate() {
+        for &row in &wb.parsed[&sheet.part_path].view.hidden_rows {
+            model.workbook.worksheets[index]
+                .set_row_hidden(row as i32, true)
+                .map_err(engine_error)?;
+        }
+        for rel in w
+            .rels(&sheet.part_path)?
+            .iter()
+            .filter(|r| reader::rel_kind(r) == Some("table"))
+        {
+            let part = bitefoundry_opc::resolve_rel_target(&sheet.part_path, &rel.target)?;
+            let mut table = None;
+            reader::walk(&part, &w.xml(&part)?, |path, n| {
+                let Some(e) = n.tag else { return Ok(()) };
+                let attr = |key| reader::attr(&part, e, key);
+                match (path, &mut table) {
+                    ("/table", _) => {
+                        let name = attr("name")?.or(attr("displayName")?).unwrap_or_default();
+                        table = Some(Table {
+                            name: name.clone(),
+                            display_name: attr("displayName")?.unwrap_or(name),
+                            sheet_name: sheet.name.clone(),
+                            reference: attr("ref")?.unwrap_or_default(),
+                            totals_row_count: reader::number(&part, e, "totalsRowCount")?
+                                .unwrap_or(0),
+                            header_row_count: reader::number(&part, e, "headerRowCount")?
+                                .unwrap_or(1),
+                            header_row_dxf_id: None,
+                            data_dxf_id: None,
+                            totals_row_dxf_id: None,
+                            columns: vec![],
+                            style_info: Default::default(),
+                            has_filters: false,
+                        });
+                    }
+                    ("/table/autoFilter/filterColumn", Some(t)) => t.has_filters = true,
+                    ("/table/tableColumns/tableColumn", Some(t)) => t.columns.push(TableColumn {
+                        id: reader::number(&part, e, "id")?.unwrap_or(t.columns.len() as u32 + 1),
+                        name: attr("name")?.unwrap_or_default(),
+                        totals_row_function: attr("totalsRowFunction")?,
+                        totals_row_label: attr("totalsRowLabel")?,
+                        ..Default::default()
+                    }),
+                    _ => {}
+                }
+                Ok(())
+            })?;
+            if let Some(table) = table {
+                model.workbook.tables.insert(table.name.clone(), table);
+            }
+        }
+    }
+    let mut model = Model::from_workbook(model.workbook, "en").map_err(engine_error)?;
     for (index, sheet) in wb.info().sheets.iter().enumerate() {
         let idx = index as u32;
         let grid = wb.read_sheet_internal(&sheet.name)?;
@@ -645,26 +796,64 @@ fn dimensions(range: CellRange) -> (i32, i32) {
     )
 }
 
-pub(crate) fn evaluate_batch(wb: &XlsxWorkbook, edits: &[XlsxEdit]) -> Result<CalcDiff, XlsxError> {
-    if edits.iter().all(|e| {
-        matches!(
-            e,
-            XlsxEdit::Clear {
-                kind: ClearKind::Formats,
-                ..
-            }
-        )
-    }) || (wb.info().date1904
-        && wb.info().sheets.iter().all(|s| s.formula_count == 0)
-        && !edits.iter().any(|e| {
-            matches!(
-                e,
-                XlsxEdit::Set {
-                    value: EditValue::Formula(_),
-                    ..
+pub(crate) fn evaluate_working(
+    original: &XlsxWorkbook,
+    wb: &XlsxWorkbook,
+    w: &WorkingParts,
+    edits: &[XlsxEdit],
+    policy: CalcPolicy,
+) -> Result<(CalcDiff, Option<CalcSession>), XlsxError> {
+    if policy == CalcPolicy::None {
+        return Ok((CalcDiff::default(), None));
+    }
+    let formulas = wb.info.sheets.iter().any(|s| s.formula_count != 0);
+    if formulas && wb.info.date1904 {
+        return Err(XlsxError::Date1904RecalcUnsupported);
+    }
+    let mut session = CalcSession::from_model(wb, from_reader(wb, w)?)?;
+    if !formulas {
+        return Ok((CalcDiff::default(), Some(session)));
+    }
+    let mut normalize = BTreeSet::new();
+    if edits.iter().any(writes_formula) {
+        for s in &wb.info.sheets {
+            let old = original.parsed.get(&s.part_path);
+            let existing: BTreeSet<_> = old
+                .into_iter()
+                .flat_map(|d| &d.cells)
+                .filter(|c| c.v.is_none())
+                .map(|c| (c.coord, &c.formula))
+                .collect();
+            for c in &wb.parsed[&s.part_path].cells {
+                if c.formula.is_some()
+                    && c.v.is_none()
+                    && !existing.contains(&(c.coord, &c.formula))
+                {
+                    normalize.insert((s.sheet_id, c.coord));
                 }
-            )
-        }))
+            }
+        }
+    }
+    session.model.evaluate();
+    let diff = session.diff(wb, &normalize)?;
+    Ok((diff, Some(session)))
+}
+
+fn writes_formula(edit: &XlsxEdit) -> bool {
+    matches!(
+        edit,
+        XlsxEdit::Set {
+            value: EditValue::Formula(_),
+            ..
+        }
+    )
+}
+
+pub(crate) fn evaluate_batch(wb: &XlsxWorkbook, edits: &[XlsxEdit]) -> Result<CalcDiff, XlsxError> {
+    if batch_calc_policy(edits, wb) == CalcPolicy::None
+        || (wb.info().date1904
+            && wb.info().sheets.iter().all(|s| s.formula_count == 0)
+            && !edits.iter().any(writes_formula))
     {
         return Ok(CalcDiff::default());
     }

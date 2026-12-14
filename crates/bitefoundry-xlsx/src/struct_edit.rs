@@ -119,7 +119,6 @@ pub(crate) struct WorkingParts<'a> {
 }
 
 impl<'a> WorkingParts<'a> {
-    #[allow(dead_code)] // Called by the batch integrator.
     pub(crate) fn new(package: &'a OpcPackage) -> Self {
         Self {
             package,
@@ -143,14 +142,14 @@ impl<'a> WorkingParts<'a> {
     pub(crate) fn put(&mut self, path: &str, x: impl Into<Vec<u8>>) {
         self.parts.insert(path.into(), Some(x.into()));
     }
-    fn remove(&mut self, path: &str) {
+    pub(crate) fn remove(&mut self, path: &str) {
         if self.package.has_part(path) {
             self.parts.insert(path.into(), None);
         } else {
             self.parts.remove(path);
         }
     }
-    fn rels(&self, path: &str) -> Result<Vec<Relationship>> {
+    pub(crate) fn rels(&self, path: &str) -> Result<Vec<Relationship>> {
         let rp = rels_path_for(path);
         if !self.has(&rp) {
             return Ok(vec![]);
@@ -187,7 +186,6 @@ impl<'a> WorkingParts<'a> {
         Ok(tabs)
     }
 
-    #[allow(dead_code)] // Structural arm of the sequential batch dispatcher.
     pub(crate) fn apply(&mut self, edit: &XlsxEdit, i: usize, opts: EditOptions) -> Result {
         let force = opts.force_unprotect;
         match edit {

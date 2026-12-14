@@ -27,8 +27,9 @@ use std::path::Path;
 
 /// An opened `.xlsx` / `.xlsm` workbook backed by a lossless [`OpcPackage`].
 pub struct XlsxWorkbook {
-    pub(crate) package: OpcPackage,
+    pub(crate) package: std::sync::Arc<OpcPackage>,
     pub(crate) info: WorkbookInfo,
+    pub(crate) manual_rows: BTreeMap<u32, std::collections::BTreeSet<u32>>,
     pub(crate) active_tab: usize,
     pub(crate) shared_strings: Vec<String>,
     pub(crate) workbook_part: String,
