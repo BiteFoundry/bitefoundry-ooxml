@@ -4,11 +4,12 @@ use crate::types::{
     FormulaWriteMode, XlsxEdit, XlsxError,
 };
 use crate::XlsxWorkbook;
+pub use ironcalc_base::expressions::parser::{CompletionContext, ExpectedTokens};
 use ironcalc_base::expressions::{
     parser::{
         new_parser_english,
         stringify::{to_excel_array_formula_string, to_excel_string},
-        CompletionContext, Node,
+        Node,
     },
     token::{get_error_by_english_name, Error as CalcError},
     types::{Area, CellReferenceRC},
@@ -161,6 +162,14 @@ impl CalcSession {
                     let (row, col) = position(*coord);
                     release_array(&mut self.model.workbook.worksheets[index as usize], *coord)?;
                     match value {
+                        EditValue::Error(s) => {
+                            let error = get_error_by_english_name(crate::xml_util::error_literal(
+                                s, *coord,
+                            )?)
+                            .unwrap_or(CalcError::ERROR);
+                            let ws = &mut self.model.workbook.worksheets[index as usize];
+                            ws.set_cell_with_error(row, col, error, ws.get_style(row, col))
+                        }
                         EditValue::Number(n) => {
                             self.model.update_cell_with_number(index, row, col, *n)
                         }
@@ -181,6 +190,7 @@ impl CalcSession {
                     }
                     .map_err(engine_error)?;
                 }
+                _ => return Err(crate::struct_edit::unsupported()),
             }
             changed = true;
         }
