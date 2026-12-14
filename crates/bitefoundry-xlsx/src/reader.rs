@@ -1,5 +1,6 @@
 use crate::coords::shift_formula;
 use crate::format::format_cell_display;
+use crate::struct_edit::WorkingParts;
 use crate::styles::{parse_styles, StylesTable};
 use crate::types::*;
 use crate::xml_util::unescape_xstring;
@@ -107,7 +108,15 @@ pub(crate) fn rel_kind(rel: &Relationship) -> Option<&str> {
 }
 
 pub(crate) fn load_workbook(package: OpcPackage) -> Result<XlsxWorkbook, XlsxError> {
-    let root = relationships(&package, "")?;
+    let package = std::sync::Arc::new(package);
+    read_working(&package, &WorkingParts::new(&package))
+}
+
+pub(crate) fn read_working(
+    package: &std::sync::Arc<OpcPackage>,
+    w: &WorkingParts,
+) -> Result<XlsxWorkbook, XlsxError> {
+    let root = relationships(package, "")?;
     let doc = root
         .iter()
         .find(|r| rel_kind(r) == Some("officeDocument"))
@@ -119,7 +128,7 @@ pub(crate) fn load_workbook(package: OpcPackage) -> Result<XlsxWorkbook, XlsxErr
         })?;
     let workbook_part = resolve_rel_target("", &doc.target)?;
     let part = workbook_part.as_str();
-    let rels = relationships(&package, part)?;
+    let rels = w.rels(part)?;
     let related = |kind: &str| -> Result<Option<String>, XlsxError> {
         Ok(rels
             .iter()
@@ -127,22 +136,22 @@ pub(crate) fn load_workbook(package: OpcPackage) -> Result<XlsxWorkbook, XlsxErr
             .map(|r| resolve_rel_target(part, &r.target))
             .transpose()?)
     };
-    let styles_path = related("styles")?.filter(|p| package.has_part(p));
+    let styles_path = related("styles")?.filter(|p| w.has(p));
     let strings_path = related("sharedStrings")?;
     let mut incompatible = part != WORKBOOK
         || strings_path
             .as_deref()
             .is_some_and(|p| p != "xl/sharedStrings.xml");
     let styles = match styles_path.as_deref() {
-        Some(p) => parse_styles(p, &package.read_part_xml_utf8(p)?)?,
+        Some(p) => parse_styles(p, &w.xml(p)?)?,
         None => StylesTable::default(),
     };
     let shared_strings = match strings_path {
-        Some(p) => parse_shared_strings(&p, &package.read_part_xml_utf8(&p)?)?,
+        Some(p) => parse_shared_strings(&p, &w.xml(&p)?)?,
         None => Vec::new(),
     };
     let dynamic = match related("sheetMetadata")? {
-        Some(p) => dynamic_indices(&p, &package.read_part_xml_utf8(&p)?)?,
+        Some(p) => dynamic_indices(&p, &w.xml(&p)?)?,
         None => HashSet::new(),
     };
     let mut protection = WorkbookProtection::default();
@@ -153,7 +162,7 @@ pub(crate) fn load_workbook(package: OpcPackage) -> Result<XlsxWorkbook, XlsxErr
     let mut tab_ids = HashSet::new();
     let mut sheets = Vec::new();
     let mut parsed = BTreeMap::new();
-    walk(part, &package.read_part_xml_utf8(part)?, |path, node| {
+    walk(part, &w.xml(part)?, |path, node| {
         let Some(e) = node.tag else {
             if path == "/workbook/definedNames/definedName" {
                 defined_names.last_mut().unwrap().formula = text(part, node.content)?;
@@ -193,14 +202,9 @@ pub(crate) fn load_workbook(package: OpcPackage) -> Result<XlsxWorkbook, XlsxErr
                 }
                 let part_path = resolve_rel_target(part, &rel.target)?;
                 let name = attr(part, e, "name")?.unwrap_or_default();
-                let mut data = parse_sheet(
-                    &part_path,
-                    &package.read_part_xml_utf8(&part_path)?,
-                    &name,
-                    &dynamic,
-                )?;
+                let mut data = parse_sheet(&part_path, &w.xml(&part_path)?, &name, &dynamic)?;
                 data.view.workbook_tab_index = total_tabs - 1;
-                crate::sort_filter::read_tables(&package, &part_path, &mut data.view)?;
+                crate::sort_filter::read_tables(w, &part_path, &mut data.view)?;
                 data.view.sheet_id = sheet_id;
                 data.view.name = name.clone();
                 data.view.visibility = match attr(part, e, "state")?.as_deref() {
@@ -232,7 +236,8 @@ pub(crate) fn load_workbook(package: OpcPackage) -> Result<XlsxWorkbook, XlsxErr
         digitally_signed: package.is_digitally_signed()?.is_some(),
     };
     Ok(XlsxWorkbook {
-        package,
+        package: package.clone(),
+        manual_rows: BTreeMap::new(),
         info,
         active_tab: active_tab.unwrap_or_default(),
         shared_strings,

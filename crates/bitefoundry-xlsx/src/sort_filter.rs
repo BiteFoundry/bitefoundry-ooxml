@@ -1,14 +1,12 @@
 use crate::coords::{contains, range_text, transform_formula_at, TransformKind};
-use crate::reader::{
-    self, attr, flag, number, rel_kind, relationships, walk, ParsedSheet, RawCell,
-};
+use crate::reader::{self, attr, flag, number, rel_kind, walk, ParsedSheet, RawCell};
 use crate::struct_edit::{insert_worksheet_child_ordered, WorkingParts};
 use crate::styles::StylesTable;
 use crate::xml_util::{
     self as xml, attribute, elements, prefix, splice, xml_escape_attr, xml_escape_text, Element,
 };
 use crate::{types::*, XlsxWorkbook};
-use bitefoundry_opc::{rels_path_for, resolve_rel_target, OpcPackage};
+use bitefoundry_opc::{rels_path_for, resolve_rel_target};
 use quick_xml::events::BytesStart;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -324,18 +322,19 @@ impl FilterReader {
 }
 
 pub(crate) fn read_tables(
-    package: &OpcPackage,
+    package: &WorkingParts,
     sheet: &str,
     view: &mut SheetViewMeta,
 ) -> Result<(), XlsxError> {
-    if package.has_part(&rels_path_for(sheet)) {
-        for rel in relationships(package, sheet)?
+    if package.has(&rels_path_for(sheet)) {
+        for rel in package
+            .rels(sheet)?
             .into_iter()
             .filter(|r| rel_kind(r) == Some("table"))
         {
             let part = resolve_rel_target(sheet, &rel.target)?;
             let mut filter = FilterReader::default();
-            walk(&part, &package.read_part_xml_utf8(&part)?, |path, node| {
+            walk(&part, &package.xml(&part)?, |path, node| {
                 if let Some(e) = node.tag {
                     filter.read(&part, path, e)?;
                 }
@@ -511,11 +510,18 @@ pub(crate) fn evaluate_filter_hidden_rows(
 /// Infer only on first open. Keep the result across subsequent edits, since
 /// a single hidden bit cannot distinguish manual and filter overlap.
 pub fn infer_hidden_reasons(wb: &XlsxWorkbook, sheet_id: u32) -> Result<HiddenRowReasons> {
+    infer_working(&WorkingParts::new(&wb.package), wb, sheet_id)
+}
+pub(crate) fn infer_working(
+    w: &WorkingParts,
+    wb: &XlsxWorkbook,
+    sheet_id: u32,
+) -> Result<HiddenRowReasons> {
     let part = &sheet(wb, sheet_id)?.part_path;
     let d = &wb.parsed[part];
     let view = &d.view;
     let filter = if view.auto_filters.iter().any(|f| f.totals_row_count != 0) {
-        Target::load(&WorkingParts::new(&wb.package), wb, sheet_id)?.filtered(wb, d)?
+        Target::load(w, wb, sheet_id)?.filtered(wb, d)?
     } else {
         evaluate_filter_hidden_rows(&view.auto_filters, &values(wb, &wb.styles, part, d, None)?)
     };
@@ -526,7 +532,7 @@ pub fn infer_hidden_reasons(wb: &XlsxWorkbook, sheet_id: u32) -> Result<HiddenRo
     reasons.filter.retain(|r| view.hidden_rows.contains(r));
     if !view.row_outline.is_empty() {
         let mut below = true;
-        walk(part, &wb.package.read_part_xml_utf8(part)?, |path, n| {
+        walk(part, &w.xml(part)?, |path, n| {
             if let ("/worksheet/sheetPr/outlinePr", Some(e)) = (path, n.tag) {
                 below = flag(part, e, "summaryBelow", true)?
             }
@@ -553,6 +559,11 @@ pub fn infer_hidden_reasons(wb: &XlsxWorkbook, sheet_id: u32) -> Result<HiddenRo
         .difference(&reasons.union())
         .copied()
         .collect();
+    if let Some(manual) = wb.manual_rows.get(&sheet_id) {
+        reasons
+            .manual
+            .extend(manual.intersection(&view.hidden_rows));
+    }
     Ok(reasons)
 }
 
@@ -937,7 +948,6 @@ fn add_rows(
     Ok(splice(x, changes))
 }
 
-#[allow(dead_code)] // Called by the sequential batch dispatcher.
 pub(crate) fn apply_filter_edit(
     w: &mut WorkingParts,
     wb: &XlsxWorkbook,
@@ -988,7 +998,7 @@ pub(crate) fn apply_filter_edit(
     t.save(w, wb, reasons, opts)
 }
 
-fn intersects(a: CellRange, b: CellRange) -> bool {
+pub(crate) fn intersects(a: CellRange, b: CellRange) -> bool {
     a.start.col <= b.end.col
         && b.start.col <= a.end.col
         && a.start.row <= b.end.row
@@ -1251,7 +1261,19 @@ fn local<'a>(n: &Element, x: &'a str) -> &'a str {
         .unwrap()
 }
 
+pub(crate) fn clear_notes(x: &str, kind: &str, r: CellRange) -> Result<String> {
+    edit_refs(x, kind, r, None)
+}
+
 fn moved_refs(x: &str, kind: &str, r: CellRange, map: &BTreeMap<u32, u32>) -> Result<String> {
+    edit_refs(x, kind, r, Some(map))
+}
+fn edit_refs(
+    x: &str,
+    kind: &str,
+    r: CellRange,
+    map: Option<&BTreeMap<u32, u32>>,
+) -> Result<String> {
     let ns = elements(x)?;
     let mut changes = vec![];
     for (i, n) in ns.iter().enumerate() {
@@ -1279,6 +1301,17 @@ fn moved_refs(x: &str, kind: &str, r: CellRange, map: &BTreeMap<u32, u32>) -> Re
                 continue;
             };
             let Some(row) = index(row_tag) else { continue };
+            let Some(map) = map else {
+                if contains(r, CellCoord { row, col }) {
+                    let shape = ns[..i]
+                        .iter()
+                        .rev()
+                        .find(|p| p.end >= n.end && local(p, x) == "shape")
+                        .unwrap_or(n);
+                    changes.push((shape.start..shape.end, String::new()));
+                }
+                continue;
+            };
             let Some(&new) = map
                 .get(&row)
                 .filter(|_| contains(r, CellCoord { row, col }))
@@ -1318,6 +1351,12 @@ fn moved_refs(x: &str, kind: &str, r: CellRange, map: &BTreeMap<u32, u32>) -> Re
         ) {
             continue;
         }
+        let Some(map) = map else {
+            if ref_range(n, x).is_some_and(|a| intersects(a, r)) {
+                changes.push((n.start..n.end, String::new()))
+            }
+            continue;
+        };
         let Some(a) = ref_range(n, x)
             .filter(|a| intersects(*a, r) && map.range(a.start.row..=a.end.row).next().is_some())
         else {
@@ -1349,7 +1388,6 @@ fn moved_refs(x: &str, kind: &str, r: CellRange, map: &BTreeMap<u32, u32>) -> Re
     Ok(splice(x, changes))
 }
 
-#[allow(dead_code)] // Called by the sequential batch dispatcher.
 pub(crate) fn apply_sort_edit(
     w: &mut WorkingParts,
     wb: &XlsxWorkbook,

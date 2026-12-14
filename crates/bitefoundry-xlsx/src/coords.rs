@@ -351,6 +351,7 @@ fn reference(
     origin: &str,
     sheets: &[String],
     k: &TransformKind,
+    visit: &mut impl FnMut(&str, CellRange),
 ) -> Option<(usize, String)> {
     let (prefix, body) = qualifier(s).unwrap_or(("", s));
     let raw = word(body);
@@ -405,6 +406,19 @@ fn reference(
         return None;
     }
     let (mut x, mut y, mut u, mut v) = (a.row, b.row, a.col, b.col);
+    visit(
+        &sheet,
+        CellRange {
+            start: CellCoord {
+                row: x.min(y).max(1),
+                col: u.min(v).max(1),
+            },
+            end: CellCoord {
+                row: if x == 0 { CellCoord::MAX_ROW } else { x.max(y) },
+                col: if u == 0 { CellCoord::MAX_COL } else { u.max(v) },
+            },
+        },
+    );
     match k {
         AxisInsert {
             target_sheet,
@@ -522,11 +536,30 @@ pub fn transform_formula_at(
 }
 
 pub(crate) fn formula_with_tables(
+    s: &str,
+    origin_sheet: &str,
+    all_sheets: &[String],
+    kind: &TransformKind,
+    tables: &BTreeMap<String, String>,
+) -> String {
+    walk_formula(s, origin_sheet, all_sheets, kind, tables, |_, _| {})
+}
+
+#[cfg(not(feature = "calc"))]
+pub(crate) fn references(s: &str, sheet: &str, visit: impl FnMut(&str, CellRange)) {
+    let identity = CopyOffset {
+        row_delta: 0,
+        col_delta: 0,
+    };
+    walk_formula(s, sheet, &[], &identity, &BTreeMap::new(), visit);
+}
+fn walk_formula(
     mut s: &str,
     origin_sheet: &str,
     all_sheets: &[String],
     kind: &TransformKind,
     tables: &BTreeMap<String, String>,
+    mut visit: impl FnMut(&str, CellRange),
 ) -> String {
     let mut out = String::with_capacity(s.len());
     while let Some(c) = s.chars().next() {
@@ -552,7 +585,7 @@ pub(crate) fn formula_with_tables(
                         continue;
                     }
                 }
-                if let Some((n, t)) = reference(s, origin_sheet, all_sheets, kind) {
+                if let Some((n, t)) = reference(s, origin_sheet, all_sheets, kind, &mut visit) {
                     out += &t;
                     s = &s[n..];
                     continue;
