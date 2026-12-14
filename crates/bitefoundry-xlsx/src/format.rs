@@ -1,15 +1,71 @@
-use crate::types::{CellValue, FormattedCell};
+use crate::types::{CellValue, FormattedCell, StyleColor};
 
 pub fn format_cell_styled(
     value: &CellValue,
     num_fmt: Option<&str>,
     date1904: bool,
 ) -> FormattedCell {
-    FormattedCell {
-        text: format_cell_display(value, num_fmt, date1904),
+    let plain = |text| FormattedCell {
+        text,
         color: None,
         accounting_split: None,
+    };
+    let code = num_fmt.unwrap_or("General");
+    let (n, text) = match value {
+        CellValue::Empty => return plain(String::new()),
+        CellValue::Error(s) => return plain(s.clone()),
+        CellValue::Bool(b) => return plain(if *b { "TRUE" } else { "FALSE" }.into()),
+        CellValue::Text(s) if !code.contains(';') => return plain(s.clone()),
+        CellValue::Text(s) => (0.0, Some(s)),
+        CellValue::Number(n) if code.eq_ignore_ascii_case("General") => return plain(general(*n)),
+        CellValue::Number(n) => (*n, None),
+    };
+    let mut sections = tokenize(code, n);
+    if let Some(s) = text {
+        return match sections.get_mut(3) {
+            Some(section) => FormattedCell {
+                text: section.literal(s),
+                color: section.color.take(),
+                accounting_split: None,
+            },
+            None => plain(s.clone()),
+        };
     }
+    sections.truncate(3);
+    let numeric = &sections;
+    let conditional = numeric.iter().any(|s| s.condition.is_some());
+    let index = if conditional {
+        let Some(i) = numeric
+            .iter()
+            .position(|s| s.condition == Some(true))
+            .or_else(|| numeric.iter().position(|s| s.condition.is_none()))
+        else {
+            return plain(general(n));
+        };
+        i
+    } else if n == 0.0 && numeric.len() == 3 {
+        2
+    } else if n < 0.0 && numeric.len() > 1 {
+        1
+    } else {
+        0
+    };
+    let section = &mut sections[index];
+    let left = section.fill.map(|at| {
+        let right = section.tokens.split_off(at);
+        let symbol = section.literal("");
+        section.tokens = right;
+        symbol.trim().to_owned()
+    });
+    let value = render_number(n, section, index == 0, conditional, date1904);
+    let mut cell = plain(value);
+    cell.color = section.color.take();
+    if let Some(symbol) = left {
+        let right = cell.text.trim().to_owned();
+        cell.text = format!("{symbol}{right}");
+        cell.accounting_split = Some((symbol, right));
+    }
+    cell
 }
 
 /// Day numbers (days since 1970-01-01) of the two date-system origins.
@@ -38,20 +94,7 @@ pub fn format_excel_date(serial: f64, date1904: bool) -> Option<String> {
 
 /// Formats a cell value for display using optional `numFmt` code and workbook `date1904` flag.
 pub fn format_cell_display(value: &CellValue, num_fmt: Option<&str>, date1904: bool) -> String {
-    match value {
-        CellValue::Empty => String::new(),
-        CellValue::Text(s) => {
-            if let Some(code) = num_fmt.filter(|f| f.contains(';')) {
-                if let Some(section) = tokenize(code, 0.0).get(3) {
-                    return section.literal(s);
-                }
-            }
-            s.clone()
-        }
-        CellValue::Error(s) => s.clone(),
-        CellValue::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
-        CellValue::Number(n) => format_number(*n, num_fmt.unwrap_or("General"), date1904),
-    }
+    format_cell_styled(value, num_fmt, date1904).text
 }
 
 /// A format-code character outside quotes, escapes and brackets (`Bare`), or literal text.
@@ -65,6 +108,8 @@ struct Section {
     tokens: Vec<Tok>,
     condition: Option<bool>,
     elapsed_hours: bool,
+    color: Option<StyleColor>,
+    fill: Option<usize>,
 }
 
 impl Section {
@@ -81,33 +126,16 @@ impl Section {
     }
 }
 
-fn format_number(n: f64, code: &str, date1904: bool) -> String {
-    if code.eq_ignore_ascii_case("General") {
-        return general(n);
-    }
-    let sections = tokenize(code, n);
-    let numeric = &sections[..sections.len().min(3)];
-    let conditional = numeric.iter().any(|s| s.condition.is_some());
-    let index = if conditional {
-        let Some(i) = numeric
-            .iter()
-            .position(|s| s.condition == Some(true))
-            .or_else(|| numeric.iter().position(|s| s.condition.is_none()))
-        else {
-            return general(n);
-        };
-        i
-    } else if n == 0.0 && numeric.len() == 3 {
-        2
-    } else if n < 0.0 && numeric.len() > 1 {
-        1
-    } else {
-        0
-    };
-    let section = &numeric[index];
+fn render_number(
+    n: f64,
+    section: &Section,
+    first_section: bool,
+    conditional: bool,
+    date1904: bool,
+) -> String {
     let toks = &section.tokens;
     let minus = n < 0.0
-        && index == 0
+        && first_section
         && !(conditional && toks.iter().any(|t| matches!(t, Tok::Bare('(' | '-'))));
     let has = |set: &str| {
         let lower = |c: &char| set.contains(c.to_ascii_lowercase());
@@ -130,18 +158,26 @@ fn format_number(n: f64, code: &str, date1904: bool) -> String {
         }
         return literal;
     }
-    if has("/")
-        || toks
-            .windows(2)
-            .any(|pair| matches!(pair, [Tok::Bare('E' | 'e'), Tok::Bare('+' | '-')]))
-    {
+    if has("/") {
         return general(n);
     }
-    let x = if has("%") { n.abs() * 100.0 } else { n.abs() };
-    let (mut decimals, mut dot) = (0, false);
-    for t in toks {
+    let mut x = if has("%") { n.abs() * 100.0 } else { n.abs() };
+    let exp_at = toks.windows(3).position(|w| {
+        matches!(
+            w,
+            [
+                Tok::Bare('E' | 'e'),
+                Tok::Bare('+' | '-'),
+                Tok::Bare('0' | '#')
+            ]
+        )
+    });
+    let mantissa = &toks[..exp_at.unwrap_or(toks.len())];
+    let (mut decimals, mut dot, mut places) = (0, false, 0);
+    for t in mantissa {
         match t {
             Tok::Bare('.') => dot = true,
+            Tok::Bare('0' | '#' | '?') if !dot => places += 1,
             Tok::Bare('0' | '#' | '?') if dot => {
                 if decimals == 30 {
                     return general(n);
@@ -151,6 +187,16 @@ fn format_number(n: f64, code: &str, date1904: bool) -> String {
             _ => {}
         }
     }
+    // Split the shortest decimal representation so subnormals never require 10^-324.
+    let mut exponent = 0;
+    if exp_at.is_some() && x.is_finite() {
+        let sci = format!("{x:E}");
+        let (m, e) = sci.split_once('E').unwrap();
+        let e: i32 = e.parse().unwrap();
+        let shift = e.rem_euclid(places.max(1));
+        exponent = e - shift;
+        x = m.parse::<f64>().unwrap() * 10f64.powi(shift);
+    }
     // Excel rounds halves away from zero; `format!` alone would round them to even.
     let scale = 10f64.powi(decimals);
     let scaled = x * scale;
@@ -158,17 +204,42 @@ fn format_number(n: f64, code: &str, date1904: bool) -> String {
         return general(n);
     }
     // Dividing an already integral product can introduce a one-ulp error at high precision.
-    let rounded = if scaled.fract() == 0.0 {
+    let mut rounded = if scaled.fract() == 0.0 {
         x
     } else {
         scaled.round() / scale
     };
+    let mut suffix = &toks[toks.len()..];
+    let mut exp = String::new();
+    if let Some(i) = exp_at {
+        if rounded >= 10f64.powi(places.max(1)) {
+            rounded = 1.0;
+            exponent += places.max(1);
+        }
+        let width = toks[i + 2..]
+            .iter()
+            .take_while(|t| matches!(t, Tok::Bare('0' | '#')))
+            .count();
+        suffix = &toks[i + 2 + width..];
+        let sign = if exponent < 0 {
+            "-"
+        } else if matches!(toks[i + 1], Tok::Bare('+')) {
+            "+"
+        } else {
+            ""
+        };
+        exp = format!("E{sign}{:0width$}", exponent.abs());
+    }
     let mut digits = format!("{:.*}", decimals as usize, rounded);
     if has(",") {
         digits = group_thousands(&digits);
     }
+    if section.fill.is_some() && n == 0.0 && !has("0") {
+        digits.clear(); // The ?? in an accounting dash section reserve space only.
+    }
+    digits.push_str(&exp);
     let (mut out, mut placed) = (String::new(), false);
-    for t in toks {
+    for t in mantissa.iter().chain(suffix) {
         match t {
             Tok::Lit(s) => out.push_str(s),
             Tok::Bare('0' | '#' | '?' | ',' | '.') if !placed => {
@@ -199,6 +270,26 @@ fn comparison(s: &str, n: f64) -> Option<bool> {
     None
 }
 
+fn section_color(name: &str) -> Option<StyleColor> {
+    let lower = name.to_ascii_lowercase();
+    let rgb = match lower.as_str() {
+        "red" => "FF0000",
+        "blue" => "0000FF",
+        "green" => "00FF00",
+        "cyan" => "00FFFF",
+        "magenta" => "FF00FF",
+        "yellow" => "FFFF00",
+        "black" => "000000",
+        "white" => "FFFFFF",
+        _ => {
+            // Excel Color1..56 map to the customizable part of the indexed palette.
+            let n: u32 = lower.strip_prefix("color")?.trim().parse().ok()?;
+            return (1..=56).contains(&n).then(|| StyleColor::Indexed(n + 7));
+        }
+    };
+    Some(StyleColor::Rgb(format!("FF{rgb}")))
+}
+
 fn tokenize(code: &str, n: f64) -> Vec<Section> {
     let mut sections = vec![Section::default()];
     let mut chars = code.chars();
@@ -216,7 +307,11 @@ fn tokenize(code: &str, n: f64) -> Vec<Section> {
                 toks.push(Tok::Lit(" ".into()));
             }
             '*' => {
-                chars.next();
+                if chars.next() == Some(' ')
+                    && !toks.iter().any(|t| matches!(t, Tok::Bare('0' | '#' | '?')))
+                {
+                    section.fill = Some(toks.len());
+                }
             }
             // `[$₩-412]` is a currency symbol; color directives have no text.
             '[' => {
@@ -227,6 +322,8 @@ fn tokenize(code: &str, n: f64) -> Vec<Section> {
                     section.elapsed_hours = true;
                 } else if let Some(matched) = comparison(&inner, n) {
                     section.condition = Some(matched);
+                } else {
+                    section.color = section_color(&inner);
                 }
             }
             c => toks.push(Tok::Bare(c)),
@@ -315,6 +412,55 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn format_number(n: f64, code: &str, date1904: bool) -> String {
+        format_cell_display(&CellValue::Number(n), Some(code), date1904)
+    }
+
+    #[test]
+    fn scientific_and_engineering() {
+        for (n, code, expected) in [
+            (1250., "0.00E+00", "1.25E+03"),
+            (1234.5, "0.00E+00", "1.23E+03"),
+            (0.00125, "0.00E+00", "1.25E-03"),
+            (-1234.5, "0.00E+00", "-1.23E+03"),
+            (9.999, "0.00E+00", "1.00E+01"),
+            (0., "0.00E+00", "0.00E+00"),
+            (1e308, "0.00E+00", "1.00E+308"),
+            (12500., "##0.0E+0", "12.5E+3"),
+            (0.000125, "##0.0E+0", "125.0E-6"),
+            (999.99, "##0.0E+0", "1.0E+3"),
+            (1250., "0.00E-00 ms", "1.25E03 ms"),
+        ] {
+            assert_eq!(format_number(n, code, false), expected, "{n} {code}");
+        }
+    }
+
+    #[test]
+    fn selected_section_color_and_accounting() {
+        let code = r#"_("$"* #,##0.00_);[Red]_("$"* (#,##0.00);[Color4]_("$"* "-"??_);[Blue]@"#;
+        let styled = |v| format_cell_styled(&v, Some(code), false);
+        let neg = styled(CellValue::Number(-1234.5));
+        assert_eq!(neg.color, Some(StyleColor::Rgb("FFFF0000".into())));
+        assert_eq!(
+            neg.accounting_split,
+            Some(("$".into(), "(1,234.50)".into()))
+        );
+        assert_eq!(neg.text, "$(1,234.50)");
+        assert_eq!(format_number(42., "0* ", false), "42");
+        let zero = styled(CellValue::Number(0.));
+        assert_eq!(zero.accounting_split, Some(("$".into(), "-".into())));
+        assert_eq!(zero.color, Some(StyleColor::Indexed(11)));
+        assert_eq!(styled(CellValue::Number(2.)).text, "$2.00");
+        assert_eq!(
+            styled(CellValue::Text("ok".into())).color,
+            section_color("blue")
+        );
+        assert_eq!(
+            format_cell_styled(&CellValue::Number(2.), Some("[Green][>0]0;[Red]0"), false).color,
+            section_color("Green")
+        );
+    }
 
     #[test]
     fn e4_sections_units_and_conditions() {
