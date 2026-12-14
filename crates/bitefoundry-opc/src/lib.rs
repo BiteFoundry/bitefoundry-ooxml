@@ -449,7 +449,8 @@ impl OpcPackage {
         Ok(Cow::Owned(effective))
     }
 
-    fn find_part_ci(&self, name: &str) -> Option<&str> {
+    /// Returns the spelling stored in the archive for an ASCII case-insensitive part name.
+    pub fn find_part_ci(&self, name: &str) -> Option<&str> {
         self.names
             .iter()
             .find(|n| n.eq_ignore_ascii_case(name))
@@ -560,6 +561,29 @@ pub struct Relationship {
     pub target_mode: Option<String>,
 }
 
+impl Relationship {
+    /// Whether the target is external to the package.
+    pub fn is_external(&self) -> bool {
+        is_external(self)
+    }
+}
+
+/// The next numeric ID for [`add_relationship`], starting at `rId1`.
+pub fn next_rel_id(rels: &[Relationship]) -> String {
+    let max = rels
+        .iter()
+        .filter_map(|r| r.id.strip_prefix("rId"))
+        .filter(|id| id.bytes().all(|b| b.is_ascii_digit()))
+        .map(|id| id.trim_start_matches('0'))
+        .max_by_key(|id| (id.len(), *id))
+        .unwrap_or("");
+    // Relationship IDs have no machine integer width. Carry across any trailing nines.
+    let mut digits = max.trim_end_matches('9').to_owned();
+    let zeros = "0".repeat(max.len() - digits.len());
+    let next = digits.pop().map_or('1', |c| (c as u8 + 1) as char);
+    format!("rId{digits}{next}{zeros}")
+}
+
 /// Refuses `xml` if its prolog declares `<!DOCTYPE>` (XML allows a DTD only before the root
 /// element, so scanning stops there).
 pub fn reject_doctype(part: &str, xml: &[u8]) -> Result<(), OpcError> {
@@ -580,6 +604,36 @@ pub fn rels_path_for(part: &str) -> String {
         Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
         None => format!("_rels/{part}.rels"),
     }
+}
+
+/// Inverse of [`rels_path_for`]. The package root has the empty string as its source.
+pub fn rels_source(rels_part: &str) -> Option<String> {
+    let (dir, file) = rels_part.strip_suffix(".rels")?.rsplit_once('/')?;
+    if rels_part == "_rels/.rels" {
+        return Some(String::new());
+    }
+    let source = match dir {
+        "_rels" => file.to_owned(),
+        _ => format!("{}/{file}", dir.strip_suffix("/_rels")?),
+    };
+    check_entry_name(&source).ok()?;
+    (!source.split('/').any(|s| s.is_empty() || s == ".")).then_some(source)
+}
+
+/// Resolves the first internal relationship of exactly this type, if present.
+pub fn related_part(
+    pkg: &OpcPackage,
+    source_part: &str,
+    rel_type: &str,
+) -> Result<Option<String>, OpcError> {
+    let Some(path) = pkg.find_part_ci(&rels_path_for(source_part)) else {
+        return Ok(None);
+    };
+    parse_relationships(path, &pkg.read_part(path)?)?
+        .iter()
+        .find(|rel| !rel.is_external() && rel.rel_type == rel_type)
+        .map(|rel| resolve_rel_target(source_part, &rel.target))
+        .transpose()
 }
 
 /// Parses the `.rels` part named `part`.
@@ -900,8 +954,279 @@ pub fn xml_escape_text(s: &str) -> Cow<'_, str> {
     quick_xml::escape::partial_escape(s)
 }
 
-fn xml_escape_attr(s: &str) -> Cow<'_, str> {
-    quick_xml::escape::escape(s)
+/// Escapes text for use in a quoted XML attribute.
+pub fn xml_escape_attr(s: &str) -> String {
+    quick_xml::escape::escape(s).into_owned()
+}
+
+/// Whether a character is permitted in XML 1.0.
+pub fn is_valid_xml10_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | ' '..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
+}
+
+/// Reports the first character that cannot appear in XML 1.0.
+pub fn validate_xml10_str(s: &str) -> Result<(), OpcError> {
+    if let Some(c) = s.chars().find(|&c| !is_valid_xml10_char(c)) {
+        return Err(xml_error(
+            "XML 1.0",
+            format!("invalid character U+{:04X}", c as u32),
+        ));
+    }
+    Ok(())
+}
+
+/// Standard OPC core properties. A missing field in a patch leaves its XML untouched.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CoreProperties {
+    pub title: Option<String>,
+    pub subject: Option<String>,
+    pub creator: Option<String>,
+    pub keywords: Option<String>,
+    pub description: Option<String>,
+    pub last_modified_by: Option<String>,
+    pub revision: Option<String>,
+    pub created: Option<String>,
+    pub modified: Option<String>,
+    pub category: Option<String>,
+    pub content_status: Option<String>,
+}
+
+const CORE_PART: &str = "docProps/core.xml";
+const CORE_REL: &str =
+    "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
+const CP: &str = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties";
+const DC: &str = "http://purl.org/dc/elements/1.1/";
+const TERMS: &str = "http://purl.org/dc/terms/";
+const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+
+impl CoreProperties {
+    fn fields(&mut self) -> [(&'static str, &'static str, &mut Option<String>); 11] {
+        [
+            (DC, "title", &mut self.title),
+            (DC, "subject", &mut self.subject),
+            (DC, "creator", &mut self.creator),
+            (CP, "keywords", &mut self.keywords),
+            (DC, "description", &mut self.description),
+            (CP, "lastModifiedBy", &mut self.last_modified_by),
+            (CP, "revision", &mut self.revision),
+            (TERMS, "created", &mut self.created),
+            (TERMS, "modified", &mut self.modified),
+            (CP, "category", &mut self.category),
+            (CP, "contentStatus", &mut self.content_status),
+        ]
+    }
+}
+
+#[derive(Default)]
+struct CoreXml {
+    prefixes: BTreeMap<String, String>,
+    props: CoreProperties,
+    // The inner text span, or the closing "/>" and qualified name for an empty child.
+    spans: BTreeMap<&'static str, (Range<usize>, Option<String>)>,
+}
+
+fn parse_core(part: &str, xml: &str) -> Result<CoreXml, OpcError> {
+    use quick_xml::name::{Namespace, PrefixDeclaration::Named, ResolveResult::Bound};
+    let (body, bom) = strip_utf8_bom(xml.as_bytes());
+    let mut reader = quick_xml::NsReader::from_reader(body);
+    let mut core = CoreXml::default();
+    let fields = core.props.fields();
+    let mut root = false;
+    let mut depth = 0;
+    let mut active = None;
+    let mut text = String::new();
+    loop {
+        let start = bom + reader.buffer_position() as usize;
+        let (ns, event) = reader
+            .read_resolved_event()
+            .map_err(|e| xml_error(part, e))?;
+        match &event {
+            Event::DocType(_) => return Err(OpcError::DtdForbidden(part.into())),
+            Event::Start(e) | Event::Empty(e) => {
+                let empty = matches!(event, Event::Empty(_));
+                let local = e.local_name();
+                if depth == 0 {
+                    if root || local.as_ref() != "coreProperties" || ns != Bound(Namespace(CP)) {
+                        return Err(xml_error(part, "expected coreProperties root"));
+                    }
+                    root = true;
+                    for (decl, Namespace(uri)) in reader.resolver().bindings() {
+                        if let Named(prefix) = decl {
+                            core.prefixes.insert(prefix.into(), uri.into());
+                        }
+                    }
+                } else if depth == 1 {
+                    let field = fields.iter().position(|(uri, name, _)| {
+                        local.as_ref() == *name && ns == Bound(Namespace(uri))
+                    });
+                    if let Some(i) = field {
+                        let end = bom + reader.buffer_position() as usize;
+                        if empty {
+                            *fields[i].2 = Some(String::new());
+                            core.spans
+                                .insert(fields[i].1, (end - 2..end, Some(e.name().0.into())));
+                        } else {
+                            active = Some((i, end));
+                        }
+                    }
+                }
+                if !empty {
+                    depth += 1;
+                }
+            }
+            Event::End(_) => {
+                if depth == 2 {
+                    if let Some((i, from)) = active.take() {
+                        *fields[i].2 = Some(std::mem::take(&mut text));
+                        core.spans.insert(fields[i].1, (from..start, None));
+                    }
+                }
+                depth -= 1;
+            }
+            Event::Text(t) if active.is_some() => text.push_str(&t.xml10_content()),
+            Event::CData(t) if active.is_some() => text.push_str(&t.xml10_content()),
+            Event::GeneralRef(_) if active.is_some() => {
+                let raw = &xml[start..bom + reader.buffer_position() as usize];
+                text.push_str(&quick_xml::escape::unescape(raw).map_err(|e| xml_error(part, e))?);
+            }
+            Event::Eof if depth == 0 && root => return Ok(core),
+            Event::Eof => return Err(xml_error(part, "missing or incomplete coreProperties")),
+            _ => {}
+        }
+    }
+}
+
+/// Reads the related core properties part, falling back to the conventional part name.
+pub fn read_core_properties(pkg: &OpcPackage) -> Result<Option<CoreProperties>, OpcError> {
+    let related = related_part(pkg, "", CORE_REL)?;
+    let part = related
+        .as_deref()
+        .and_then(|p| pkg.find_part_ci(p))
+        .or_else(|| pkg.find_part_ci(CORE_PART));
+    part.map(|p| Ok(parse_core(p, &pkg.read_part_xml_utf8(p)?)?.props))
+        .transpose()
+}
+
+/// Creates a UTF-8 core properties part with the supplied fields.
+pub fn create_core_properties_xml(props: &CoreProperties) -> Result<String, OpcError> {
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="{CP}" xmlns:dc="{DC}" xmlns:dcterms="{TERMS}" xmlns:xsi="{XSI}"/>"#
+    );
+    patch_core_properties_xml(&xml, props)
+}
+
+/// Updates only supplied fields, retaining existing tag names, attributes and sibling XML.
+pub fn patch_core_properties_xml(xml: &str, props: &CoreProperties) -> Result<String, OpcError> {
+    let mut core = parse_core(CORE_PART, xml)?;
+    let mut edits = Vec::new();
+    let mut added = String::new();
+    for ((uri, name, value), (_, _, old)) in
+        props.clone().fields().into_iter().zip(core.props.fields())
+    {
+        let Some(value) = value else { continue };
+        validate_xml10_str(value)?;
+        if uri == TERMS && !valid_w3cdtf(value) {
+            return Err(xml_error(
+                CORE_PART,
+                format!("invalid W3CDTF date for {name}: {value:?}"),
+            ));
+        }
+        if old.as_ref() == Some(value) {
+            continue;
+        }
+        let text = xml_escape_text(value.as_str());
+        if let Some((span, empty)) = core.spans.remove(name) {
+            let replacement = match empty {
+                Some(tag) => format!(">{text}</{tag}>"),
+                None => text.into_owned(),
+            };
+            edits.push((span, replacement));
+        } else {
+            let mut attrs = String::new();
+            let mut bind = |prefix: &str, ns: &str| {
+                if core.prefixes.get(prefix).map(String::as_str) != Some(ns) {
+                    attrs += &format!(r#" xmlns:{prefix}="{ns}""#);
+                }
+            };
+            let prefix = match uri {
+                DC => "dc",
+                TERMS => "dcterms",
+                _ => "cp",
+            };
+            bind(prefix, uri);
+            if uri == TERMS {
+                bind("xsi", XSI);
+                attrs += r#" xsi:type="dcterms:W3CDTF""#;
+            }
+            added += &format!("<{prefix}:{name}{attrs}>{text}</{prefix}:{name}>");
+        }
+    }
+    edits.sort_by_key(|(span, _)| span.start);
+    let mut out = xml.to_owned();
+    for (span, replacement) in edits.into_iter().rev() {
+        out.replace_range(span, &replacement);
+    }
+    if added.is_empty() {
+        return Ok(out);
+    }
+    let bytes = splice_into_root_element(CORE_PART, out.as_bytes(), "coreProperties", &added)?;
+    String::from_utf8(bytes).map_err(|e| xml_error(CORE_PART, e))
+}
+
+// W3CDTF permits reduced date precision. A time always includes a zone.
+fn valid_w3cdtf(s: &str) -> bool {
+    let digits = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+    let pair = |v: &str, min, max| {
+        v.len() == 2 && digits(v) && v.parse::<u8>().is_ok_and(|n| (min..=max).contains(&n))
+    };
+    let (date, time) = s.split_once('T').map_or((s, None), |(d, t)| (d, Some(t)));
+    let mut parts = date.split('-');
+    let year = parts.next().unwrap_or_default();
+    if year.len() != 4 || !digits(year) {
+        return false;
+    }
+    let Some(month) = parts.next() else {
+        return time.is_none();
+    };
+    if !pair(month, 1, 12) {
+        return false;
+    }
+    let Some(day) = parts.next() else {
+        return time.is_none();
+    };
+    let y = year.parse::<u16>().unwrap();
+    let leap = y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
+    let days = match month {
+        "02" => 28 + u8::from(leap),
+        "04" | "06" | "09" | "11" => 30,
+        _ => 31,
+    };
+    if !pair(day, 1, days) || parts.next().is_some() {
+        return false;
+    }
+    let Some(time) = time else { return true };
+    let hm = |v: &str| {
+        v.split_once(':')
+            .is_some_and(|(h, m)| pair(h, 0, 23) && pair(m, 0, 59))
+    };
+    let clock = if let Some(t) = time.strip_suffix('Z') {
+        t
+    } else if let Some((t, zone)) = time.split_once(['+', '-']) {
+        if !hm(zone) {
+            return false;
+        }
+        t
+    } else {
+        return false;
+    };
+    if hm(clock) {
+        return true;
+    }
+    let Some((t, seconds)) = clock.rsplit_once(':') else {
+        return false;
+    };
+    let (sec, fraction) = seconds.split_once('.').unwrap_or((seconds, "0"));
+    hm(t) && pair(sec, 0, 59) && digits(fraction)
 }
 
 fn is_external(rel: &Relationship) -> bool {

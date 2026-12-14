@@ -3,8 +3,10 @@
 //! every output goes to `target/tmp/opc_gates/<test>/`.
 
 use bitefoundry_opc::{
-    parse_relationships, reject_doctype, rels_path_for, remove_content_type_override,
-    remove_relationship_by_target, resolve_rel_target, xml_escape_text, OpcConfig, OpcError,
+    create_core_properties_xml, is_valid_xml10_char, next_rel_id, parse_relationships,
+    patch_core_properties_xml, read_core_properties, reject_doctype, related_part, rels_path_for,
+    rels_source, remove_content_type_override, remove_relationship_by_target, resolve_rel_target,
+    validate_xml10_str, xml_escape_attr, xml_escape_text, CoreProperties, OpcConfig, OpcError,
     OpcPackage, PackagePatch, DEFAULT_MAX_COMPRESSED_BYTES, DEFAULT_MAX_UNPACKED_BYTES,
 };
 use std::fs;
@@ -351,6 +353,224 @@ fn rels_targets_resolve_inside_the_package() {
     for rel in rels {
         let part = resolve_rel_target(slide, &rel.target).unwrap();
         assert!(deck.has_part(&part), "{} -> {part}", rel.target);
+    }
+}
+
+#[test]
+fn deck_relationships_resolve_and_round_trip_their_source() {
+    let deck = OpcPackage::open(fixture("deck_kr.pptx")).unwrap();
+    assert_eq!(
+        deck.find_part_ci("PPT/PRESENTATION.XML"),
+        Some("ppt/presentation.xml")
+    );
+    let slide = "ppt/slides/slide1.xml";
+    for source in ["", "part.xml", slide] {
+        assert_eq!(rels_source(&rels_path_for(source)).as_deref(), Some(source));
+    }
+    for bad in [
+        "",
+        "a.rels",
+        "a/_rels/.rels",
+        "/_rels/a.rels",
+        "_rels/a.xml",
+        "a/rels/b.rels",
+        "a//_rels/b.rels",
+        "./_rels/a.rels",
+        "_rels/...rels",
+        "_rels/a\\b.rels",
+    ] {
+        assert_eq!(rels_source(bad), None, "{bad}");
+    }
+    for (kind, expected) in [
+        ("slideLayout", "ppt/slideLayouts/slideLayout1.xml"),
+        ("notesSlide", "ppt/notesSlides/notesSlide1.xml"),
+        ("image", "ppt/media/image.png"),
+    ] {
+        let uri =
+            format!("http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}");
+        assert_eq!(
+            related_part(&deck, slide, &uri).unwrap().as_deref(),
+            Some(expected)
+        );
+    }
+    assert_eq!(related_part(&deck, slide, "image").unwrap(), None);
+    assert_eq!(related_part(&deck, "missing", "image").unwrap(), None);
+}
+
+#[test]
+fn external_targets_are_skipped_before_resolution_and_ids_can_be_appended() {
+    use bitefoundry_opc::add_relationship;
+    let xml = br#"<Relationships>
+        <Relationship Id="rId1" Type="urn:test" TargetMode="eXteRNaL" Target="../outside"/>
+        <Relationship Id="rId9" Type="urn:test" TargetMode="Internal" Target="inside.xml"/>
+        <Relationship Id="other" Type="urn:test" Target="second.xml"/>
+    </Relationships>"#;
+    let part = "_rels/.rels";
+    let pkg = OpcPackage::create(&[(part, xml)]).unwrap();
+    assert_eq!(
+        related_part(&pkg, "", "urn:test").unwrap().as_deref(),
+        Some("inside.xml")
+    );
+    let rels = parse_relationships(part, xml).unwrap();
+    assert!(rels[0].is_external());
+    assert!(!rels[1].is_external() && !rels[2].is_external());
+    assert_eq!(next_rel_id(&[]), "rId1");
+    let id = next_rel_id(&rels);
+    assert_eq!(id, "rId10");
+    let updated = add_relationship(xml, &id, "urn:test", "new.xml").unwrap();
+    let updated = parse_relationships(part, &updated).unwrap();
+    assert_eq!(updated.iter().filter(|r| r.id == id).count(), 1);
+    assert_eq!(next_rel_id(&updated), "rId11");
+}
+
+#[test]
+fn xml10_character_boundaries_and_escaping() {
+    validate_xml10_str("\t\n\r 한글😀\u{d7ff}\u{e000}\u{fffd}\u{10000}\u{10ffff}").unwrap();
+    for c in ['\0', '\x0b', '\x1f', '\u{fffe}', '\u{ffff}'] {
+        assert!(!is_valid_xml10_char(c));
+        assert!(validate_xml10_str(&format!("a{c}b")).is_err());
+    }
+    assert_eq!(xml_escape_attr("<&>'\""), "&lt;&amp;&gt;&apos;&quot;");
+}
+
+#[test]
+fn deck_core_patch_round_trips_and_raw_copies_every_other_entry() {
+    let deck = OpcPackage::open(fixture("deck_kr.pptx")).unwrap();
+    let original = read_core_properties(&deck).unwrap().unwrap();
+    assert_eq!(original.creator.as_deref(), Some("OfficeCLI"));
+    assert_eq!(original.created.as_deref(), Some("2026-12-06T07:32:14Z"));
+    let part = "docProps/core.xml";
+    let xml = deck.read_part_xml_utf8(part).unwrap();
+    assert_eq!(patch_core_properties_xml(&xml, &original).unwrap(), xml);
+    let changes = CoreProperties {
+        title: Some("한글 & <분기> 😀".into()),
+        creator: Some("김민수".into()),
+        modified: Some("2026-12-14T12:34:56.123+09:00".into()),
+        ..Default::default()
+    };
+    let mut patch = PackagePatch::default();
+    patch.replace(part, patch_core_properties_xml(&xml, &changes).unwrap());
+    let bytes = deck.save_patched_to_bytes(&patch).unwrap();
+    let before = raw_entries(deck.source_bytes());
+    assert_eq!(
+        assert_untouched_identical(&before, &raw_entries(&bytes), &[part]),
+        before.len() - 1
+    );
+    let reopened = OpcPackage::from_bytes(bytes, OpcConfig::default()).unwrap();
+    assert_eq!(reopened.entry_names(), deck.entry_names());
+    assert_eq!(
+        read_core_properties(&reopened).unwrap(),
+        Some(CoreProperties {
+            title: changes.title,
+            creator: changes.creator,
+            modified: changes.modified,
+            ..original
+        })
+    );
+}
+
+#[test]
+fn core_xml_keeps_foreign_namespaces_bom_and_untouched_content() {
+    let xml = concat!(
+        "\u{feff}",
+        r#"<p:coreProperties xmlns:p="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:d="http://purl.org/dc/elements/1.1/" xmlns:dc="urn:other">
+<dc:title>foreign</dc:title><d:title xml:lang="ko">old</d:title><d:creator/>
+<d:subject><![CDATA[<a>]]>&amp;&#x42;</d:subject><!--keep--><dc:extLst><d:title>nested</d:title></dc:extLst>
+</p:coreProperties><!--tail-->"#
+    );
+    let changes = CoreProperties {
+        title: Some("새 제목".into()),
+        creator: Some("A & B".into()),
+        ..Default::default()
+    };
+    let edited = patch_core_properties_xml(xml, &changes).unwrap();
+    assert_eq!(
+        edited,
+        xml.replace("old", "새 제목")
+            .replace("<d:creator/>", "<d:creator>A &amp; B</d:creator>")
+    );
+    let pkg = OpcPackage::create(&[("DOCPROPS/Core.xml", edited.as_bytes())]).unwrap();
+    let props = read_core_properties(&pkg).unwrap().unwrap();
+    assert_eq!(props.title, changes.title);
+    assert_eq!(props.subject.as_deref(), Some("<a>&B"));
+    assert_eq!(patch_core_properties_xml(&edited, &props).unwrap(), edited);
+    let added = CoreProperties {
+        description: Some("설명".into()),
+        created: Some("2026-12".into()),
+        ..Default::default()
+    };
+    let extended = patch_core_properties_xml(xml, &added).unwrap();
+    assert!(extended.contains(
+        r#"<dc:description xmlns:dc="http://purl.org/dc/elements/1.1/">설명</dc:description>"#
+    ));
+    let pkg = OpcPackage::create(&[("docProps/core.xml", extended.as_bytes())]).unwrap();
+    let props = read_core_properties(&pkg).unwrap().unwrap();
+    assert_eq!(props.created, added.created);
+    assert_eq!(props.description, added.description);
+}
+
+#[test]
+fn core_properties_use_the_related_part_and_create_all_fields() {
+    let props = CoreProperties {
+        title: Some("  A\rB  ".into()),
+        subject: Some("".into()),
+        creator: Some("작성자".into()),
+        keywords: Some("a;b".into()),
+        description: Some("a & b".into()),
+        last_modified_by: Some("나".into()),
+        revision: Some("3".into()),
+        created: Some("2000-02-29".into()),
+        modified: Some("2024-02-29T23:59Z".into()),
+        category: Some("자료".into()),
+        content_status: Some("final".into()),
+    };
+    let xml = create_core_properties_xml(&props).unwrap();
+    assert_eq!(xml.matches(r#"xsi:type="dcterms:W3CDTF""#).count(), 2);
+    let rels = br#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="/other/info.xml"/></Relationships>"#;
+    let pkg = OpcPackage::create(&[
+        ("_rels/.rels", rels),
+        ("other/INFO.xml", xml.as_bytes()),
+        ("docProps/core.xml", b"<unused/>"),
+    ])
+    .unwrap();
+    assert_eq!(read_core_properties(&pkg).unwrap(), Some(props));
+    let missing = OpcPackage::create(&[("other.xml", b"<other/>")]).unwrap();
+    assert_eq!(read_core_properties(&missing).unwrap(), None);
+}
+
+#[test]
+fn core_properties_reject_invalid_text_dates_and_dtds() {
+    for date in [
+        "어제",
+        "2026-13",
+        "1900-02-29",
+        "2026-04-31",
+        "2024-01-01T24:00Z",
+        "2024-01-01T00:00:00",
+        "2024-01-01T00:00:00.Z",
+        "2024-01-01T00:00-01:60",
+    ] {
+        let bad = CoreProperties {
+            modified: Some(date.into()),
+            ..Default::default()
+        };
+        assert!(create_core_properties_xml(&bad).is_err(), "{date}");
+    }
+    let bad = CoreProperties {
+        title: Some("\0".into()),
+        ..Default::default()
+    };
+    assert!(create_core_properties_xml(&bad).is_err());
+    let props = CoreProperties::default();
+    assert!(matches!(
+        patch_core_properties_xml("<!DOCTYPE x><x/>", &props),
+        Err(OpcError::DtdForbidden(_))
+    ));
+    for xml in [
+        "<wrong/>",
+        r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties">"#,
+    ] {
+        assert!(patch_core_properties_xml(xml, &props).is_err());
     }
 }
 
