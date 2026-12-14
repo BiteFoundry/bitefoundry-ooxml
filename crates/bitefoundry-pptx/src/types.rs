@@ -375,6 +375,13 @@ pub enum HyperlinkAction {
 
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MasterLayoutShape {
+    pub owner_part: String,
+    pub shape: ShapeNode,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ShapeNode {
     pub id: u32,
     pub name: String,
@@ -473,6 +480,7 @@ pub enum ChartKind {
     Pie,
     Doughnut,
     Scatter,
+    Unsupported,
 }
 #[derive(Debug, Clone, PartialEq, Copy)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -498,6 +506,11 @@ pub struct ChartSummary {
     pub rel_id: String,
     pub part_path: String,
     pub kind: ChartKind,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub raw_family: Option<String>,
     pub grouping: Option<ChartGrouping>,
     pub title: Option<String>,
     pub series: Vec<ChartSeriesData>,

@@ -656,3 +656,204 @@ fn editing_metadata_keeps_unknown_properties_and_link_extensions() -> Result<()>
     assert!(xml.contains(list) && xml.contains(r#"xmlns:local="urn:local""#));
     Ok(())
 }
+
+#[test]
+fn master_layout_shapes_keep_their_media_owner() -> Result<()> {
+    let deck = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(deck.package());
+    let m = &deck.masters()[0].part_path;
+    let l = deck.slides()[0].layout_part.as_ref().unwrap();
+    for owner in [m, l] {
+        add_picture(
+            &mut w,
+            owner,
+            b"GIF89a\x04\0\x05\0",
+            &rect(1, 2, 3, 4),
+            None,
+        )?;
+    }
+    let d = saved(&deck, w);
+    let decorations = d.master_layout_shapes(256)?;
+    assert_eq!(decorations.len(), 2);
+    for (i, owner) in [m, l].into_iter().enumerate() {
+        assert_eq!(&decorations[i].owner_part, owner);
+        assert!(
+            matches!(&decorations[i].shape.kind,ShapeKind::Picture{part_path,..} if part_path==&format!("ppt/media/image{}.gif",i+1))
+        );
+    }
+    let mut w = WorkingParts::new(d.package());
+    w.stage(
+        SLIDE,
+        w.read_utf8(SLIDE)?
+            .replace("<p:sld ", r#"<p:sld showMasterSp="0" "#),
+    );
+    assert!(saved(&d, w).master_layout_shapes(256)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn alternate_content_moves_whole_or_preserves_siblings_and_bindings() -> Result<()> {
+    let d = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(d.package());
+    let sp = |id| {
+        format!(
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}"/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="5" cy="5"/></a:xfrm></p:spPr><u:extra v:attr="yes"/></p:sp>"#
+        )
+    };
+    let wrapper = |body: String| {
+        format!(
+            r#"<mc:AlternateContent xmlns:mc="{NS_MC}" xmlns:u="urn:outer"><mc:Choice Requires="p" xmlns:v="urn:inner">{body}</mc:Choice><mc:Fallback><u:original/></mc:Fallback></mc:AlternateContent>"#
+        )
+    };
+    let one = wrapper(sp(2));
+    let many = wrapper(sp(3) + &sp(4));
+    slide(&mut w, &(one.clone() + &many));
+    reorder_shape_z(&mut w, SLIDE, 2, 2)?;
+    assert!(w.read_utf8(SLIDE)?.contains(&(many.clone() + &one)));
+    reorder_shape_z(&mut w, SLIDE, 3, 2)?;
+    let xml = w.read_utf8(SLIDE)?;
+    assert!(xml.contains(&wrapper(sp(4))));
+    let root = parse(&xml)?;
+    let tree = root.p("cSld").unwrap().p("spTree").unwrap();
+    let moved = tree.children.iter().rfind(|n| n.is(NS_PML, "sp")).unwrap();
+    assert_eq!(
+        moved
+            .child("urn:outer", "extra")
+            .unwrap()
+            .attr_ns("urn:inner", "attr"),
+        Some("yes")
+    );
+    delete_shape(&mut w, SLIDE, 2)?;
+    assert_eq!(w.read_utf8(SLIDE)?.matches("u:original").count(), 1);
+    slide(&mut w, &(one.clone() + &many));
+    group_shapes(&mut w, SLIDE, &[2, 3])?;
+    let xml = w.read_utf8(SLIDE)?;
+    assert!(xml.contains(&one) && xml.contains(&wrapper(sp(4))));
+    let group = read(&w).remove(0);
+    let ShapeKind::Group { children, .. } = group.kind else {
+        panic!()
+    };
+    assert_eq!(children.len(), 2);
+    let moved = &xml[children[1].xml_span.start..children[1].xml_span.end];
+    assert!(moved.contains(r#"xmlns:u="urn:outer""#) && moved.contains(r#"xmlns:v="urn:inner""#));
+    slide(&mut w, &many);
+    delete_shape(&mut w, SLIDE, 4)?;
+    assert!(w.read_utf8(SLIDE)?.contains(&wrapper(sp(3))));
+    Ok(())
+}
+
+#[test]
+fn delete_shape_removes_only_unshared_media() -> Result<()> {
+    let deck = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(deck.package());
+    let id = add_picture(
+        &mut w,
+        SLIDE,
+        b"GIF89a\x04\0\x05\0",
+        &rect(1, 2, 3, 4),
+        None,
+    )?;
+    let xml = w.read_utf8(SLIDE)?;
+    let node = read(&w).remove(0);
+    let ShapeKind::Picture {
+        part_path, rel_id, ..
+    } = node.kind
+    else {
+        panic!()
+    };
+    let copy = xml[node.xml_span.start..node.xml_span.end].replace(r#"id="2""#, r#"id="3""#);
+    w.stage(SLIDE, xml.replace("</p:spTree>", &(copy + "</p:spTree>")));
+    delete_shape(&mut w, SLIDE, id)?;
+    assert!(w.has_part(&part_path));
+    assert!(w.read_rels(SLIDE)?.iter().any(|r| r.id == rel_id));
+    delete_shape(&mut w, SLIDE, 3)?;
+    assert!(!w.has_part(&part_path));
+    assert!(!w.read_rels(SLIDE)?.iter().any(|r| r.id == rel_id));
+    Ok(())
+}
+
+#[test]
+fn unsupported_charts_and_smartart_stay_discoverable() -> Result<()> {
+    let deck = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(deck.package());
+    let c = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+    let diagram = "http://schemas.openxmlformats.org/drawingml/2006/diagram";
+    let mut frames = String::new();
+    for (id, uri, kind) in [
+        (2, c, REL_CHART),
+        (
+            3,
+            NS_CHART_EX,
+            "http://schemas.microsoft.com/office/2014/relationships/chartEx",
+        ),
+    ] {
+        let path = format!("ppt/charts/chart{id}.xml");
+        let rid = w.ensure_rel(SLIDE, kind, &format!("/{path}"), false)?;
+        w.stage(&path,format!(r#"<x:chartSpace xmlns:x="{uri}"><x:chart><x:plotArea><x:radarChart/></x:plotArea></x:chart></x:chartSpace>"#));
+        let frame = format!(
+            r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="{id}"/></p:nvGraphicFramePr><a:graphic><a:graphicData uri="{uri}"><x:chart xmlns:x="{uri}" r:id="{rid}"/></a:graphicData></a:graphic></p:graphicFrame>"#
+        );
+        if id == 3 {
+            frames += &format!(
+                r#"<mc:AlternateContent xmlns:mc="{NS_MC}"><mc:Choice Requires="cx" xmlns:cx="{uri}">{frame}</mc:Choice><mc:Fallback/></mc:AlternateContent>"#
+            );
+        } else {
+            frames += &frame;
+        }
+    }
+    w.ensure_rel(
+        SLIDE,
+        "urn:x/diagramDrawing",
+        "../diagrams/drawing1.xml",
+        false,
+    )?;
+    let drawing = w.ensure_rel(
+        SLIDE,
+        "urn:x/diagramDrawing",
+        "../diagrams/drawing2.xml",
+        false,
+    )?;
+    let dm = w.ensure_rel(SLIDE, "urn:x/diagramData", "../diagrams/data1.xml", false)?;
+    w.stage("ppt/diagrams/data1.xml",format!(r#"<dsp:dataModelExt xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" relId="{drawing}"/>"#));
+    frames += &format!(
+        r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="4"/></p:nvGraphicFramePr><a:graphic><a:graphicData uri="{diagram}"><d:relIds xmlns:d="{diagram}" r:dm="{dm}"/></a:graphicData></a:graphic></p:graphicFrame>"#
+    );
+    slide(&mut w, &frames);
+    let saved = saved(&deck, w);
+    let nodes = saved.shapes(256)?;
+    let mut w = WorkingParts::new(saved.package());
+    w.stage("ppt/diagrams/drawing1.xml", "<drawing/>");
+    w.stage("ppt/diagrams/drawing2.xml", "<drawing/>");
+    delete_shape(&mut w, SLIDE, 4)?;
+    assert!(w.has_part("ppt/diagrams/drawing1.xml"));
+    assert!(!w.has_part("ppt/diagrams/drawing2.xml"));
+    assert!(!w.has_part("ppt/diagrams/data1.xml"));
+    for (node, raw) in nodes[..2].iter().zip(["radarChart", "chartEx"]) {
+        assert!(
+            matches!(&node.kind,ShapeKind::GraphicFrame(GraphicFrameKind::Chart(c)) if c.kind==ChartKind::Unsupported && c.raw_family.as_deref()==Some(raw))
+        );
+    }
+    assert!(
+        matches!(&nodes[2].kind,ShapeKind::GraphicFrame(GraphicFrameKind::SmartArt{fallback_drawing:Some(path),..}) if path=="ppt/diagrams/drawing2.xml")
+    );
+    Ok(())
+}
+
+#[test]
+fn group_fill_and_overflow_shape_id() -> Result<()> {
+    let deck = PptxDeck::blank()?;
+    let mut w = WorkingParts::new(deck.package());
+    slide(
+        &mut w,
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="4294967295"/></p:nvSpPr><p:spPr><a:grpFill/></p:spPr><p:style><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef></p:style></p:sp>"#,
+    );
+    assert!(matches!(
+        read(&w)[0].kind,
+        ShapeKind::Shape {
+            fill: FillSpec::Inherit,
+            ..
+        }
+    ));
+    assert_eq!(add_shape(&mut w, SLIDE, &shape(rect(0, 0, 2, 2)))?, 2);
+    Ok(())
+}
