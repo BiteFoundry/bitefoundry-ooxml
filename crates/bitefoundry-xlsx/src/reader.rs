@@ -35,12 +35,14 @@ pub(crate) fn create_blank_package() -> Result<OpcPackage, XlsxError> {
         r#"<Relationships xmlns="{rels}"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="{WORKBOOK}"/></Relationships>"#
     );
     let book = format!(
-        r#"<workbook xmlns="{MAIN}" xmlns:r="{REL}"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+        r#"<workbook xmlns="{MAIN}" xmlns:r="{REL}"><bookViews><workbookView activeTab="0"/></bookViews><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#
     );
     let links = format!(
         r#"<Relationships xmlns="{rels}"><Relationship Id="rId1" Type="{REL}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="{REL}/styles" Target="styles.xml"/></Relationships>"#
     );
-    let sheet = format!(r#"<worksheet xmlns="{MAIN}"><sheetData/></worksheet>"#);
+    let sheet = format!(
+        r#"<worksheet xmlns="{MAIN}"><sheetViews><sheetView workbookViewId="0"><selection activeCell="A1" sqref="A1"/></sheetView></sheetViews><sheetData/></worksheet>"#
+    );
     let styles = format!(
         r#"<styleSheet xmlns="{MAIN}">
 <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
@@ -91,6 +93,7 @@ impl StylesTable {
 
 #[derive(Default)]
 pub(crate) struct ParsedSheet {
+    pub(crate) view: SheetViewMeta,
     pub(crate) cells: Vec<RawCell>,
     pub(crate) rows: BTreeMap<u32, Range<usize>>,
     pub(crate) sheet_data_span: Option<Range<usize>>,
@@ -177,6 +180,7 @@ pub(crate) fn load_workbook(package: OpcPackage) -> Result<XlsxWorkbook, XlsxErr
     };
     let mut protection = WorkbookProtection::default();
     let mut date1904 = false;
+    let mut active_tab = None;
     let mut sheets = Vec::new();
     let mut parsed = BTreeMap::new();
     walk(part, &package.read_part_xml_utf8(part)?, |path, node| {
@@ -184,6 +188,9 @@ pub(crate) fn load_workbook(package: OpcPackage) -> Result<XlsxWorkbook, XlsxErr
             return Ok(());
         };
         match path {
+            "/workbook/bookViews/workbookView" if active_tab.is_none() => {
+                active_tab = Some(number(part, e, "activeTab")?.unwrap_or(0) as usize);
+            }
             "/workbook/workbookPr" => date1904 = flag(part, e, "date1904", false)?,
             "/workbook/workbookProtection" => {
                 protection = WorkbookProtection {
@@ -204,17 +211,25 @@ pub(crate) fn load_workbook(package: OpcPackage) -> Result<XlsxWorkbook, XlsxErr
                 }
                 let part_path = resolve_rel_target(part, &rel.target)?;
                 let name = attr(part, e, "name")?.unwrap_or_default();
-                let data = parse_sheet(
+                let sheet_id = number(part, e, "sheetId")?.unwrap_or(0);
+                let mut data = parse_sheet(
                     &part_path,
                     &package.read_part_xml_utf8(&part_path)?,
                     &name,
                     &dynamic,
                 )?;
+                data.view.sheet_id = sheet_id;
+                data.view.name = name.clone();
+                data.view.visibility = match attr(part, e, "state")?.as_deref() {
+                    Some("hidden") => SheetVisibility::Hidden,
+                    Some("veryHidden") => SheetVisibility::VeryHidden,
+                    _ => SheetVisibility::Visible,
+                };
                 incompatible |= data.incompatible || !part_path.starts_with("xl/worksheets/");
                 let cells = &data.cells;
                 sheets.push(SheetInfo {
                     name,
-                    sheet_id: number(part, e, "sheetId")?.unwrap_or(0),
+                    sheet_id,
                     part_path: part_path.clone(),
                     max_row: cells.iter().map(|c| c.coord.row).max().unwrap_or(0),
                     max_col: cells.iter().map(|c| c.coord.col).max().unwrap_or(0),
@@ -236,6 +251,7 @@ pub(crate) fn load_workbook(package: OpcPackage) -> Result<XlsxWorkbook, XlsxErr
     Ok(XlsxWorkbook {
         package,
         info,
+        active_tab: active_tab.unwrap_or_default(),
         shared_strings,
         styles,
         workbook_part,
@@ -571,11 +587,38 @@ fn parse_sheet(
     dynamic: &HashSet<u32>,
 ) -> Result<ParsedSheet, XlsxError> {
     let mut data = ParsedSheet::default();
+    let mut first_view = true;
+    let mut first_selection = true;
     let mut seen = HashSet::new();
     let (mut row, mut col) = (0, 0);
     walk(part, xml, |path, node| {
         let span = node.span;
         match (path, node.tag) {
+            ("/worksheet/sheetViews/sheetView", Some(e)) if first_view => {
+                data.view.top_left = attr(part, e, "topLeftCell")?
+                    .as_deref()
+                    .and_then(CellCoord::from_a1);
+            }
+            ("/worksheet/sheetViews/sheetView", None) => first_view = false,
+            ("/worksheet/sheetViews/sheetView/selection", Some(e))
+                if first_view && first_selection =>
+            {
+                first_selection = false;
+                data.view.active_cell = attr(part, e, "activeCell")?
+                    .as_deref()
+                    .and_then(CellCoord::from_a1);
+                data.view.selection = attr(part, e, "sqref")?
+                    .as_deref()
+                    .and_then(|s| s.split_whitespace().next())
+                    .and_then(CellRange::parse);
+            }
+            ("/worksheet/cols/col", Some(e)) if flag(part, e, "hidden", false)? => {
+                if let (Some(min), Some(max)) = (number(part, e, "min")?, number(part, e, "max")?) {
+                    data.view
+                        .hidden_cols
+                        .extend(min.max(1)..=max.min(CellCoord::MAX_COL));
+                }
+            }
             ("/worksheet/dimension", None) => data.dimension_span = Some(span),
             ("/worksheet/sheetData", None) => data.sheet_data_span = Some(span),
             ("/worksheet/sheetProtection", Some(e)) => {
@@ -599,6 +642,9 @@ fn parse_sheet(
                     return Err(xml_err(part, format!("invalid row {row}")));
                 }
                 data.incompatible |= r.is_none();
+                if flag(part, e, "hidden", false)? {
+                    data.view.hidden_rows.insert(row);
+                }
             }
             ("/worksheet/sheetData/row", None) => {
                 data.rows.insert(row, span);
@@ -893,6 +939,11 @@ mod tests {
         let wb = XlsxWorkbook::create_blank().unwrap();
         assert_eq!(wb.package.entry_names().len(), 6);
         assert_eq!(wb.sheet_names(), ["Sheet1"]);
+        let view = wb.view_meta();
+        assert_eq!(view.active_tab, 0);
+        assert_eq!(view.sheets[0].visibility, SheetVisibility::Visible);
+        assert_eq!(view.sheets[0].active_cell, CellCoord::from_a1("A1"));
+        assert_eq!(view.sheets[0].selection, CellRange::parse("A1"));
         assert!(wb.read_sheet("Sheet1").unwrap().cells.is_empty());
         assert!(!wb.has_importer_incompatible_layout());
         let reopened =
@@ -900,6 +951,26 @@ mod tests {
         assert_eq!(wb.info(), reopened.info());
         #[cfg(feature = "calc")]
         ironcalc::import::load_from_xlsx_bytes(wb.source_bytes(), "blank", "en", "UTC").unwrap();
+    }
+
+    #[test]
+    fn first_view_selection_and_hidden_dimensions() {
+        let wb = fixture(
+            r#"<sheetViews><sheetView workbookViewId="0" topLeftCell="C3">
+            <selection activeCell="D5" sqref="D5:F8 H9"/><selection activeCell="A1" sqref="A1"/>
+            </sheetView><sheetView workbookViewId="1" topLeftCell="E5"><selection activeCell="Z1"/></sheetView></sheetViews>
+            <cols><col min="0" max="2" hidden="true"/><col min="3" max="5" hidden="0"/>
+            <col min="16384" max="4294967295" hidden="1"/></cols>
+            <sheetData><row r="4" hidden="1"/><row r="7" hidden="true"/><row r="8" hidden="false"/></sheetData>"#,
+            "",
+            None,
+        );
+        let view = &wb.view_meta().sheets[0];
+        assert_eq!(view.top_left, CellCoord::from_a1("C3"));
+        assert_eq!(view.active_cell, CellCoord::from_a1("D5"));
+        assert_eq!(view.selection, CellRange::parse("D5:F8"));
+        assert_eq!(view.hidden_cols, [1, 2, 16384].into());
+        assert_eq!(view.hidden_rows, [4, 7].into());
     }
 
     #[test]
@@ -1101,6 +1172,14 @@ mod tests {
             Some(metadata),
         );
         let cells = &wb.parsed[SHEET1].cells;
+        assert_eq!(
+            wb.array_ranges(1),
+            [
+                (cells[0].coord, CellRange::parse("A1:A2").unwrap(), false),
+                (cells[1].coord, CellRange::parse("C1:C2").unwrap(), true),
+            ]
+        );
+        assert!(wb.array_ranges(99).is_empty());
         assert_eq!(
             cells[0].formula_kind,
             Some(FormulaKind::ArrayCse {
