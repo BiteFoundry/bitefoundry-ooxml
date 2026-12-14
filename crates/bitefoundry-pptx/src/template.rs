@@ -8,10 +8,19 @@ use crate::{
 use bitefoundry_opc::{rels_path_for, remove_content_type_default, resolve_rel_target, OpcPackage};
 
 pub fn has_vba_macros(pkg: &OpcPackage, main: &str) -> Result<bool> {
-    Ok(WorkingParts::new(pkg)
-        .read_rels(main)?
-        .iter()
-        .any(|r| !r.is_external() && r.rel_type.ends_with("/vbaProject")))
+    has_project(&WorkingParts::new(pkg), main)
+}
+
+fn has_project(w: &WorkingParts<'_>, main: &str) -> Result<bool> {
+    for r in w.read_rels(main)? {
+        if !r.is_external()
+            && r.rel_type.ends_with("/vbaProject")
+            && w.has_part(&resolve_rel_target(main, &r.target)?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub fn strip_vba_macros(w: &mut WorkingParts<'_>, main: &str) -> Result<()> {
@@ -71,10 +80,7 @@ pub fn presentation_content_type(w: &WorkingParts<'_>, main: &str) -> Result<Opt
 /// Instantiate .potx/.potm/.ppsx/.ppsm as a presentation.
 pub fn instantiate(w: &mut WorkingParts<'_>, main: &str, strip_macros: bool) -> Result<()> {
     let ct = presentation_content_type(w, main)?.unwrap_or_default();
-    let enabled = ct.contains("macroEnabled")
-        || w.read_rels(main)?
-            .iter()
-            .any(|r| !r.is_external() && r.rel_type.ends_with("/vbaProject"));
+    let enabled = has_project(w, main)?;
     if strip_macros {
         strip_vba_macros(w, main)?;
     }
