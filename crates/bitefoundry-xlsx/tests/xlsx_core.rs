@@ -1147,15 +1147,86 @@ fn blank_single_set_and_deferred_formula_use_public_entry_points() {
         reopen(&bytes).get_cell("Sheet1", c("D99")).unwrap().value,
         num(42.0)
     );
+    let deferred = CalcDiff {
+        deferred: true,
+        ..Default::default()
+    };
     let (bytes, outcome) = wb
-        .apply_edits_bytes(
+        .apply_edits_with_diff(
             &[set("D99", EditValue::Formula("=1+1".into()))],
+            &deferred,
             Default::default(),
         )
         .unwrap();
     assert!(outcome.deferred_recalc);
     assert!(part(&bytes, BOOK).contains(r#"<calcPr fullCalcOnLoad="1"/>"#));
     assert!(part(&bytes, SHEET1).contains("<f>1+1</f></c>"));
+
+    let (bytes, outcome) = wb
+        .apply_edits_bytes(
+            &[set("D99", EditValue::Formula("=1+1".into()))],
+            Default::default(),
+        )
+        .unwrap();
+    #[cfg(feature = "calc")]
+    {
+        assert!(!outcome.deferred_recalc);
+        let cell = reopen(&bytes).get_cell("Sheet1", c("D99")).unwrap();
+        assert_eq!(cell.value, num(2.0));
+        assert_eq!(cell.formula.as_deref(), Some("1+1"));
+    }
+    #[cfg(not(feature = "calc"))]
+    {
+        assert!(outcome.deferred_recalc);
+        assert!(part(&bytes, BOOK).contains(r#"<calcPr fullCalcOnLoad="1"/>"#));
+        assert!(part(&bytes, SHEET1).contains("<f>1+1</f></c>"));
+    }
+}
+
+#[cfg(feature = "calc")]
+#[test]
+fn batch_eval_formula_and_dynamic_array_round_trip() {
+    let wb = XlsxWorkbook::create_blank().unwrap();
+    let (bytes, outcome) = wb
+        .apply_edits_bytes(
+            &[
+                set("A1", EditValue::Number(1200.0)),
+                set("A2", EditValue::Formula("=A1*2".into())),
+                set("B2", EditValue::Formula("=SEQUENCE(3,2)".into())),
+            ],
+            Default::default(),
+        )
+        .unwrap();
+    assert!(!outcome.deferred_recalc);
+    let wb2 = reopen(&bytes);
+    assert_eq!(wb2.get_cell("Sheet1", c("A2")).unwrap().value, num(2400.0));
+    assert_eq!(wb2.get_cell("Sheet1", c("B2")).unwrap().value, num(1.0));
+    assert_eq!(wb2.get_cell("Sheet1", c("C2")).unwrap().value, num(2.0));
+    assert_eq!(wb2.get_cell("Sheet1", c("B4")).unwrap().value, num(5.0));
+    assert_eq!(wb2.get_cell("Sheet1", c("C4")).unwrap().value, num(6.0));
+    assert!(part(&bytes, "xl/metadata.xml").contains("XLDAPR"));
+
+    let (shrunk, _) = wb2
+        .apply_edits_bytes(
+            &[set("B2", EditValue::Formula("=SEQUENCE(2,1)".into()))],
+            Default::default(),
+        )
+        .unwrap();
+    let wb3 = reopen(&shrunk);
+    assert_eq!(wb3.get_cell("Sheet1", c("B2")).unwrap().value, num(1.0));
+    assert_eq!(wb3.get_cell("Sheet1", c("B3")).unwrap().value, num(2.0));
+    assert_eq!(
+        wb3.get_cell("Sheet1", c("C2")).unwrap().value,
+        CellValue::Empty
+    );
+    assert_eq!(
+        wb3.get_cell("Sheet1", c("B4")).unwrap().value,
+        CellValue::Empty
+    );
+    assert_eq!(
+        wb3.get_cell("Sheet1", c("C4")).unwrap().value,
+        CellValue::Empty
+    );
 }
 
 #[test]

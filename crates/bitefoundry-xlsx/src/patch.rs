@@ -331,36 +331,32 @@ impl XlsxWorkbook {
         if !edits.iter().any(changes_contents) {
             return Ok(CalcDiff::default());
         }
-        // Stage 1C: wire crate::calc::evaluate_batch(self, edits)?
         #[cfg(feature = "calc")]
-        if let [XlsxEdit::Set {
-            sheet_id,
-            coord,
-            value,
-        }] = edits
         {
-            if !matches!(value, EditValue::Formula(_)) && !self.has_importer_incompatible_layout() {
-                return self.scalar_diff(&self.sheet(*sheet_id)?.name, *coord, value);
-            }
+            let _ = plan;
+            return crate::calc::evaluate_batch(self, edits);
         }
-        let mut diff = CalcDiff {
-            deferred: true,
-            ..Default::default()
-        };
-        // Without a dependency graph every surviving formula may depend on these edits.
-        for sheet in &self.info.sheets {
-            for c in &self.parsed[&sheet.part_path].cells {
-                if c.formula.is_some()
-                    && !plan
-                        .get(&sheet.sheet_id)
-                        .and_then(|m| m.get(&c.coord))
-                        .is_some_and(|w| w.replace)
-                {
-                    diff.updates.push(cache(sheet.sheet_id, c.coord, None));
+        #[cfg(not(feature = "calc"))]
+        {
+            let mut diff = CalcDiff {
+                deferred: true,
+                ..Default::default()
+            };
+            // Without a dependency graph every surviving formula may depend on these edits.
+            for sheet in &self.info.sheets {
+                for c in &self.parsed[&sheet.part_path].cells {
+                    if c.formula.is_some()
+                        && !plan
+                            .get(&sheet.sheet_id)
+                            .and_then(|m| m.get(&c.coord))
+                            .is_some_and(|w| w.replace)
+                    {
+                        diff.updates.push(cache(sheet.sheet_id, c.coord, None));
+                    }
                 }
             }
+            Ok(diff)
         }
-        Ok(diff)
     }
 
     #[cfg(feature = "calc")]
