@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-docx"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "bitefoundry-opc",
  "bitefoundry-theme",
@@ -86,16 +86,28 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-opc"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "quick-xml",
  "zip",
 ]
 
 [[package]]
+name = "bitefoundry-pptx"
+version = "0.16.0"
+dependencies = [
+ "bitefoundry-opc",
+ "bitefoundry-theme",
+ "quick-xml",
+ "ratatui",
+ "serde",
+ "unicode-width",
+]
+
+[[package]]
 name = "bitefoundry-theme"
-version = "0.13.1"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.13.1#d5feb6e5cb2918d8654dff7d96b32657542e9e34"
+version = "0.14.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.14.0#b571959e738eac9e9f6b790342ae8e2489860d83"
 dependencies = [
  "crossterm",
  "dirs",
@@ -108,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-xlsx"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "bitefoundry-opc",
  "bitefoundry-theme",

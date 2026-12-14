@@ -1,0 +1,20 @@
+[package]
+name = "bitefoundry-pptx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lossless PresentationML reader, inheritance resolver and part-level editor"
+
+[features]
+default = []
+serde = ["dep:serde"]
+tui = ["dep:ratatui", "dep:bitefoundry-theme", "dep:unicode-width"]
+
+[dependencies]
+bitefoundry-opc.workspace = true
+quick-xml.workspace = true
+bitefoundry-theme = { workspace = true, optional = true }
+ratatui = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+unicode-width = { workspace = true, optional = true }
