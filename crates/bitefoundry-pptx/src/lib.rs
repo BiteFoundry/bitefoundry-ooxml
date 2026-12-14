@@ -19,7 +19,7 @@ pub mod xml_util;
 
 use bitefoundry_opc::{self as opc, OpcError};
 pub use bitefoundry_opc::{OpcConfig, OpcPackage, PackagePatch};
-pub use blank::blank_presentation_bytes;
+pub use blank::{blank_presentation_bytes, builtin_themes};
 pub use inherit::{Background, Inheritance, SlideInheritance};
 pub use overlay::WorkingParts;
 use std::path::{Path, PathBuf};
