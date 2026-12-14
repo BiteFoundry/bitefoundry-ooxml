@@ -1281,15 +1281,6 @@ pub(crate) fn subtract_range_from_conditional_formatting(
         if all && path == "/worksheet/dataValidations" && event.tag.is_some() {
             validations = Some(event.span.clone());
         }
-        if all && path == "/worksheet/hyperlinks/hyperlink" && event.tag.is_none() {
-            if xml::attr(&sheet_xml[event.span.clone()], "ref")
-                .and_then(CellRange::parse)
-                .is_some_and(|a| crate::sort_filter::intersects(a, range))
-            {
-                changes.push((event.span, String::new()));
-            }
-            return Ok(());
-        }
         if !validation && path != "/worksheet/conditionalFormatting" {
             return Ok(());
         }

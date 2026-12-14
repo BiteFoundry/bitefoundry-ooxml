@@ -247,7 +247,7 @@ fn family(k: ChartKind) -> &'static str {
 fn plots(area: Node) -> impl Iterator<Item = Node> {
     area.children().filter(|n| n.e.name.ends_with("Chart"))
 }
-fn unsupported(area: Node) -> Option<String> {
+pub(crate) fn unsupported(area: Node) -> Option<String> {
     if area.e.uri != CHART
         || area.direct().any(|n| {
             n.e.name == "AlternateContent" || (n.e.name.ends_with("Chart") && n.e.uri != CHART)
@@ -344,7 +344,7 @@ fn series(n: Node) -> ChartSeries {
         color,
     }
 }
-fn external(n: Node) -> Option<String> {
+pub(crate) fn external(n: Node) -> Option<String> {
     n.descendants()
         .filter(|v| v.e.uri == CHART && v.e.name == "f")
         .map(Node::text)
@@ -587,16 +587,18 @@ fn sync_ref(
     }
 }
 
-/// Coordinates narrow a sheet refresh to specific points. A sheet without coordinates
-/// requests a full refresh after a structural edit.
-#[allow(dead_code)]
+/// Refresh staged charts and shifted references in full, and other charts point by point.
 pub(crate) fn sync_affected_chart_caches(
     w: &mut WorkingParts,
     wb: &XlsxWorkbook,
     affected_sheets: &BTreeSet<String>,
     touched_coords: &BTreeSet<(String, CellCoord)>,
 ) -> Result<bool> {
-    if affected_sheets.is_empty() && touched_coords.is_empty() {
+    if affected_sheets.is_empty()
+        && touched_coords.is_empty()
+        && w.refresh_charts.is_empty()
+        && w.shifted_refs.is_empty()
+    {
         return Ok(false);
     }
     let mut changed = false;
@@ -645,19 +647,26 @@ pub(crate) fn sync_affected_chart_caches(
                     .flat_map(Node::children)
                     .filter(|n| matches!(n.e.name.as_str(), "numRef" | "strRef"))
                 {
-                    let Some((name, r)) = reference
-                        .child("f")
-                        .and_then(|n| source(&n.text(), &s.name))
-                    else {
+                    let Some(formula) = reference.child("f").map(Node::text) else {
+                        continue;
+                    };
+                    let Some((name, r)) = source(&formula, &s.name) else {
                         continue;
                     };
                     let mut indices = BTreeSet::new();
-                    let mut full = affected_sheets.iter().any(|v| coords::same(v, &name));
+                    // A staged chart may have been added, copied or had its
+                    // reference rewritten even if no source cell was edited.
+                    let full = w.refresh_charts.contains(&path)
+                        || w.shifted_refs
+                            .get(&path)
+                            .is_some_and(|fs| fs.contains(&formula));
+                    if !full && !affected_sheets.iter().any(|s| coords::same(s, &name)) {
+                        continue;
+                    }
                     for (_, c) in touched_coords
                         .iter()
                         .filter(|(v, _)| coords::same(v, &name))
                     {
-                        full = false;
                         if coords::contains(r, *c) {
                             indices.insert((c.row - r.start.row + c.col - r.start.col) as usize);
                         }
@@ -765,7 +774,6 @@ fn markers(p: &str, a: TwoCellAnchor) -> Result<[String; 2]> {
     ])
 }
 
-#[allow(dead_code)]
 pub(crate) fn apply_chart_edit(
     w: &mut WorkingParts,
     wb: &XlsxWorkbook,
@@ -773,7 +781,6 @@ pub(crate) fn apply_chart_edit(
 ) -> Result<Vec<ObjectChange>> {
     apply_chart_edit_with_display(w, wb, edit, None)
 }
-#[allow(dead_code)]
 pub(crate) fn apply_chart_edit_with_display(
     w: &mut WorkingParts,
     wb: &XlsxWorkbook,
@@ -837,6 +844,7 @@ pub(crate) fn apply_chart_edit_with_display(
         );
         let live = reader::read_working(&wb.package, w)?;
         let body = write_chart(&template, &live, s, chart, display, true)?;
+        w.refresh_charts.insert(path.clone());
         w.put(&path, body);
         w.put(&d, splice(&xml, vec![(doc.span(), doc.append(&frame))]));
         return Ok(change(s, "chart", rid, action));
@@ -884,6 +892,7 @@ pub(crate) fn apply_chart_edit_with_display(
             }
         }
         Update { chart, .. } => {
+            w.refresh_charts.insert(path.clone());
             let live = reader::read_working(&wb.package, w)?;
             let y = write_chart(&body, &live, s, chart, display, false)?;
             if y != body {
@@ -1533,7 +1542,6 @@ fn write_group(
     Ok(out + &format!("</{p}sparklines></{p}sparklineGroup>"))
 }
 
-#[allow(dead_code)]
 pub(crate) fn apply_sparkline_edit(
     w: &mut WorkingParts,
     wb: &XlsxWorkbook,
@@ -1541,7 +1549,6 @@ pub(crate) fn apply_sparkline_edit(
 ) -> Result<Vec<ObjectChange>> {
     apply_sparkline_edit_with_axes(w, wb, edit, None)
 }
-#[allow(dead_code)]
 pub(crate) fn apply_sparkline_edit_with_axes(
     w: &mut WorkingParts,
     wb: &XlsxWorkbook,

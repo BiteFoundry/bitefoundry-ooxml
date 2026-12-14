@@ -25,6 +25,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type Key = (u32, CellCoord);
 
+#[cfg(test)]
+thread_local! {
+    static EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A live calculation model. Pass the original workbook and successive edit batches.
 pub struct CalcSession {
     model: Model<'static>,
@@ -36,6 +41,12 @@ pub struct CalcSession {
 }
 
 impl CalcSession {
+    fn evaluate(&mut self) {
+        #[cfg(test)]
+        EVALUATIONS.set(EVALUATIONS.get() + 1);
+        self.model.evaluate();
+    }
+
     pub fn open(wb: &XlsxWorkbook) -> Result<Self, XlsxError> {
         if wb.info().date1904 {
             return Err(XlsxError::Date1904RecalcUnsupported);
@@ -85,7 +96,7 @@ impl CalcSession {
             return Err(XlsxError::Date1904RecalcUnsupported);
         }
         self.load_cache(wb)?;
-        self.model.evaluate();
+        self.evaluate();
         self.diff(wb, &BTreeSet::new())
     }
 
@@ -171,9 +182,10 @@ impl CalcSession {
             .any(|e| !matches!(e, XlsxEdit::Set { .. } | XlsxEdit::Clear { .. }))
         {
             let mut w = WorkingParts::new(&wb.package);
-            let (live, _, _) = wb.stage(&mut w, edits, Default::default(), true)?;
+            let (live, _, targets) = wb.stage(&mut w, edits, Default::default(), true)?;
             let (diff, next) = evaluate_working(wb, &live, &w, edits, policy)?;
             if let Some(next) = next {
+                live.validate_calculated(&mut w, Some(targets), edits, &diff)?;
                 *self = next;
             }
             return Ok(diff);
@@ -182,8 +194,34 @@ impl CalcSession {
             return Ok(CalcDiff::default());
         }
         let original = self.model.workbook.clone();
-        let result = self.apply_cells(wb, edits);
+        let mut w = WorkingParts::new(&wb.package);
+        let mut validated = false;
+        let ids: BTreeSet<_> = edits
+            .iter()
+            .filter_map(|edit| match edit {
+                XlsxEdit::Set { sheet_id, .. } | XlsxEdit::Clear { sheet_id, .. } => {
+                    Some(*sheet_id)
+                }
+                _ => None,
+            })
+            .collect();
+        for s in wb.info.sheets.iter().filter(|s| ids.contains(&s.sheet_id)) {
+            if w.xml(&s.part_path)?.contains("dataValidations") {
+                validated = true;
+                break;
+            }
+        }
+        let saved = validated.then(|| (self.spills.clone(), self.cached.clone()));
+        let result = self.apply_cells(wb, edits).and_then(|diff| {
+            if validated {
+                wb.validate_calculated(&mut w, None, edits, &diff)?;
+            }
+            Ok(diff)
+        });
         if result.is_err() {
+            if let Some(state) = saved {
+                (self.spills, self.cached) = state;
+            }
             self.model = Model::from_workbook(original, "en").map_err(engine_error)?;
         }
         result
@@ -226,7 +264,7 @@ impl CalcSession {
         if !changed {
             return Ok(CalcDiff::default());
         }
-        self.model.evaluate();
+        self.evaluate();
         self.diff(wb, &formulas)
     }
 
@@ -900,9 +938,6 @@ pub(crate) fn evaluate_working(
         return Err(XlsxError::Date1904RecalcUnsupported);
     }
     let mut session = CalcSession::from_model(wb, from_reader(wb, w)?)?;
-    if !formulas {
-        return Ok((CalcDiff::default(), Some(session)));
-    }
     let mut normalize = BTreeSet::new();
     if edits.iter().any(writes_formula) {
         for s in &wb.info.sheets {
@@ -923,7 +958,7 @@ pub(crate) fn evaluate_working(
             }
         }
     }
-    session.model.evaluate();
+    session.evaluate();
     let diff = session.diff(wb, &normalize)?;
     Ok((diff, Some(session)))
 }
@@ -946,7 +981,8 @@ pub(crate) fn evaluate_batch(wb: &XlsxWorkbook, edits: &[XlsxEdit]) -> Result<Ca
     {
         return Ok(CalcDiff::default());
     }
-    CalcSession::open(wb)?.apply_edits_and_evaluate(wb, edits)
+    // The caller validates the final overlay, and this session is disposable.
+    CalcSession::open(wb)?.apply_cells(wb, edits)
 }
 
 /// Recalculated formula cell values keyed by `(sheet_part_path, coord)`.
@@ -1207,6 +1243,21 @@ mod tests {
         assert_eq!(session.recalculate_all(&wb).unwrap(), diff);
         wb.apply_in_memory(&[], &diff, Default::default()).unwrap();
         assert_eq!(session.recalculate_all(&wb).unwrap(), CalcDiff::default());
+    }
+
+    #[test]
+    fn metadata_does_not_evaluate_and_mixed_batch_evaluates_once() {
+        let wb =
+            workbook(r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>A1*2</f><v>2</v></c></row>"#);
+        let mut edits = vec![XlsxEdit::PageSetup(crate::PageEdit::Clear { sheet_id: 1 })];
+        EVALUATIONS.set(0);
+        wb.apply_edits_bytes(&edits, Default::default()).unwrap();
+        assert_eq!(EVALUATIONS.get(), 0);
+        edits.push(set("A1", EditValue::Number(3.)));
+        edits.push(set("A1", EditValue::Number(4.)));
+        let (_, out) = wb.apply_edits_bytes(&edits, Default::default()).unwrap();
+        assert_eq!(EVALUATIONS.get(), 1);
+        assert_eq!(out.recalculated[0].after, CellValue::Number(8.));
     }
 
     #[test]

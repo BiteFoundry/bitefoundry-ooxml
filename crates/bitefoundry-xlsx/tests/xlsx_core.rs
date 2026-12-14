@@ -15,6 +15,15 @@ use zip::ZipArchive;
 
 const SHEET1: &str = "xl/worksheets/sheet1.xml";
 const SHEET2: &str = "xl/worksheets/sheet2.xml";
+const KR_CHART: &str = "xl/drawings/charts/chart1.xml";
+
+fn assert_chart_point(before: &[u8], after: &[u8], path: &str, old: &str, new: &str) {
+    let original = part(before, path);
+    let point = |v: &str| format!(r#"<c:pt idx="0"><c:v>{v}</c:v></c:pt>"#);
+    let expected = original.replacen(&point(old), &point(new), 1);
+    assert_ne!(original, expected);
+    assert_eq!(part(after, path), expected);
+}
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -342,7 +351,14 @@ fn edit_recalculates_dependents_and_patches_surgically() {
         assert!(!part(&bytes, "[Content_Types].xml").contains("calcChain"));
         assert!(!part(&bytes, "xl/_rels/workbook.xml.rels").contains("calcChain"));
 
+        let chart = if file == "budget_kr.xlsx" {
+            KR_CHART
+        } else {
+            "xl/charts/chart1.xml"
+        };
+        assert_chart_point(&original, &bytes, chart, "1000", "1200");
         let changed = [
+            chart,
             SHEET1,
             SHEET2,
             "[Content_Types].xml",
@@ -362,9 +378,16 @@ fn edit_recalculates_dependents_and_patches_surgically() {
         ] {
             assert!(copied.iter().any(|n| n == kept), "{file}: {kept}");
         }
-        assert!(
-            copied.iter().any(|n| n.ends_with("charts/chart1.xml")),
-            "{file}"
+        assert_eq!(
+            raw_entries(&bytes)
+                .into_iter()
+                .map(|e| e.name)
+                .collect::<Vec<_>>(),
+            raw_entries(&original)
+                .into_iter()
+                .map(|e| e.name)
+                .filter(|n| n != "xl/calcChain.xml")
+                .collect::<Vec<_>>()
         );
     }
 }
@@ -412,11 +435,13 @@ fn text_edit_keeps_shared_string_siblings_and_styles() {
         wb.get_cell("예산", c("A3")).unwrap(),
         saved.get_cell("예산", c("A3")).unwrap()
     );
+    assert_chart_point(&original, &bytes, KR_CHART, "서버비", "클라우드비");
     assert_raw_copied(
         &original,
         &bytes,
         &[
             SHEET1,
+            KR_CHART,
             sst,
             "[Content_Types].xml",
             "xl/_rels/workbook.xml.rels",
@@ -516,10 +541,12 @@ fn missing_cell_is_inserted_and_macros_are_raw_copied() {
         .unwrap();
     assert_eq!(outcome.edited.after, num(1200.0));
     let saved = fs::read(&dst).unwrap();
+    assert_chart_point(&original, &saved, KR_CHART, "1000", "1200");
     let copied = assert_raw_copied(
         &original,
         &saved,
         &[
+            KR_CHART,
             SHEET1,
             SHEET2,
             "[Content_Types].xml",
@@ -551,7 +578,13 @@ fn without_calc_only_the_edited_cell_changes() {
             r#"<c r="B2"><v>1200</v></c>"#,
         );
         assert_eq!(part(&bytes, SHEET1), sheet1, "{file}");
-        let changed = [SHEET1, "[Content_Types].xml", "xl/_rels/workbook.xml.rels"];
+        assert_chart_point(&original, &bytes, KR_CHART, "1000", "1200");
+        let changed = [
+            SHEET1,
+            KR_CHART,
+            "[Content_Types].xml",
+            "xl/_rels/workbook.xml.rels",
+        ];
         assert!(assert_raw_copied(&original, &bytes, &changed).contains(&SHEET2.to_string()));
     }
 }
@@ -814,7 +847,8 @@ fn e5_sheet_protection_and_signature_opts_are_scoped() {
         .unwrap();
     assert!(!part(&bytes, SHEET1).contains("sheetProtection"));
     assert_eq!(part(&bytes, SHEET2), part(&src, SHEET2));
-    assert_raw_copied(&src, &bytes, &[SHEET1, RELS, TYPES]);
+    assert_chart_point(&src, &bytes, KR_CHART, "1000", "1");
+    assert_raw_copied(&src, &bytes, &[SHEET1, KR_CHART, RELS, TYPES]);
     let pkg = OpcPackage::from_bytes(bytes, Default::default()).unwrap();
     let mut patch = PackagePatch::default();
     patch
@@ -841,7 +875,7 @@ fn e5_sheet_protection_and_signature_opts_are_scoped() {
         .unwrap();
     assert!(!reopen(&bytes).info().digitally_signed);
     let copied = assert_raw_copied(&signed, &bytes, &[SHEET1]);
-    for part in ["xl/vbaProject.bin", "xl/vbaProjectSignature.bin"] {
+    for part in [KR_CHART, "xl/vbaProject.bin", "xl/vbaProjectSignature.bin"] {
         assert!(copied.iter().any(|n| n == part));
     }
 }
@@ -970,12 +1004,21 @@ fn working_copy_validation_is_atomic_and_inverse_restores_formula_style_and_cach
     );
     assert_eq!(wb.get_cell("예산", c("C2")).unwrap().style_index, None);
     assert_eq!(wb.info().sheets[0].max_col, 26);
-    let redo = replay(&mut wb, undo.replay, opts);
-    for p in [SHEET1, SHEET2, "xl/sharedStrings.xml"] {
+    assert_chart_point(&original, &edited, KR_CHART, "서버비", "changed");
+    let BatchReplay::PartDelta {
+        before,
+        after,
+        stripped_signatures,
+    } = undo.replay
+    else {
+        panic!("expected chart part delta")
+    };
+    wb.apply_part_delta(&before, false).unwrap();
+    for p in [SHEET1, SHEET2, "xl/sharedStrings.xml", KR_CHART] {
         assert_eq!(part(wb.source_bytes(), p), part(&original, p), "{p}");
     }
-    replay(&mut wb, redo.replay, opts);
-    for p in [SHEET1, SHEET2, "xl/sharedStrings.xml"] {
+    wb.apply_part_delta(&after, stripped_signatures).unwrap();
+    for p in [SHEET1, SHEET2, "xl/sharedStrings.xml", KR_CHART] {
         assert_eq!(part(wb.source_bytes(), p), part(&edited, p), "{p}");
     }
 }
@@ -2292,5 +2335,730 @@ mod wave3 {
         );
         assert!(err.is_err());
         assert_eq!(session.recalculate_all(&wb).unwrap(), CalcDiff::default());
+    }
+
+    mod wave4 {
+        use super::*;
+        use bitefoundry_xlsx::*;
+
+        const URL: &str = "https://example.org/?a=1&b=2";
+        const VML: &str = "xl/drawings/vmlDrawing1.vml";
+        const THREAD: &str = "xl/threadedComments/threadedComment1.xml";
+        const PERSON: &str = "xl/persons/person.xml";
+        const DATE: &str = "2026-12-14T00:00:00Z";
+
+        fn note() -> XlsxEdit {
+            XlsxEdit::Comment(CommentEdit::SetNote {
+                sheet_id: 1,
+                note: LegacyComment {
+                    coord: c("B2"),
+                    author: "Kim".into(),
+                    text: "Memo & context".into(),
+                    visible: true,
+                },
+            })
+        }
+        fn person() -> PersonEntry {
+            PersonEntry {
+                id: String::new(),
+                display_name: "Lee".into(),
+                user_id: Some("lee".into()),
+                provider_id: Some("org".into()),
+            }
+        }
+        fn thread() -> XlsxEdit {
+            XlsxEdit::Comment(CommentEdit::StartThread {
+                sheet_id: 1,
+                coord: c("B3"),
+                person: person(),
+                text: "Review".into(),
+                date_time: DATE.into(),
+            })
+        }
+        fn link(area: &str) -> XlsxEdit {
+            XlsxEdit::Hyperlink(LinkEdit::Upsert {
+                sheet_id: 1,
+                link: HyperlinkInfo {
+                    range: range(area),
+                    rel_id: None,
+                    target: Some(URL.into()),
+                    location: None,
+                    display: Some("Example".into()),
+                    tooltip: Some("Go".into()),
+                },
+            })
+        }
+        fn protect(sheet_id: u32) -> XlsxEdit {
+            XlsxEdit::Protection(ProtectionEdit::SetSheet {
+                sheet_id,
+                protection: SheetProtection {
+                    protected: true,
+                    objects: true,
+                    ..Default::default()
+                },
+            })
+        }
+        fn chart() -> XlsxEdit {
+            let mut chart = open("budget_kr.xlsx").charts(1).unwrap().remove(0);
+            chart.id.clear();
+            chart.part_path.clear();
+            chart.series[0].values_formula = "Sheet1!$A$1:$A$3".into();
+            chart.series[0].categories_formula = None;
+            chart.series[0].categories.clear();
+            chart.series[0].values.clear();
+            XlsxEdit::Chart(ChartEdit::Add { sheet_id: 1, chart })
+        }
+        fn spark() -> XlsxEdit {
+            XlsxEdit::Sparkline(SparklineEdit::Upsert {
+                sheet_id: 1,
+                group: Box::new(SparklineGroupInfo {
+                    id: String::new(),
+                    kind: SparklineKind::Line,
+                    items: vec![SparklineItem {
+                        coord: c("D1"),
+                        formula: "Sheet1!A1:A3".into(),
+                    }],
+                    colors: Default::default(),
+                    line_weight: 1.,
+                    empty_cells: EmptyCellsMode::Gap,
+                    markers: true,
+                    high: false,
+                    low: false,
+                    first: false,
+                    last: false,
+                    negative: false,
+                    display_axis: false,
+                    display_hidden: false,
+                    right_to_left: false,
+                }),
+            })
+        }
+        fn validation() -> XlsxEdit {
+            XlsxEdit::Validation(ValidationEdit::Upsert {
+                sheet_id: 1,
+                rule: DataValidationRule {
+                    id: String::new(),
+                    ranges: vec![range("A1")],
+                    kind: ValidationKind::Whole,
+                    operator: Some(ValidationOp::GreaterThan),
+                    formula1: Some("0".into()),
+                    formula2: None,
+                    allow_blank: false,
+                    show_dropdown: true,
+                    show_input_message: false,
+                    prompt_title: None,
+                    prompt: None,
+                    show_error_message: true,
+                    error_style: ValidationAlert::Stop,
+                    error_title: Some("Positive".into()),
+                    error: Some("Use a positive integer".into()),
+                },
+            })
+        }
+        fn cf() -> XlsxEdit {
+            XlsxEdit::ConditionalFormat(RuleEdit::Upsert {
+                sheet_id: 1,
+                rule: ConditionalFormatRule {
+                    id: String::new(),
+                    ranges: vec![range("A1:A3")],
+                    priority: 1,
+                    stop_if_true: false,
+                    kind: CfRuleKind::CellIs,
+                    operator: Some(CfOperator::GreaterThan),
+                    formulas: vec!["0".into()],
+                    dxf_id: None,
+                    dxf: Some(Box::new(DxfStyle {
+                        font: Some(DxfFont {
+                            bold: Some(true),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })),
+                    thresholds: vec![],
+                    colors: vec![],
+                    show_value: true,
+                },
+            })
+        }
+        fn add_sheet() -> XlsxEdit {
+            XlsxEdit::Sheet(SheetEdit::Add {
+                name: "Other".into(),
+                after_sheet_id: None,
+                sheet_id: Some(2),
+            })
+        }
+        #[test]
+        fn metadata_objects_and_lossless_history() {
+            let mut wb = grid(r#"<row r="1"><c r="A1"><v>2</v></c></row>"#, "");
+            let original = snapshot(&wb);
+            let edits = [
+                cf(),
+                validation(),
+                note(),
+                thread(),
+                link("C2"),
+                chart(),
+                spark(),
+                XlsxEdit::PageSetup(PageEdit::Set {
+                    sheet_id: 1,
+                    setup: Box::new(PageSetupInfo {
+                        orientation: PageOrientation::Landscape,
+                        ..Default::default()
+                    }),
+                }),
+                protect(1),
+            ];
+            let batch = apply_batch(&mut wb, &edits);
+            assert_eq!(
+                batch
+                    .outcome
+                    .objects
+                    .iter()
+                    .map(|o| o.kind.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "conditionalFormatting",
+                    "validation",
+                    "note",
+                    "threadedComment",
+                    "hyperlink",
+                    "chart",
+                    "sparkline",
+                    "pageSetup",
+                    "sheetProtection"
+                ]
+            );
+            assert!(!batch.outcome.deferred_recalc && batch.outcome.recalculated.is_empty());
+            assert!(wb
+                .evaluate_conditional_formats(1)
+                .unwrap()
+                .contains_key(&c("A1")));
+            assert!(matches!(
+                wb.validate_cell_value(1, c("A1"), &num(-1.), &[]).unwrap(),
+                ValidationResult::Stop { .. }
+            ));
+            let mut list = wb.data_validations(1).unwrap().remove(0);
+            list.kind = ValidationKind::List;
+            list.formula1 = Some(r#""yes,no""#.into());
+            assert_eq!(wb.resolve_list_options(1, &list).unwrap(), ["yes", "no"]);
+            assert_eq!(wb.comments(1).unwrap()[0].text, "Memo & context");
+            assert_eq!(wb.threaded_comments(1).unwrap()[0].text, "Review");
+            assert_eq!(wb.hyperlinks(1).unwrap()[0].target.as_deref(), Some(URL));
+            let info = wb.charts(1).unwrap().remove(0);
+            assert_eq!(info.series[0].values[0], num(2.));
+            wb.chart_display(1, &info.id).unwrap();
+            wb.sparkline_axes(1, &wb.sparklines(1).unwrap()[0].id)
+                .unwrap();
+            assert_eq!(
+                wb.page_setup(1).unwrap().orientation,
+                PageOrientation::Landscape
+            );
+            assert!(wb.sheet_protection("Sheet1").unwrap().objects);
+            let updated = snapshot(&wb);
+            let BatchReplay::PartDelta { before, after, .. } = batch.replay else {
+                panic!("expected part delta")
+            };
+            wb.apply_part_delta(&before, false).unwrap();
+            assert_eq!(snapshot(&wb), original);
+            wb.apply_part_delta(&after, false).unwrap();
+            assert_eq!(snapshot(&wb), updated);
+        }
+
+        #[test]
+        fn object_protection_is_scoped_and_checked_in_order() {
+            let mut wb = XlsxWorkbook::create_blank().unwrap();
+            apply_batch(
+                &mut wb,
+                &[
+                    add_sheet(),
+                    protect(1),
+                    protect(2),
+                    XlsxEdit::Protection(ProtectionEdit::SetWorkbook {
+                        protection: WorkbookProtection {
+                            lock_structure: true,
+                            lock_windows: false,
+                        },
+                    }),
+                ],
+            );
+            let before = snapshot(&wb);
+            for edit in [note(), thread(), chart(), spark()] {
+                assert!(matches!(
+                    wb.apply_edits_bytes(&[edit], Default::default()),
+                    Err(XlsxError::ProtectedSheet { .. })
+                ));
+            }
+            assert_eq!(snapshot(&wb), before);
+            wb.apply_in_memory(
+                &[note(), spark()],
+                &CalcDiff::default(),
+                EditOptions {
+                    force_unprotect: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(!wb.sheet_protection("Sheet1").unwrap().protected);
+            assert!(
+                wb.sheet_protection("Other").unwrap().protected
+                    && wb.workbook_protection().lock_structure
+            );
+            assert_eq!(snapshot(&wb)[SHEET2], before[SHEET2]);
+        }
+
+        #[test]
+        fn stop_is_atomic_for_scalars_batches_and_disk() {
+            let mut wb = XlsxWorkbook::create_blank().unwrap();
+            let bad = set("A1", EditValue::Number(-1.));
+            let check = |e: XlsxError, i| {
+                assert!(
+                    matches!(&e,XlsxError::ValidationFailed{index,sheet,coord,style:ValidationAlert::Stop,title:Some(t),message} if *index==i && sheet=="Sheet1" && coord=="A1" && t=="Positive" && message=="Use a positive integer"),
+                    "{e:?}"
+                )
+            };
+            let original = wb.source_bytes().to_vec();
+            check(
+                wb.apply_in_memory(
+                    &[bad.clone(), validation()],
+                    &Default::default(),
+                    Default::default(),
+                )
+                .unwrap_err(),
+                1,
+            );
+            assert_eq!(wb.source_bytes(), original);
+            apply_batch(&mut wb, &[validation()]);
+            let original = wb.source_bytes().to_vec();
+            let dst = scratch("validation_stop").join("keep.xlsx");
+            fs::write(&dst, &original).unwrap();
+            let batch = [set("B2", EditValue::Bool(true)), bad.clone()];
+            check(
+                wb.set_cell_bytes("Sheet1", c("A1"), EditValue::Number(0.))
+                    .unwrap_err(),
+                1,
+            );
+            check(
+                wb.set_cell_save(&dst, "Sheet1", c("A1"), EditValue::Number(0.))
+                    .unwrap_err(),
+                1,
+            );
+            check(
+                wb.apply_edits_bytes(&batch, Default::default())
+                    .unwrap_err(),
+                2,
+            );
+            check(
+                wb.apply_edits_save(&dst, &batch, Default::default())
+                    .unwrap_err(),
+                2,
+            );
+            check(
+                wb.apply_edits_bytes(&[note(), bad.clone()], Default::default())
+                    .unwrap_err(),
+                2,
+            );
+            assert_eq!(wb.source_bytes(), original);
+            assert_eq!(fs::read(dst).unwrap(), original);
+            apply_batch(&mut wb, &[bad, set("A1", EditValue::Number(3.))]);
+            assert_eq!(cell(&wb, "A1").value, num(3.));
+        }
+
+        #[cfg(feature = "calc")]
+        #[test]
+        fn stop_checks_final_formula_and_rolls_back_model_and_spills() {
+            use bitefoundry_xlsx::calc::CalcSession;
+            let mut wb = XlsxWorkbook::create_blank().unwrap();
+            apply_batch(
+                &mut wb,
+                &[
+                    validation(),
+                    set("A1", EditValue::Formula("=B1+1".into())),
+                    set("B1", EditValue::Number(2.)),
+                    set("C1", EditValue::Formula("=SEQUENCE(2)".into())),
+                ],
+            );
+            assert_eq!(cell(&wb, "A1").value, num(3.));
+            let mut session = CalcSession::open(&wb).unwrap();
+            session.recalculate_all(&wb).unwrap();
+            let spills = session.spill_owners().clone();
+            assert!(!spills.is_empty());
+            let bad = [
+                set("C1", EditValue::Formula("=SEQUENCE(4)".into())),
+                set("A1", EditValue::Formula("=B1+1".into())),
+                set("B1", EditValue::Number(-3.)),
+            ];
+            assert!(matches!(
+                session.apply_edits_and_evaluate(&wb, &bad),
+                Err(XlsxError::ValidationFailed { index: 2, .. })
+            ));
+            assert_eq!(session.spill_owners(), &spills);
+            assert_eq!(session.recalculate_all(&wb).unwrap(), CalcDiff::default());
+            assert!(matches!(
+                wb.apply_edits_bytes(&bad, Default::default()),
+                Err(XlsxError::ValidationFailed { index: 2, .. })
+            ));
+        }
+
+        #[test]
+        fn unreferenced_cell_keeps_chart_raw_and_edits_replay() {
+            let mut wb = open("budget_kr.xlsx");
+            let before = wb.source_bytes().to_vec();
+            let batch = apply_batch(&mut wb, &[set("D99", EditValue::Number(7.))]);
+            assert!(matches!(batch.replay, BatchReplay::Edits { .. }));
+            let chart = |bytes: &[u8]| {
+                raw_entries(bytes)
+                    .into_iter()
+                    .find(|e| e.name == KR_CHART)
+                    .unwrap()
+            };
+            assert_eq!(chart(&before), chart(wb.source_bytes()));
+        }
+
+        #[test]
+        fn chart_uses_final_grid_and_preserves_format_code_on_shift() {
+            let value = set("A1", EditValue::Number(42.));
+            let mut a = XlsxWorkbook::create_blank().unwrap();
+            let mut b = XlsxWorkbook::create_blank().unwrap();
+            round_trip(
+                &mut a,
+                &[set("A1", EditValue::Number(2.)), chart(), value.clone()],
+            );
+            apply_batch(&mut b, &[chart(), value]);
+            assert_eq!(a.charts(1).unwrap(), b.charts(1).unwrap());
+            assert_eq!(a.charts(1).unwrap()[0].series[0].values[0], num(42.));
+            let mut wb = open("budget_kr.xlsx");
+            round_trip(&mut wb, &[insert(3, 1), set("B3", EditValue::Number(800.))]);
+            let xml = part(wb.source_bytes(), KR_CHART);
+            assert!(xml.contains("<c:formatCode>General</c:formatCode>"));
+            let chart = wb.charts(1).unwrap().remove(0);
+            assert!(chart.series[0].values_formula.ends_with("$B$2:$B$4"));
+            assert_eq!(chart.series[0].values, [num(1000.), num(800.), num(2500.)]);
+            let mut external = open("budget_kr.xlsx");
+            let xml =
+                part(external.source_bytes(), KR_CHART).replace("'예산'!$B$2", "'[1]예산'!$B$2");
+            replace(&mut external, &[(KR_CHART, &xml)]);
+            apply_batch(&mut external, &[insert(2, 1)]);
+            assert_eq!(part(external.source_bytes(), KR_CHART), xml);
+            for plot in ["bar3DChart", "barChart"] {
+                let mut wb = open("budget_kr.xlsx");
+                let x = part(wb.source_bytes(), KR_CHART);
+                let y = if plot == "barChart" {
+                    x.replace("</c:barChart>", "</c:barChart><c:lineChart/>")
+                } else {
+                    x.replace("barChart", plot)
+                };
+                replace(&mut wb, &[(KR_CHART, &y)]);
+                let before = snapshot(&wb);
+                assert!(wb
+                    .apply_in_memory(&[insert(2, 1)], &Default::default(), Default::default())
+                    .is_err());
+                assert_eq!(snapshot(&wb), before);
+            }
+        }
+        #[test]
+        fn f9_and_spill_clear_replay_exact_chart_bytes() {
+            let mut wb = open("budget_kr.xlsx");
+            let old = snapshot(&wb);
+            let diff = CalcDiff {
+                updates: vec![update("B2", Some(num(123.)))],
+                ..Default::default()
+            };
+            let (bytes, _) = wb
+                .apply_edits_with_diff(&[], &diff, Default::default())
+                .unwrap();
+            assert_chart_point(wb.source_bytes(), &bytes, KR_CHART, "1000", "123");
+            let batch = wb.apply_in_memory(&[], &diff, Default::default()).unwrap();
+            let new = snapshot(&wb);
+            let BatchReplay::PartDelta { before, after, .. } = batch.replay else {
+                panic!("expected delta")
+            };
+            assert!(before.contains_key(KR_CHART));
+            wb.apply_part_delta(&before, false).unwrap();
+            assert_eq!(snapshot(&wb), old);
+            wb.apply_part_delta(&after, false).unwrap();
+            assert_eq!(snapshot(&wb), new);
+            wb.apply_in_memory(
+                &[],
+                &CalcDiff {
+                    cleared_spills: vec![(1, c("B2"))],
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .unwrap();
+            assert!(!part(wb.source_bytes(), KR_CHART).contains("<c:v>123</c:v>"));
+        }
+        #[cfg(feature = "calc")]
+        #[test]
+        fn dependent_formula_refreshes_referenced_point() {
+            let wb = reopen(&synth(
+                "budget_kr.xlsx",
+                &[(
+                    SHEET1,
+                    r#"<c r="B2"><v>1000"#,
+                    r#"<c r="B2"><f>B4*2</f><v>1000"#,
+                )],
+            ));
+            for edits in [
+                vec![set("B4", EditValue::Number(600.))],
+                vec![note(), set("B4", EditValue::Number(600.))],
+            ] {
+                let (bytes, out) = wb.apply_edits_bytes(&edits, Default::default()).unwrap();
+                assert!(out
+                    .recalculated
+                    .iter()
+                    .any(|v| v.coord == c("B2") && v.sheet == "예산" && v.after == num(1200.)));
+                assert_chart_point(wb.source_bytes(), &bytes, KR_CHART, "1000", "1200");
+            }
+        }
+
+        #[cfg(feature = "calc")]
+        #[test]
+        fn f9_recalculates_a_stale_formula_without_user_edits() {
+            let mut wb = reopen(&synth(
+                "budget_kr.xlsx",
+                &[(
+                    SHEET1,
+                    r#"<c r="B2"><v>1000"#,
+                    r#"<c r="B2"><f>B4*3</f><v>1000"#,
+                )],
+            ));
+            let diff = calc::CalcSession::open(&wb)
+                .unwrap()
+                .recalculate_all(&wb)
+                .unwrap();
+            let old = snapshot(&wb);
+            let (bytes, _) = wb
+                .apply_edits_with_diff(&[], &diff, Default::default())
+                .unwrap();
+            assert_chart_point(wb.source_bytes(), &bytes, KR_CHART, "1000", "1500");
+            let batch = wb.apply_in_memory(&[], &diff, Default::default()).unwrap();
+            let new = snapshot(&wb);
+            assert_eq!(snapshot(&reopen(&bytes)), new);
+            let BatchReplay::PartDelta { before, after, .. } = batch.replay else {
+                panic!("expected F9 part delta")
+            };
+            wb.apply_part_delta(&before, false).unwrap();
+            assert_eq!(snapshot(&wb), old);
+            wb.apply_part_delta(&after, false).unwrap();
+            assert_eq!(snapshot(&wb), new);
+        }
+
+        #[test]
+        fn cut_moves_notes_threads_and_clipped_links_between_sheets() {
+            let mut wb = XlsxWorkbook::create_blank().unwrap();
+            apply_batch(&mut wb, &[add_sheet(), note(), thread(), link("A2:C3")]);
+            let original = wb.threaded_comments(1).unwrap().remove(0);
+            round_trip(
+                &mut wb,
+                &[XlsxEdit::MoveRange {
+                    src_sheet_id: 1,
+                    src_range: range("B2:C3"),
+                    dst_sheet_id: 2,
+                    dst_origin: c("E5"),
+                }],
+            );
+            assert!(
+                wb.comments(1).unwrap().is_empty() && wb.threaded_comments(1).unwrap().is_empty()
+            );
+            let n = wb.comments(2).unwrap().remove(0);
+            assert!(n.visible);
+            assert_eq!(
+                (n.coord, n.author.as_str(), n.text.as_str()),
+                (c("E5"), "Kim", "Memo & context")
+            );
+            assert_eq!(
+                wb.threaded_comments(2).unwrap(),
+                [ThreadedComment {
+                    coord: c("E6"),
+                    ..original
+                }]
+            );
+            for (id, area) in [(1, "A2:A3"), (2, "E5:F6")] {
+                let links = wb.hyperlinks(id).unwrap();
+                assert_eq!(links.len(), 1);
+                assert_eq!(links[0].range, range(area));
+                assert_eq!(links[0].target.as_deref(), Some(URL));
+            }
+            assert!(part(wb.source_bytes(), VML)
+                .contains("<x:Anchor>4, 0, 4, 0, 7, 15, 8, 10</x:Anchor>"));
+            round_trip(
+                &mut wb,
+                &[XlsxEdit::MoveRange {
+                    src_sheet_id: 2,
+                    src_range: range("E5:F6"),
+                    dst_sheet_id: 2,
+                    dst_origin: c("F6"),
+                }],
+            );
+            assert_eq!(wb.comments(2).unwrap()[0].coord, c("F6"));
+            assert_eq!(wb.hyperlinks(2).unwrap()[0].range, range("F6:G7"));
+        }
+        #[test]
+        fn cut_preserves_minimal_note_coordinates_and_namespace_aliases() {
+            let mut wb = XlsxWorkbook::create_blank().unwrap();
+            apply_batch(&mut wb, &[add_sheet(), note()]);
+            replace(
+                &mut wb,
+                &[(
+                    VML,
+                    r#"<xml xmlns:e="urn:schemas-microsoft-com:office:excel"><e:Column>1</e:Column><e:Row>1</e:Row><e:Visible/></xml>"#,
+                )],
+            );
+            round_trip(
+                &mut wb,
+                &[XlsxEdit::MoveRange {
+                    src_sheet_id: 1,
+                    src_range: range("B2"),
+                    dst_sheet_id: 2,
+                    dst_origin: c("C3"),
+                }],
+            );
+            let note = wb.comments(2).unwrap().remove(0);
+            assert_eq!(note.coord, c("C3"));
+            assert!(note.visible);
+            let x = part(wb.source_bytes(), VML);
+            assert!(x.contains(r#"id="_x0000_s1025"><x:ClientData ObjectType="Note">"#));
+        }
+
+        #[test]
+        fn duplicate_remaps_thread_tree_and_placeholder_without_copying_people() {
+            let mut wb = XlsxWorkbook::create_blank().unwrap();
+            apply_batch(&mut wb, &[thread()]);
+            let parent = wb.threaded_comments(1).unwrap()[0].id.clone();
+            apply_batch(
+                &mut wb,
+                &[
+                    XlsxEdit::Comment(CommentEdit::ReplyThread {
+                        sheet_id: 1,
+                        parent_id: parent.clone(),
+                        person: person(),
+                        text: "reply".into(),
+                        date_time: DATE.into(),
+                    }),
+                    XlsxEdit::Comment(CommentEdit::SetNote {
+                        sheet_id: 1,
+                        note: LegacyComment {
+                            coord: c("B3"),
+                            author: format!("tc={parent}"),
+                            text: "compat".into(),
+                            visible: false,
+                        },
+                    }),
+                ],
+            );
+            let old = wb.threaded_comments(1).unwrap();
+            let people = part(wb.source_bytes(), PERSON);
+            round_trip(
+                &mut wb,
+                &[XlsxEdit::Sheet(SheetEdit::Duplicate {
+                    source_sheet_id: 1,
+                    new_name: "Copy".into(),
+                    sheet_id: Some(2),
+                })],
+            );
+            let new = wb.threaded_comments(2).unwrap();
+            assert_eq!(new.len(), 2);
+            assert_eq!(new[1].parent_id.as_ref(), Some(&new[0].id));
+            for (src, dst) in old.iter().zip(&new) {
+                assert_ne!(src.id, dst.id);
+                assert_eq!(src.person_id, dst.person_id);
+                assert_eq!(dst.id.len(), 38);
+            }
+            assert!(part(wb.source_bytes(), "xl/comments1_copy2.xml")
+                .contains(&format!("tc={}", new[0].id)));
+            assert_eq!(wb.threaded_comments(1).unwrap(), old);
+            round_trip(
+                &mut wb,
+                &[XlsxEdit::Sheet(SheetEdit::Delete { sheet_id: 1 })],
+            );
+            assert_eq!(wb.threaded_comments(2).unwrap(), new);
+            assert_eq!(part(wb.source_bytes(), PERSON), people);
+            assert_eq!(
+                snapshot(&wb)
+                    .keys()
+                    .filter(|p| p.contains("/persons/"))
+                    .count(),
+                1
+            );
+        }
+        #[test]
+        fn clear_collects_external_relationship_only_after_last_rectangle() {
+            let mut wb = XlsxWorkbook::create_blank().unwrap();
+            apply_batch(&mut wb, &[note(), thread(), link("A1:C3")]);
+            round_trip(&mut wb, &[clear("B2", ClearKind::All)]);
+            let links = wb.hyperlinks(1).unwrap();
+            assert_eq!(links.len(), 4);
+            assert_eq!(links.iter().map(|l| l.range.cell_count()).sum::<u64>(), 8);
+            assert!(links
+                .iter()
+                .all(|l| l.target.as_deref() == Some(URL) && l.rel_id == links[0].rel_id));
+            assert!(!snapshot(&wb).contains_key(NOTES) && !snapshot(&wb).contains_key(VML));
+            assert!(!part(wb.source_bytes(), SHEET1).contains("legacyDrawing"));
+            round_trip(&mut wb, &[clear("A1:C3", ClearKind::All)]);
+            assert!(wb.hyperlinks(1).unwrap().is_empty());
+            assert!(!part(wb.source_bytes(), LINKS).contains("hyperlink"));
+            assert!(!snapshot(&wb).contains_key(THREAD));
+            assert!(snapshot(&wb).contains_key(PERSON));
+            assert!(!part(wb.source_bytes(), TYPES).contains("threadedComment"));
+        }
+        #[test]
+        fn row_delete_keeps_non_note_vml_and_correct_break_counts() {
+            let mut wb = XlsxWorkbook::create_blank().unwrap();
+            apply_batch(&mut wb, &[note()]);
+            let control = r#"<v:shape id="check"><x:ClientData ObjectType="Checkbox"><x:Anchor>1,0,1,0,3,0,4,0</x:Anchor><x:Row>1</x:Row><x:Column>1</x:Column></x:ClientData></v:shape>"#;
+            let vml = part(wb.source_bytes(), VML).replace("</xml>", &format!("{control}</xml>"));
+            let xml=part(wb.source_bytes(),SHEET1).replace("<legacyDrawing",r#"<rowBreaks count="3" manualBreakCount="2"><brk id="2" man="1"/><brk id="3" man="0"/><brk id="7" man="1"/></rowBreaks><colBreaks count="1" manualBreakCount="1"><brk id="4" min="2" max="6" man="1"/></colBreaks><legacyDrawing"#);
+            replace(&mut wb, &[(VML, &vml), (SHEET1, &xml)]);
+            round_trip(
+                &mut wb,
+                &[XlsxEdit::Rows(AxisEdit::Delete {
+                    sheet_id: 1,
+                    at: 2,
+                    count: 1,
+                })],
+            );
+            let sheet = part(wb.source_bytes(), SHEET1);
+            assert!(sheet.contains(r#"<rowBreaks count="2" manualBreakCount="1"><brk id="2" man="0"/><brk id="6" man="1"/>"#));
+            assert!(sheet.contains(r#"<brk id="4" min="1" max="5" man="1"/>"#));
+            assert!(sheet.contains("legacyDrawing"));
+            assert!(part(wb.source_bytes(), VML).contains(control));
+            assert!(!part(wb.source_bytes(), VML).contains(r#"ObjectType="Note""#));
+            assert!(wb.comments(1).unwrap().is_empty());
+        }
+        #[test]
+        fn reapply_after_values_change_and_find_byte_spans() {
+            let mut wb = grid(
+                r#"<row r="2"><c r="A2"><v>1</v></c></row><row r="3"><c r="A3"><v>2</v></c></row><row r="5"><c r="C5" t="inlineStr"><is><t>한글 42</t></is></c><c r="D5"><f>40+2</f><v>42</v></c></row>"#,
+                r#"<autoFilter ref="A1:A3"/>"#,
+            );
+            let q = query("42", FindMode::Values);
+            let hits = wb.find_cells(&q).unwrap();
+            assert_eq!(hits.len(), 2);
+            assert_eq!((hits[0].match_start, hits[0].match_end), (7, 9));
+            assert_eq!(
+                wb.plan_replace(&q, "ok").unwrap().skipped_coords,
+                [("Sheet1".into(), c("D5"))]
+            );
+            apply_batch(&mut wb, &[filter()]);
+            assert_eq!(wb.view_meta().sheets[0].hidden_rows, [3].into());
+            let reapply = XlsxEdit::Filter(FilterEdit::Reapply {
+                sheet_id: 1,
+                owner: FilterOwner::Worksheet,
+            });
+            let criteria = wb.view_meta().sheets[0].auto_filters.clone();
+            apply_batch(
+                &mut wb,
+                &[
+                    set("A2", EditValue::Number(3.)),
+                    set("A3", EditValue::Number(1.)),
+                ],
+            );
+            apply_batch(&mut wb, std::slice::from_ref(&reapply));
+            assert_eq!(wb.view_meta().sheets[0].hidden_rows, [2].into());
+            assert_eq!(wb.view_meta().sheets[0].auto_filters, criteria);
+            apply_batch(&mut wb, &[set("A2", EditValue::Number(1.)), reapply]);
+            assert!(wb.view_meta().sheets[0].hidden_rows.is_empty());
+        }
     }
 }
