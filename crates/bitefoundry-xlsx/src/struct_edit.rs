@@ -14,7 +14,7 @@ pub(crate) fn unsupported() -> XlsxError {
 }
 
 use crate::coords::*;
-use crate::reader::{self, ParsedSheet, MAIN};
+use crate::reader::{self, ParsedSheet, MAIN, REL, STRICT, STRICT_REL};
 use crate::types::*;
 use crate::xml_util::*;
 use bitefoundry_opc::{self as opc, rels_path_for, resolve_rel_target, OpcPackage, Relationship};
@@ -24,7 +24,6 @@ use TransformKind::*;
 type Result<T = ()> = std::result::Result<T, XlsxError>;
 const BOOK: &str = "xl/workbook.xml";
 const CT: &str = "[Content_Types].xml";
-const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const ORDER:&str="sheetPr dimension sheetViews sheetFormatPr cols sheetData sheetCalcPr sheetProtection protectedRanges scenarios autoFilter sortState dataConsolidate customSheetViews mergeCells phoneticPr conditionalFormatting dataValidations hyperlinks printOptions pageMargins pageSetup headerFooter rowBreaks colBreaks customProperties cellWatches ignoredErrors smartTags drawing legacyDrawing legacyDrawingHF picture oleObjects controls webPublishItems tableParts extLst";
 
 fn error(s: impl Into<String>) -> XlsxError {
@@ -53,9 +52,15 @@ fn wrap(tag: &str, body: &str) -> String {
     )
 }
 
-fn upsert(x: &str, parent: &str, child: &str, snippet: &str, order: &str) -> Result<String> {
-    let ns = elements(x)?;
-    let root = find(&ns, parent).ok_or_else(|| error(format!("missing {parent}")))?;
+fn upsert(
+    x: &str,
+    ns: &[Element],
+    parent: &str,
+    child: &str,
+    snippet: &str,
+    order: &str,
+) -> Result<String> {
+    let root = find(ns, parent).ok_or_else(|| error(format!("missing {parent}")))?;
     let rank = |s: &str| order.split_whitespace().position(|v| v == s);
     let mut pos = root.close;
     for n in ns
@@ -83,7 +88,87 @@ pub(crate) fn insert_worksheet_child_ordered(
     tag_name: &str,
     snippet: &str,
 ) -> Result<String> {
-    upsert(xml, "worksheet", tag_name, snippet, ORDER)
+    upsert(xml, &elements(xml)?, "worksheet", tag_name, snippet, ORDER)
+}
+
+#[allow(dead_code)] // Repeating worksheet rules.
+pub(crate) fn append_worksheet_child_ordered(
+    xml: &str,
+    tag_name: &str,
+    snippet: &str,
+) -> Result<String> {
+    let ns = elements(xml)?;
+    let root = ns
+        .first()
+        .filter(|n| n.name == "worksheet")
+        .ok_or_else(|| error("missing worksheet"))?;
+    if let Some(last) = root.children(&ns, tag_name).last() {
+        return Ok(splice(xml, vec![(last.end..last.end, snippet.into())]));
+    }
+    upsert(xml, &ns, "worksheet", tag_name, snippet, ORDER)
+}
+
+/// Append a child without touching the existing container's attributes or children.
+#[allow(dead_code)] // Worksheet metadata writers.
+pub(crate) fn splice_container_child(
+    xml: &str,
+    container_tag: &str,
+    open_tag: &str,
+    child_snippet: &str,
+) -> Result<String> {
+    let ns = elements(xml)?;
+    let root = ns
+        .first()
+        .filter(|n| n.name == "worksheet")
+        .ok_or_else(|| error("missing worksheet"))?;
+    let Some(n) = root.children(&ns, container_tag).next() else {
+        return upsert(
+            xml,
+            &ns,
+            "worksheet",
+            container_tag,
+            &wrap(open_tag, child_snippet),
+            ORDER,
+        );
+    };
+    let change = if n.open(xml).ends_with("/>") {
+        (n.start..n.end, wrap(n.open(xml), child_snippet))
+    } else {
+        (n.close..n.close, child_snippet.into())
+    };
+    Ok(splice(xml, vec![change]))
+}
+
+pub(crate) fn strict(xml: &str) -> bool {
+    root_element(xml).is_ok_and(|n| n.uri == STRICT)
+}
+
+pub(crate) fn rel_uri(strict: bool) -> &'static str {
+    if strict {
+        STRICT_REL
+    } else {
+        REL
+    }
+}
+
+#[allow(dead_code)] // Worksheet drawings, notes and hyperlinks.
+pub(crate) fn ensure_worksheet_rel_ns(xml: &str, strict: bool) -> String {
+    if let Ok(n) = root_element(xml) {
+        let tag = n.open(xml);
+        if n.name == "worksheet"
+            && matches!(n.uri.as_ref(), MAIN | STRICT)
+            && attr(tag, "xmlns:r").is_none()
+        {
+            return splice(
+                xml,
+                vec![(
+                    n.start..n.body,
+                    attribute(tag, "xmlns:r", Some(rel_uri(strict))),
+                )],
+            );
+        }
+    }
+    xml.to_owned()
 }
 
 #[derive(Clone)]
@@ -149,12 +234,26 @@ impl<'a> WorkingParts<'a> {
             self.parts.remove(path);
         }
     }
-    pub(crate) fn rels(&self, path: &str) -> Result<Vec<Relationship>> {
+    pub(crate) fn all_rels(&self, path: &str) -> Result<Vec<Relationship>> {
         let rp = rels_path_for(path);
         if !self.has(&rp) {
             return Ok(vec![]);
         }
-        let mut rels = opc::parse_relationships(&rp, self.xml(&rp)?.as_bytes())?;
+        let xml = self.xml(&rp)?;
+        Ok(opc::parse_relationships(
+            &rp,
+            opc::strip_utf8_bom(xml.as_bytes()).0,
+        )?)
+    }
+    pub(crate) fn next_rel_id(&self, part: &str) -> Result<String> {
+        let used: BTreeSet<_> = self.all_rels(part)?.into_iter().map(|r| r.id).collect();
+        Ok((1..)
+            .map(|i| format!("rId{i}"))
+            .find(|id| !used.contains(id))
+            .unwrap())
+    }
+    pub(crate) fn rels(&self, path: &str) -> Result<Vec<Relationship>> {
+        let mut rels = self.all_rels(path)?;
         rels.retain(|r| !r.target_mode.as_ref().is_some_and(|m| same(m, "External")));
         Ok(rels)
     }
@@ -724,7 +823,14 @@ pub(crate) fn apply_pane_edit(w: &mut WorkingParts, e: &PaneEdit) -> Result {
         format!("<{p}sheetView workbookViewId=\"0\">{body}</{p}sheetView>")
     };
     let updated = if find(&ns, "sheetViews").is_some() {
-        upsert(&x, "sheetViews", "sheetView", &view, "sheetView extLst")?
+        upsert(
+            &x,
+            &ns,
+            "sheetViews",
+            "sheetView",
+            &view,
+            "sheetView extLst",
+        )?
     } else {
         insert_worksheet_child_ordered(
             &x,
@@ -737,11 +843,11 @@ pub(crate) fn apply_pane_edit(w: &mut WorkingParts, e: &PaneEdit) -> Result {
 }
 
 // Traverse only worksheet-owned objects. Media and other shared targets keep their links.
-fn graph(w: &WorkingParts, path: &str, seen: &mut BTreeSet<String>) -> Result {
+pub(crate) fn graph(w: &WorkingParts, path: &str, seen: &mut BTreeSet<String>) -> Result {
     if seen.insert(path.into()) {
         for r in w.rels(path)? {
             if matches!(
-                r.rel_type.rsplit('/').next(),
+                reader::rel_kind(&r),
                 Some(
                     "drawing"
                         | "chart"
@@ -839,21 +945,24 @@ fn shift_parts(w: &mut WorkingParts, tabs: &[Tab], k: &TransformKind) -> Result 
     Ok(())
 }
 
-fn local<'a>(n: &'a Element, x: &'a str) -> &'a str {
-    if n.name == "?" {
-        let tag = n.open(x);
-        let p = prefix(tag);
-        if matches!(
-            p,
-            "x:" | "v:" | "xm:" | "x14:" | "xdr:" | "c:" | "x15:" | ""
-        ) {
-            return tag[1 + p.len()..]
-                .split([' ', '\t', '\n', '\r', '/', '>'])
-                .next()
-                .unwrap();
-        }
+fn local(n: &Element) -> &str {
+    match (n.uri.as_ref(), n.name.as_str()) {
+        (MAIN | STRICT | reader::XDA, name) => name,
+        (
+            CHART | "http://purl.oclc.org/ooxml/drawingml/chart",
+            "f" | "numCache" | "strCache" | "multiLvlStrCache",
+        )
+        | (
+            XDR | "http://purl.oclc.org/ooxml/drawingml/spreadsheetDrawing",
+            "twoCellAnchor" | "oneCellAnchor" | "from" | "to" | "row" | "col",
+        )
+        | (VML, "shape")
+        | (EXCEL, "Row" | "Column" | "Anchor")
+        | (THREADED, "ThreadedComment" | "threadedComment")
+        | (X14, "sparkline" | "conditionalFormatting" | "dataValidation")
+        | (XM, "f" | "sqref") => &n.name,
+        _ => "",
     }
-    &n.name
 }
 
 fn rewrite(
@@ -863,7 +972,7 @@ fn rewrite(
     k: &TransformKind,
     tables: &BTreeMap<String, String>,
 ) -> Result<String> {
-    let ns = elements(x)?;
+    let ns = namespaced_elements(x)?;
     let axis = match k {
         AxisInsert {
             target_sheet,
@@ -906,7 +1015,8 @@ fn rewrite(
         if n.start < skip {
             continue;
         }
-        let name = local(n, x);
+        let name = local(n);
+        let sheet_node = matches!(n.uri.as_ref(), MAIN | STRICT);
         let open = n.open(x);
         let mut tag = open.to_string();
         let text = &x[n.body..n.close];
@@ -917,7 +1027,7 @@ fn rewrite(
         let origin = number(open, "localSheetId")
             .and_then(|i| all.get(i as usize))
             .map_or(sheet, String::as_str);
-        let inside = matches!(k,MoveRange{src_sheet,src_range,..} if sheet==src_sheet&&cell.is_some_and(|c|contains(*src_range,c))&&name=="f"&&n.name=="f");
+        let inside = matches!(k,MoveRange{src_sheet,src_range,..} if sheet==src_sheet&&cell.is_some_and(|c|contains(*src_range,c))&&name=="f"&&sheet_node);
         let formula = |s: &str| {
             formula_with_tables(s, origin, all, if inside { &internal } else { k }, tables)
         };
@@ -933,7 +1043,7 @@ fn rewrite(
             {
                 let old = decode(text);
                 let new = formula(&old);
-                cache = new != old && n.name == "?";
+                cache = new != old && !sheet_node;
                 if new != old {
                     changes.push((n.body..n.close, xml_escape_text(&new).into_owned()))
                 }
@@ -968,7 +1078,7 @@ fn rewrite(
             let sq = |v: &str| transform_sqref(v, k, sheet);
             let mut keys: &[&str] = &[];
             match name {
-                "row" if n.name != "?" => {
+                "row" if sheet_node => {
                     if !row {
                         if let Some(raw) = attr(open, "spans") {
                             let ranges = raw
@@ -991,7 +1101,7 @@ fn rewrite(
                         }
                     }
                 }
-                "col" if !row && n.name != "?" => {
+                "col" if !row && sheet_node => {
                     if let Some((a, b)) = span(
                         number(open, "min").unwrap_or(1),
                         number(open, "max").unwrap_or(1),
@@ -1016,7 +1126,7 @@ fn rewrite(
                         .skip_while(|m| m.start < n.body)
                         .take_while(|m| m.end <= n.close)
                         .any(|m| {
-                            if local(m, x) != marker {
+                            if local(m) != marker {
                                 return false;
                             }
                             let s = x[m.body..m.close].trim();
@@ -1036,7 +1146,10 @@ fn rewrite(
                     keys = &["ref"];
                 }
                 "tableColumns" if !row => {
-                    let cols: Vec<_> = n.children(&ns, "tableColumn").collect();
+                    let cols: Vec<_> = n
+                        .children(&ns, "tableColumn")
+                        .filter(|m| m.uri == n.uri)
+                        .collect();
                     let total = cols.len() as u32;
                     if let Some((lo, hi)) = span(table, table + total.saturating_sub(1)) {
                         tag = set(open, "count", hi - lo + 1);
@@ -1141,7 +1254,7 @@ fn rewrite(
                     anchor = attr(open, "editAs").unwrap_or("twoCell")
                 }
                 "from" | "to" => from = name == "from",
-                "Row" | "Column" | "row" | "col" if n.name == "?" => {
+                "Row" | "Column" | "row" | "col" if !sheet_node => {
                     if row == matches!(name, "Row" | "row") && anchor != "absolute" {
                         if let Ok(a) = text.trim().parse() {
                             let mut v = i64::from(zero(a));
@@ -1272,7 +1385,7 @@ pub(crate) fn apply_name_edit(w: &mut WorkingParts, e: &NameEdit) -> Result {
         let body = format!("{}{item}", &x[n.body..n.close]);
         splice(&x, vec![(n.start..n.end, wrap(n.open(&x), &body))])
     } else {
-        upsert(&x,"workbook","definedNames",&format!("<{p}definedNames>{item}</{p}definedNames>"),"sheets functionGroups externalReferences definedNames calcPr oleSize customWorkbookViews pivotCaches smartTagPr smartTagTypes webPublishing fileRecoveryPr webPublishObjects extLst")?
+        upsert(&x,&ns,"workbook","definedNames",&format!("<{p}definedNames>{item}</{p}definedNames>"),"sheets functionGroups externalReferences definedNames calcPr oleSize customWorkbookViews pivotCaches smartTagPr smartTagTypes webPublishing fileRecoveryPr webPublishObjects extLst")?
     };
     w.put(BOOK, y);
     Ok(())
@@ -1372,7 +1485,7 @@ fn copy_tree(w: &mut WorkingParts, t: &Tab, new: &Tab) -> Result {
     Ok(())
 }
 
-fn remove_tree(w: &mut WorkingParts, owner: &str, path: &str, rid: &str) -> Result {
+pub(crate) fn remove_tree(w: &mut WorkingParts, owner: &str, path: &str, rid: &str) -> Result {
     let mut owned = BTreeSet::new();
     graph(w, path, &mut owned)?;
     let rp = rels_path_for(owner);
@@ -1433,6 +1546,7 @@ fn tab_color(w: &mut WorkingParts, t: &Tab, color: &Option<StyleColor>) -> Resul
     let y = if find(&ns, "sheetPr").is_some() {
         upsert(
             &x,
+            &ns,
             "sheetPr",
             "tabColor",
             &item,
@@ -1490,17 +1604,16 @@ pub(crate) fn apply_sheet_edit(w: &mut WorkingParts, e: &SheetEdit, force: bool)
             validate_sheet_name(&name, &all, None)?;
             let rp = rels_path_for(BOOK);
             let links = w.xml(&rp)?;
-            let rels = opc::parse_relationships(&rp, links.as_bytes())?;
-            let rid = (1..)
-                .map(|i| format!("rId{i}"))
-                .find(|v| !rels.iter().any(|r| r.id == *v))
-                .unwrap();
+            let rid = w.next_rel_id(BOOK)?;
+            let strict = strict(&book);
+            let rel = rel_uri(strict);
+            let main = if strict { STRICT } else { MAIN };
             let path = (1..)
                 .map(|i| format!("xl/worksheets/sheet{i}.xml"))
                 .find(|s| !w.has(s))
                 .unwrap();
             let xml = format!(
-                "<{p}sheet name=\"{}\" sheetId=\"{id}\" xmlns:r=\"{REL}\" r:id=\"{rid}\"/>",
+                "<{p}sheet name=\"{}\" sheetId=\"{id}\" xmlns:r=\"{rel}\" r:id=\"{rid}\"/>",
                 xml_escape_attr(&name)
             );
             let tab = Tab {
@@ -1522,7 +1635,7 @@ pub(crate) fn apply_sheet_edit(w: &mut WorkingParts, e: &SheetEdit, force: bool)
                 _ => {
                     w.put(
                         &tab.path,
-                        format!("<worksheet xmlns=\"{MAIN}\"><sheetData/></worksheet>"),
+                        format!("<worksheet xmlns=\"{main}\"><sheetData/></worksheet>"),
                     );
                     override_type(
                         w,
@@ -1545,7 +1658,7 @@ pub(crate) fn apply_sheet_edit(w: &mut WorkingParts, e: &SheetEdit, force: bool)
                 opc::add_relationship(
                     links.as_bytes(),
                     &tab.rid,
-                    &format!("{REL}/worksheet"),
+                    &format!("{rel}/worksheet"),
                     &tab.path[3..],
                 )?,
             );
@@ -1863,6 +1976,126 @@ mod tests {
     }
 
     #[test]
+    fn worksheet_splices_preserve_siblings_and_namespace_scopes() {
+        let before = sheet(
+            r#"<sheetPr flag='1'/><sheetData/><conditionalFormatting sqref='A1'/><conditionalFormatting sqref='B2'/><printOptions/><extLst><ext uri='vendor'><conditionalFormatting sqref='C3'/></ext></extLst>"#,
+        );
+        let after = append_worksheet_child_ordered(
+            &before,
+            "conditionalFormatting",
+            "<conditionalFormatting sqref='D4'/>",
+        )
+        .unwrap();
+        assert_eq!(
+            after,
+            before.replace(
+                "<printOptions",
+                "<conditionalFormatting sqref='D4'/><printOptions"
+            )
+        );
+        let after =
+            splice_container_child(&before, "sheetPr", "<sheetPr>", "<pageSetUpPr/>").unwrap();
+        assert_eq!(
+            after,
+            before.replace("flag='1'/>", "flag='1'><pageSetUpPr/></sheetPr>")
+        );
+        let after =
+            splice_container_child(&before, "extLst", "<extLst>", "<ext uri='new'/>").unwrap();
+        assert_eq!(
+            after,
+            before.replace("</extLst>", "<ext uri='new'/></extLst>")
+        );
+        let after = splice_container_child(
+            &before,
+            "hyperlinks",
+            "<hyperlinks>",
+            "<hyperlink ref='B5'/>",
+        )
+        .unwrap();
+        assert_eq!(
+            after,
+            before.replace(
+                "<printOptions",
+                "<hyperlinks><hyperlink ref='B5'/></hyperlinks><printOptions"
+            )
+        );
+        let before =
+            sheet("<sheetData/><v:conditionalFormatting xmlns:v='urn:vendor'/><dataValidations/>");
+        let after = append_worksheet_child_ordered(
+            &before,
+            "conditionalFormatting",
+            "<conditionalFormatting/>",
+        )
+        .unwrap();
+        assert_eq!(
+            after,
+            before.replace(
+                "<dataValidations",
+                "<conditionalFormatting/><dataValidations"
+            )
+        );
+    }
+
+    #[test]
+    fn strict_and_transitional_relationships_use_the_root_namespace() {
+        for (uri, rel) in [(MAIN, REL), (STRICT, STRICT_REL)] {
+            let xml = format!(
+                "\u{feff}<?xml version='1.0'?><s:worksheet xmlns:s='{uri}' xmlns:z='{STRICT}'/>"
+            );
+            let out = ensure_worksheet_rel_ns(&xml, strict(&xml));
+            assert_eq!(out, xml.replace("/>", &format!(" xmlns:r=\"{rel}\"/>")));
+            assert_eq!(out, ensure_worksheet_rel_ns(&out, strict(&out)));
+        }
+    }
+
+    #[test]
+    fn all_relationship_ids_are_reserved_but_only_internal_targets_are_traversed() {
+        let pkg = reader::create_blank_package().unwrap();
+        let mut w = WorkingParts::new(&pkg);
+        let ms = "http://schemas.microsoft.com/office/2017/10/relationships";
+        let links = format!(
+            r#"<Relationships>
+        <Relationship Id="rId1" Type="{REL}/comments" Target="../comments.xml"/>
+        <Relationship Id="rId2" Type="{REL}/hyperlink" TargetMode="External" Target="https://example.org/?a=1&amp;b=2"/>
+        <Relationship Id="rId3" Type="{ms}/threadedComment" Target="/xl/thread.xml"/>
+        <Relationship Id="rId4" Type="{ms}/person" Target="../persons/person.xml"/>
+        <Relationship Id="rId5" Type="urn:vendor/chart" Target="unrelated.xml"/>
+        </Relationships>"#
+        );
+        w.put(&rels_path_for(S), format!("\u{feff}{links}"));
+        let rels = w.all_rels(S).unwrap();
+        assert_eq!(rels.len(), 5);
+        assert_eq!(rels[1].target, "https://example.org/?a=1&b=2");
+        assert_eq!(reader::rel_kind(&rels[2]), Some("threadedComment"));
+        assert_eq!(reader::rel_kind(&rels[3]), Some("person"));
+        assert_eq!(w.next_rel_id(S).unwrap(), "rId6");
+        assert_eq!(w.rels(S).unwrap().len(), 4);
+        let mut seen = BTreeSet::new();
+        graph(&w, S, &mut seen).unwrap();
+        assert_eq!(
+            seen,
+            BTreeSet::from([S.into(), "xl/comments.xml".into(), "xl/thread.xml".into()])
+        );
+    }
+
+    #[test]
+    fn chart_formulas_follow_uris_instead_of_prefixes() {
+        let x = format!(
+            r#"<plot xmlns:g="{CHART}" xmlns:c="urn:vendor"><g:f>A3</g:f><c:f>A3</c:f></plot>"#
+        );
+        let edit = AxisInsert {
+            target_sheet: "S".into(),
+            is_row: true,
+            index: 2,
+            count: 1,
+        };
+        assert_eq!(
+            rewrite(&x, "S", &[], &edit, &BTreeMap::new()).unwrap(),
+            x.replace("<g:f>A3", "<g:f>A4")
+        );
+    }
+
+    #[test]
     fn insert_updates_all_linked_parts_and_preserves_unknown_siblings() {
         let pkg = reader::create_blank_package().unwrap();
         let mut w = WorkingParts::new(&pkg);
@@ -1871,7 +2104,7 @@ mod tests {
         <autoFilter ref="A1:C5"/><conditionalFormatting sqref="B2:B5"><cfRule><formula>B4&gt;0</formula></cfRule></conditionalFormatting>
         <dataValidations count="1"><dataValidation sqref="B4"><formula1>C4</formula1></dataValidation></dataValidations>
         <hyperlinks><hyperlink ref="C4" location="Sheet1!A5"/></hyperlinks><rowBreaks><brk id="4"/></rowBreaks>
-        <extLst><ext><z:foo xmlns:z="urn:custom" ref="A4"/><x14:sparkline xmlns:x14="urn:x14" xmlns:xm="urn:xm"><xm:f>Sheet1!A4:A5</xm:f><xm:sqref>B4</xm:sqref></x14:sparkline></ext></extLst>"#));
+        <extLst><ext><z:foo xmlns:z="urn:custom" ref="A4"/><x14:sparkline xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><xm:f>Sheet1!A4:A5</xm:f><xm:sqref>B4</xm:sqref></x14:sparkline></ext></extLst>"#));
         w.put(S2,sheet(r#"<sheetData><row><c><f>Sheet1!C4+A4</f></c></row></sheetData><sheetProtection sheet="1"/>"#));
         links(
             &mut w,
@@ -1885,10 +2118,10 @@ mod tests {
         links(&mut w, "xl/drawings/d.xml", &[("chart", "../charts/c.xml")]);
         w.put("xl/comments1.xml",format!(r#"<comments xmlns="{MAIN}"><commentList><comment ref="C4"/></commentList></comments>"#));
         w.put("xl/drawings/v.vml",r#"<xml xmlns:x="urn:schemas-microsoft-com:office:excel"><x:Row>3</x:Row><x:Column>2</x:Column><x:Anchor>2,0,3,0,5,0,7,0</x:Anchor></xml>"#);
-        w.put("xl/drawings/d.xml",r#"<xdr:wsDr xmlns:xdr="urn:d"><xdr:twoCellAnchor editAs="oneCell"><xdr:from><xdr:row>2</xdr:row></xdr:from><xdr:to><xdr:row>6</xdr:row></xdr:to></xdr:twoCellAnchor></xdr:wsDr>"#);
+        w.put("xl/drawings/d.xml",r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"><xdr:twoCellAnchor editAs="oneCell"><xdr:from><xdr:row>2</xdr:row></xdr:from><xdr:to><xdr:row>6</xdr:row></xdr:to></xdr:twoCellAnchor></xdr:wsDr>"#);
         w.put(
             "xl/charts/c.xml",
-            r#"<c:numRef xmlns:c="urn:c"><c:f>Sheet1!A2:A5</c:f><c:numCache/></c:numRef>"#,
+            r#"<c:numRef xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:f>Sheet1!A2:A5</c:f><c:numCache/></c:numRef>"#,
         );
         apply(
             &mut w,
@@ -2108,7 +2341,7 @@ mod tests {
     #[test]
     fn delete_removes_note_shape_and_sparkline_and_height_reset_stays_sparse() {
         let x = sheet(
-            r#"<sheetData><row r="3" ht="20" customHeight="1"/></sheetData><extLst><ext><x14:sparkline xmlns:x14="urn:x14" xmlns:xm="urn:xm"><xm:f>A3</xm:f><xm:sqref>B3</xm:sqref></x14:sparkline></ext></extLst>"#,
+            r#"<sheetData><row r="3" ht="20" customHeight="1"/></sheetData><extLst><ext><x14:sparkline xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><xm:f>A3</xm:f><xm:sqref>B3</xm:sqref></x14:sparkline></ext></extLst>"#,
         );
         let y = resize_rows(&x, 1, 5, None).unwrap();
         assert_eq!(y.matches("<row ").count(), 1);
@@ -2121,7 +2354,7 @@ mod tests {
         };
         let run = |xml: &str| rewrite(xml, "S", &[], &del, &BTreeMap::new()).unwrap();
         assert!(!run(&y).contains("sparkline"));
-        let vml = r#"<xml xmlns:v="urn:v" xmlns:x="urn:x"><v:shape><x:Row>2</x:Row></v:shape><v:shape><x:Row>3</x:Row></v:shape></xml>"#;
+        let vml = r#"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:x="urn:schemas-microsoft-com:office:excel"><v:shape><x:Row>2</x:Row></v:shape><v:shape><x:Row>3</x:Row></v:shape></xml>"#;
         let v = run(vml);
         assert_eq!(v.matches("<v:shape>").count(), 1);
         assert!(v.contains("<x:Row>2</x:Row>"));

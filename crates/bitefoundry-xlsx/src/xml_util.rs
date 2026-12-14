@@ -5,6 +5,7 @@ pub use bitefoundry_opc::xml_escape_text;
 use quick_xml::events::Event;
 use quick_xml::name::{Namespace, ResolveResult};
 use quick_xml::{NsReader, Reader};
+use std::borrow::Cow;
 use std::ops::Range;
 
 pub(crate) fn error_literal(s: &str, coord: crate::CellCoord) -> Result<&str, XlsxError> {
@@ -144,9 +145,46 @@ pub(crate) fn splice(xml: &str, mut changes: Splices) -> String {
     out
 }
 
-// Only small auxiliary XML parts need a fresh namespace-aware scan.
+/// Reserve a deterministic ST_Guid for an object in a workbook. Include the
+/// workbook/part identity in the seed and reserve imported IDs as well.
+#[allow(dead_code)] // Used by threaded comments and sheet duplication.
+pub(crate) fn next_guid(seed: &str, used: &mut std::collections::BTreeSet<String>) -> String {
+    // FNV-1a 128, with the version-8 and RFC variant bits set below.
+    let mut hash = 0x6c62272e07bb014262b821756295c58d_u128;
+    for byte in seed.bytes() {
+        hash = (hash ^ u128::from(byte)).wrapping_mul(0x1000000000000000000013b);
+    }
+    loop {
+        let h = format!("{hash:032X}");
+        let variant = 8 | ((hash >> 60) & 3);
+        let id = format!(
+            "{{{}-{}-8{}-{variant:X}{}-{}}}",
+            &h[..8],
+            &h[8..12],
+            &h[13..16],
+            &h[17..20],
+            &h[20..]
+        );
+        if !used.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
+            used.insert(id.clone());
+            return id;
+        }
+        hash = hash.wrapping_add(1);
+    }
+}
+
+pub(crate) const XDR: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
+pub(crate) const CHART: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+pub(crate) const X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
+pub(crate) const XM: &str = "http://schemas.microsoft.com/office/excel/2006/main";
+pub(crate) const VML: &str = "urn:schemas-microsoft-com:vml";
+pub(crate) const EXCEL: &str = "urn:schemas-microsoft-com:office:excel";
+pub(crate) const THREADED: &str =
+    "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments";
+
 pub(crate) struct Element {
     pub(crate) name: String,
+    pub(crate) uri: Cow<'static, str>,
     pub(crate) depth: usize,
     pub(crate) start: usize,
     pub(crate) body: usize,
@@ -173,6 +211,22 @@ impl Element {
 }
 
 pub(crate) fn elements(xml: &str) -> Result<Vec<Element>, XlsxError> {
+    scan(xml, true, false)
+}
+
+/// Local names paired with their resolved URI, in document order. Use the
+/// byte spans and depth to constrain matches to their original parent.
+pub(crate) fn namespaced_elements(xml: &str) -> Result<Vec<Element>, XlsxError> {
+    scan(xml, false, false)
+}
+
+pub(crate) fn root_element(xml: &str) -> Result<Element, XlsxError> {
+    scan(xml, false, true)?
+        .pop()
+        .ok_or_else(|| reader::xml_err("spreadsheet", "missing root"))
+}
+
+fn scan(xml: &str, spreadsheet_only: bool, root_only: bool) -> Result<Vec<Element>, XlsxError> {
     let (_, offset) = bitefoundry_opc::strip_utf8_bom(xml.as_bytes());
     let mut rd = NsReader::from_str(&xml[offset..]);
     rd.config_mut().expand_empty_elements = true;
@@ -187,12 +241,23 @@ pub(crate) fn elements(xml: &str) -> Result<Vec<Element>, XlsxError> {
         match event {
             Event::Start(e) => {
                 let (ns, local) = rd.resolver().resolve_element(e.name());
-                let name = match ns {
-                    ResolveResult::Bound(Namespace(MAIN | STRICT | XDA)) => local.as_ref(),
-                    _ => "?",
+                let uri = match ns {
+                    ResolveResult::Bound(Namespace(MAIN)) => Cow::Borrowed(MAIN),
+                    ResolveResult::Bound(Namespace(STRICT)) => Cow::Borrowed(STRICT),
+                    ResolveResult::Bound(Namespace(XDA)) => Cow::Borrowed(XDA),
+                    ResolveResult::Bound(Namespace(s)) => Cow::Owned(s.to_owned()),
+                    _ => Cow::Borrowed(""),
+                };
+                // Spreadsheet-only consumers compare bare names. Keep foreign
+                // spans in place without letting them masquerade as sheet nodes.
+                let name = if spreadsheet_only && !matches!(uri.as_ref(), MAIN | STRICT | XDA) {
+                    ""
+                } else {
+                    local.as_ref()
                 };
                 nodes.push(Element {
                     name: name.to_owned(),
+                    uri,
                     depth: stack.len(),
                     start,
                     body: end,
@@ -200,7 +265,7 @@ pub(crate) fn elements(xml: &str) -> Result<Vec<Element>, XlsxError> {
                     end,
                 });
                 // A shared string edit touches only the root count, regardless of table size.
-                if stack.is_empty() && name == "sst" {
+                if root_only || (spreadsheet_only && stack.is_empty() && name == "sst") {
                     return Ok(nodes);
                 }
                 stack.push(nodes.len() - 1);
@@ -219,6 +284,48 @@ pub(crate) fn elements(xml: &str) -> Result<Vec<Element>, XlsxError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn aliases_and_unknown_namespaces_keep_their_uris_and_spans() {
+        for uri in [
+            XDR,
+            CHART,
+            "http://schemas.openxmlformats.org/drawingml/2006/main",
+            X14,
+            XM,
+            VML,
+            EXCEL,
+            THREADED,
+            "urn:private",
+        ] {
+            let x = format!("\u{feff}<root xmlns:z='{uri}'><z:item><z:item xmlns:z='urn:inner'/></z:item></root>");
+            let nodes = namespaced_elements(&x).unwrap();
+            let child = nodes[0].children(&nodes, "item").next().unwrap();
+            assert_eq!(child.uri, uri);
+            assert_eq!(nodes[2].uri, "urn:inner");
+            assert_eq!(&x[child.body..child.close], "<z:item xmlns:z='urn:inner'/>");
+        }
+    }
+
+    #[test]
+    fn deterministic_guids_reserve_imported_ids_case_insensitively() {
+        let mut used = std::collections::BTreeSet::new();
+        let first = next_guid("sheet1:C4", &mut used);
+        let second = next_guid("sheet1:C4", &mut used);
+        assert_ne!(first, second);
+        assert_eq!(first.len(), 38);
+        assert!(first.starts_with('{') && first.ends_with('}'));
+        assert_eq!(
+            first[1..37].split('-').map(str::len).collect::<Vec<_>>(),
+            [8, 4, 4, 4, 12]
+        );
+        assert!(first[1..37]
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'A'..=b'F' | b'-')));
+        used.clear();
+        used.insert(first.to_lowercase());
+        assert_eq!(next_guid("sheet1:C4", &mut used), second);
+    }
+
     #[test]
     fn e2_xml_and_spreadsheet_text() {
         validate_xml10_str("A1", "\t\n\r 한😀").unwrap();

@@ -214,43 +214,10 @@ impl CalcSession {
                     coord,
                     value,
                 } => {
-                    let index = self.index(*sheet_id)?;
-                    validate(*coord)?;
-                    if matches!(value, EditValue::Number(n) if !n.is_finite()) {
-                        return Err(XlsxError::NonFiniteNumber {
-                            address: coord.to_a1(),
-                        });
+                    self.set_candidate(*sheet_id, *coord, value)?;
+                    if matches!(value, EditValue::Formula(_)) {
+                        formulas.insert((*sheet_id, *coord));
                     }
-                    let (row, col) = position(*coord);
-                    release_array(&mut self.model.workbook.worksheets[index as usize], *coord)?;
-                    match value {
-                        EditValue::Error(s) => {
-                            let error = get_error_by_english_name(crate::xml_util::error_literal(
-                                s, *coord,
-                            )?)
-                            .unwrap_or(CalcError::ERROR);
-                            let ws = &mut self.model.workbook.worksheets[index as usize];
-                            ws.set_cell_with_error(row, col, error, ws.get_style(row, col))
-                        }
-                        EditValue::Number(n) => {
-                            self.model.update_cell_with_number(index, row, col, *n)
-                        }
-                        EditValue::Text(s) => self.model.update_cell_with_text(index, row, col, s),
-                        EditValue::Bool(b) => self.model.update_cell_with_bool(index, row, col, *b),
-                        EditValue::Formula(f) => {
-                            formulas.insert((*sheet_id, *coord));
-                            self.model
-                                .update_cell_with_formula(index, row, col, with_equals(f))
-                        }
-                        EditValue::Empty => self.model.range_clear_contents(&Area {
-                            sheet: index,
-                            row,
-                            column: col,
-                            width: 1,
-                            height: 1,
-                        }),
-                    }
-                    .map_err(engine_error)?;
                 }
                 _ => return Err(crate::struct_edit::unsupported()),
             }
@@ -261,6 +228,47 @@ impl CalcSession {
         }
         self.model.evaluate();
         self.diff(wb, &formulas)
+    }
+
+    fn set_candidate(
+        &mut self,
+        sheet_id: u32,
+        coord: CellCoord,
+        value: &EditValue,
+    ) -> Result<(), XlsxError> {
+        let index = self.index(sheet_id)?;
+        validate(coord)?;
+        if matches!(value, EditValue::Number(n) if !n.is_finite()) {
+            return Err(XlsxError::NonFiniteNumber {
+                address: coord.to_a1(),
+            });
+        }
+        let (row, col) = position(coord);
+        release_array(&mut self.model.workbook.worksheets[index as usize], coord)?;
+        match value {
+            EditValue::Error(s) => {
+                let error = get_error_by_english_name(crate::xml_util::error_literal(s, coord)?)
+                    .unwrap_or(CalcError::ERROR);
+                let ws = &mut self.model.workbook.worksheets[index as usize];
+                ws.set_cell_with_error(row, col, error, ws.get_style(row, col))
+            }
+            EditValue::Number(n) => self.model.update_cell_with_number(index, row, col, *n),
+            EditValue::Text(s) => self.model.update_cell_with_text(index, row, col, s),
+            EditValue::Bool(b) => self.model.update_cell_with_bool(index, row, col, *b),
+            EditValue::Formula(f) => {
+                self.model
+                    .update_cell_with_formula(index, row, col, with_equals(f))
+            }
+            EditValue::Empty => self.model.range_clear_contents(&Area {
+                sheet: index,
+                row,
+                column: col,
+                width: 1,
+                height: 1,
+            }),
+        }
+        .map_err(engine_error)?;
+        Ok(())
     }
 
     fn diff(&mut self, wb: &XlsxWorkbook, formulas: &BTreeSet<Key>) -> Result<CalcDiff, XlsxError> {
@@ -462,6 +470,87 @@ impl CalcSession {
         }
         Ok(serialize(&node, ws, coord, is_array))
     }
+}
+
+/// Evaluate boolean predicates in their target cells. Keys use the zero-based
+/// predicate index and one-based cell coordinate. IronCalc treats errors as false.
+pub fn eval_boolean_formulas_isolated(
+    wb: &XlsxWorkbook,
+    sheet_id: u32,
+    overrides: &[(u32, CellCoord, EditValue)],
+    formulas: &[(CellRange, String)],
+) -> Result<BTreeMap<(usize, CellCoord), bool>, XlsxError> {
+    use ironcalc_base::{
+        cf_types::CfRuleInput,
+        types::{Dxf, NumFmt},
+    };
+
+    if wb.info.date1904 {
+        return Err(XlsxError::Date1904RecalcUnsupported);
+    }
+    // The reader rebuilds the current working cells, names and tables without
+    // importing saved conditional formats or stale styles from the original ZIP.
+    let model = from_reader(wb, &WorkingParts::new(&wb.package))?;
+    let mut session = CalcSession::from_model(wb, model)?;
+    let sheet = session.index(sheet_id)?;
+    for (id, at, value) in overrides {
+        session.set_candidate(*id, *at, value)?;
+    }
+    let model = &mut session.model;
+    let base = model.workbook.styles.dxfs.len();
+    for (i, (range, formula)) in formulas.iter().enumerate() {
+        let address = crate::coords::range_text(*range);
+        if !range.is_valid() {
+            return Err(XlsxError::InvalidAddress(address));
+        }
+        let format = Dxf {
+            num_fmt: Some(NumFmt {
+                format_code: format!("\0predicate{i}"),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        model
+            .add_conditional_formatting(
+                sheet,
+                &address,
+                CfRuleInput::Formula {
+                    formula: formula.clone(),
+                    format,
+                    stop_if_true: false,
+                },
+            )
+            .map_err(engine_error)?;
+    }
+    model.evaluate();
+
+    // The CF cache stores dxf indices. Expose one marker at a time so a
+    // higher-priority rule cannot hide another match on the same cell.
+    let markers = model.workbook.styles.dxfs.split_off(base);
+    model
+        .workbook
+        .styles
+        .dxfs
+        .resize(base + markers.len(), Dxf::default());
+    let mut result = BTreeMap::new();
+    for (i, (marker, (range, _))) in markers.into_iter().zip(formulas).enumerate() {
+        model.workbook.styles.dxfs[base + i] = marker;
+        let code = &model.workbook.styles.dxfs[base + i]
+            .num_fmt
+            .as_ref()
+            .unwrap()
+            .format_code;
+        for row in range.start.row..=range.end.row {
+            for col in range.start.col..=range.end.col {
+                let style = model
+                    .get_extended_style_for_cell(sheet, row as i32, col as i32)
+                    .map_err(engine_error)?;
+                result.insert((i, CellCoord { row, col }), style.style.num_fmt == *code);
+            }
+        }
+        model.workbook.styles.dxfs[base + i] = Dxf::default();
+    }
+    Ok(result)
 }
 
 fn context(ws: &Worksheet, coord: CellCoord) -> CellReferenceRC {
@@ -995,6 +1084,67 @@ mod tests {
             .iter()
             .find(|c| c.coord == at(address))
             .unwrap()
+    }
+
+    #[test]
+    fn isolated_relative_predicates_share_cells_without_masking_each_other() {
+        let wb = workbook(
+            r#"<row r="5"><c r="B5"><v>20</v></c><c r="C5"><v>12</v></c></row>
+            <row r="6"><c r="B6"><v>20</v></c><c r="C6"><v>12</v></c></row>"#,
+        );
+        let range = CellRange::parse("C5:C6").unwrap();
+        let rules = [
+            (range, "=AND(C5>0, C5<$B5, ROW()=5)".into()),
+            (range, "=AND(COLUMN()=3,C5=12)".into()),
+            (range, "=C5=25".into()),
+        ];
+        let hits = eval_boolean_formulas_isolated(&wb, 1, &[], &rules).unwrap();
+        assert!(hits[&(0, at("C5"))]);
+        assert!(!hits[&(0, at("C6"))]);
+        assert!(hits[&(1, at("C5"))] && hits[&(1, at("C6"))]);
+        assert!(!hits[&(2, at("C5"))]);
+        let hits = eval_boolean_formulas_isolated(
+            &wb,
+            1,
+            &[(1, at("C5"), EditValue::Number(25.0))],
+            &rules,
+        )
+        .unwrap();
+        assert!(!hits[&(0, at("C5"))] && !hits[&(1, at("C5"))]);
+        assert!(hits[&(1, at("C6"))] && hits[&(2, at("C5"))]);
+    }
+
+    #[test]
+    fn isolated_custom_validation_preserves_live_spills() {
+        let wb = XlsxWorkbook::create_blank().unwrap();
+        let (bytes, _) = wb
+            .apply_edits_bytes(
+                &[
+                    set("A1", EditValue::Number(3.0)),
+                    formula("B1", "=SEQUENCE(A1)"),
+                ],
+                Default::default(),
+            )
+            .unwrap();
+        let wb = XlsxWorkbook::from_bytes(bytes, OpcConfig::default()).unwrap();
+        let mut live = CalcSession::open(&wb).unwrap();
+        live.recalculate_all(&wb).unwrap();
+        let before = (live.spills.clone(), live.cached.clone());
+        assert_eq!(before.0[&(1, at("B1"))], CellRange::parse("B1:B3").unwrap());
+        let rules = [(
+            CellRange::single(at("A1")),
+            "=AND(A1=2,B2=2,ISBLANK(B3))".into(),
+        )];
+        let hits = eval_boolean_formulas_isolated(
+            &wb,
+            1,
+            &[(1, at("A1"), EditValue::Formula("=1+1".into()))],
+            &rules,
+        )
+        .unwrap();
+        assert!(hits[&(0, at("A1"))]);
+        assert_eq!(before, (live.spills.clone(), live.cached.clone()));
+        assert_eq!(live.recalculate_all(&wb).unwrap(), CalcDiff::default());
     }
 
     #[test]

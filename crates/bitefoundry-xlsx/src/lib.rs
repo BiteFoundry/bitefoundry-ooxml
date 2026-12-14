@@ -1,10 +1,14 @@
 //! Lossless pure-Rust ISO/IEC 29500 (`.xlsx` / `.xlsm`) reader, surgical cell editor,
 //! optional `ironcalc` recalculation (`calc`), and `ratatui` virtualized grid widget (`tui`).
 
+pub mod charts;
 pub mod coords;
 pub mod format;
+pub mod page_setup;
 pub mod patch;
 pub mod reader;
+pub mod review;
+pub mod rules;
 pub mod sort_filter;
 pub mod struct_edit;
 pub mod styles;
@@ -52,6 +56,45 @@ impl XlsxWorkbook {
     /// Original ZIP bytes, including any protected content.
     pub fn source_bytes(&self) -> &[u8] {
         self.package.source_bytes()
+    }
+
+    pub fn conditional_formats(
+        &self,
+        sheet_id: u32,
+    ) -> Result<Vec<ConditionalFormatRule>, XlsxError> {
+        rules::conditional_formats(self, sheet_id)
+    }
+
+    pub fn data_validations(&self, sheet_id: u32) -> Result<Vec<DataValidationRule>, XlsxError> {
+        rules::data_validations(self, sheet_id)
+    }
+
+    pub fn comments(&self, sheet_id: u32) -> Result<Vec<LegacyComment>, XlsxError> {
+        review::comments(self, sheet_id)
+    }
+
+    pub fn threaded_comments(&self, sheet_id: u32) -> Result<Vec<ThreadedComment>, XlsxError> {
+        review::threaded_comments(self, sheet_id)
+    }
+
+    pub fn persons(&self) -> Result<Vec<PersonEntry>, XlsxError> {
+        review::persons(self)
+    }
+
+    pub fn hyperlinks(&self, sheet_id: u32) -> Result<Vec<HyperlinkInfo>, XlsxError> {
+        review::hyperlinks(self, sheet_id)
+    }
+
+    pub fn charts(&self, sheet_id: u32) -> Result<Vec<ChartInfo>, XlsxError> {
+        charts::charts(self, sheet_id)
+    }
+
+    pub fn sparklines(&self, sheet_id: u32) -> Result<Vec<SparklineGroupInfo>, XlsxError> {
+        charts::sparklines(self, sheet_id)
+    }
+
+    pub fn page_setup(&self, sheet_id: u32) -> Result<PageSetupInfo, XlsxError> {
+        page_setup::page_setup(self, sheet_id)
     }
 
     pub fn workbook_protection(&self) -> WorkbookProtection {

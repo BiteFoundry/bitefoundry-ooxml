@@ -545,7 +545,7 @@ pub(crate) fn formula_with_tables(
     walk_formula(s, origin_sheet, all_sheets, kind, tables, |_, _| {})
 }
 
-#[cfg(not(feature = "calc"))]
+#[cfg_attr(feature = "calc", allow(dead_code))] // Shared with chart cache synchronization.
 pub(crate) fn references(s: &str, sheet: &str, visit: impl FnMut(&str, CellRange)) {
     let identity = CopyOffset {
         row_delta: 0,

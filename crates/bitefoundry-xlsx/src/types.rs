@@ -457,6 +457,7 @@ xlsx_types! {
     pub enum FilterEdit {
         Toggle { sheet_id: u32, owner: FilterOwner, range: CellRange },
         SetColumn { sheet_id: u32, owner: FilterOwner, col_offset: u32, rule: FilterColumnRule },
+        Reapply { sheet_id: u32, owner: FilterOwner },
         ClearAllColumns { sheet_id: u32, owner: FilterOwner },
     }
     pub struct FilterColumnMeta {
@@ -508,12 +509,297 @@ xlsx_types! {
         pub sheet_id: u32,
         pub coord: CellCoord,
         pub text: String,
+        /// Half-open UTF-8 byte span of the first match within text.
+        #[cfg_attr(feature = "serde", serde(default))]
+        pub match_start: usize,
+        #[cfg_attr(feature = "serde", serde(default))]
+        pub match_end: usize,
     }
     #[derive(Default)]
     pub struct ReplacePlan {
         pub matches: Vec<FindMatch>,
         pub edits: Vec<XlsxEdit>,
         pub skipped_formulas: usize,
+        #[cfg_attr(feature = "serde", serde(default))]
+        pub skipped_coords: Vec<(String, CellCoord)>,
+    }
+}
+
+xlsx_types! {
+    pub struct ObjectChange {
+        pub kind: String,
+        pub id: String,
+        pub action: String,
+        pub sheet: Option<String>,
+        pub address: Option<String>,
+    }
+    #[derive(Copy)]
+    pub enum CfRuleKind { CellIs, Expression, DuplicateValues, UniqueValues, ColorScale, DataBar }
+    #[derive(Copy)]
+    pub enum CfOperator {
+        Between, NotBetween, Equal, NotEqual, LessThan, LessThanOrEqual, GreaterThan, GreaterThanOrEqual,
+    }
+    #[derive(Copy)]
+    pub enum CfValueType { Min, Max, Num, Percent, Percentile, Formula }
+    pub struct CfValueObject {
+        pub kind: CfValueType,
+        pub value: Option<String>,
+    }
+    /// An absent font property inherits the base style, including for boolean flags.
+    #[derive(Default)]
+    pub struct DxfFont {
+        pub name: Option<String>,
+        pub size_pt: Option<f64>,
+        pub bold: Option<bool>,
+        pub italic: Option<bool>,
+        pub underline: Option<bool>,
+        pub strike: Option<bool>,
+        pub color: Option<StyleColor>,
+    }
+    #[derive(Default)]
+    pub struct DxfStyle {
+        pub font: Option<DxfFont>,
+        pub fill: Option<FillStyle>,
+        pub border: Option<BorderStyle>,
+        pub num_fmt: Option<String>,
+    }
+    /// IDs identify rules within a sheet. New rules may supply an empty ID.
+    pub struct ConditionalFormatRule {
+        pub id: String,
+        pub ranges: Vec<CellRange>,
+        pub priority: u32,
+        pub stop_if_true: bool,
+        pub kind: CfRuleKind,
+        pub operator: Option<CfOperator>,
+        pub formulas: Vec<String>,
+        pub dxf_id: Option<u32>,
+        pub dxf: Option<Box<DxfStyle>>,
+        pub thresholds: Vec<CfValueObject>,
+        pub colors: Vec<StyleColor>,
+        pub show_value: bool,
+    }
+    pub enum RuleEdit {
+        Upsert { sheet_id: u32, rule: ConditionalFormatRule },
+        Delete { sheet_id: u32, id: String },
+        Reorder { sheet_id: u32, ids: Vec<String> },
+    }
+    #[derive(Copy)]
+    pub enum ValidationKind { Any, Whole, Decimal, List, Date, Time, TextLength, Custom }
+    #[derive(Copy)]
+    pub enum ValidationOp {
+        Between, NotBetween, Equal, NotEqual, LessThan, LessThanOrEqual, GreaterThan, GreaterThanOrEqual,
+    }
+    #[derive(Copy)]
+    pub enum ValidationAlert { Stop, Warning, Information }
+    pub struct DataValidationRule {
+        pub id: String,
+        pub ranges: Vec<CellRange>,
+        pub kind: ValidationKind,
+        pub operator: Option<ValidationOp>,
+        pub formula1: Option<String>,
+        pub formula2: Option<String>,
+        pub allow_blank: bool,
+        pub show_dropdown: bool,
+        pub show_input_message: bool,
+        pub prompt_title: Option<String>,
+        pub prompt: Option<String>,
+        pub show_error_message: bool,
+        pub error_style: ValidationAlert,
+        pub error_title: Option<String>,
+        pub error: Option<String>,
+    }
+    pub enum ValidationResult {
+        Valid,
+        Info { title: Option<String>, message: String },
+        Warning { title: Option<String>, message: String },
+        Stop { title: Option<String>, message: String },
+    }
+    pub enum ValidationEdit {
+        Upsert { sheet_id: u32, rule: DataValidationRule },
+        Delete { sheet_id: u32, id: String },
+    }
+}
+
+xlsx_types! {
+    pub struct LegacyComment {
+        pub coord: CellCoord,
+        pub author: String,
+        pub text: String,
+        pub visible: bool,
+    }
+    pub struct ThreadedComment {
+        pub coord: CellCoord,
+        pub id: String,
+        pub parent_id: Option<String>,
+        pub person_id: String,
+        pub date_time: String,
+        pub text: String,
+        pub done: bool,
+    }
+    pub struct PersonEntry {
+        pub id: String,
+        pub display_name: String,
+        pub user_id: Option<String>,
+        pub provider_id: Option<String>,
+    }
+    pub enum CommentEdit {
+        SetNote { sheet_id: u32, note: LegacyComment },
+        DeleteNote { sheet_id: u32, coord: CellCoord },
+        StartThread { sheet_id: u32, coord: CellCoord, person: PersonEntry, text: String, date_time: String },
+        ReplyThread { sheet_id: u32, parent_id: String, person: PersonEntry, text: String, date_time: String },
+        EditThread { sheet_id: u32, id: String, text: String },
+        SetThreadResolved { sheet_id: u32, id: String, resolved: bool },
+        DeleteThread { sheet_id: u32, id: String },
+    }
+    pub struct HyperlinkInfo {
+        pub range: CellRange,
+        pub rel_id: Option<String>,
+        pub target: Option<String>,
+        pub location: Option<String>,
+        pub display: Option<String>,
+        pub tooltip: Option<String>,
+    }
+    pub enum LinkEdit {
+        Upsert { sheet_id: u32, link: HyperlinkInfo },
+        Delete { sheet_id: u32, range: CellRange },
+    }
+    pub enum ProtectionEdit {
+        SetSheet { sheet_id: u32, protection: SheetProtection },
+        ClearSheet { sheet_id: u32 },
+        SetWorkbook { protection: WorkbookProtection },
+        ClearWorkbook,
+    }
+}
+
+xlsx_types! {
+    #[derive(Copy)]
+    pub enum ChartKind { Col, Bar, Line, Area, Pie, Doughnut, Scatter }
+    #[derive(Copy)]
+    pub enum ChartGrouping { Clustered, Stacked, PercentStacked, Standard }
+    #[derive(Copy)]
+    pub enum LegendPos { Left, Right, Top, Bottom, TopRight }
+    #[derive(Copy)]
+    pub enum EmptyCellsMode { Gap, Zero, Span }
+    /// Zero-based drawing coordinates with offsets in EMUs.
+    #[derive(Copy, Default)]
+    pub struct TwoCellAnchor {
+        pub from_col: u32, pub from_row: u32,
+        pub from_col_off: i64, pub from_row_off: i64,
+        pub to_col: u32, pub to_row: u32,
+        pub to_col_off: i64, pub to_row_off: i64,
+    }
+    /// Scatter series use categories for X and values for Y.
+    #[derive(Default)]
+    pub struct ChartSeries {
+        pub name: Option<String>,
+        pub name_formula: Option<String>,
+        pub categories_formula: Option<String>,
+        pub values_formula: String,
+        pub categories: Vec<CellValue>,
+        pub values: Vec<CellValue>,
+        pub color: Option<StyleColor>,
+    }
+    pub struct ChartInfo {
+        pub id: String,
+        pub part_path: String,
+        pub anchor: TwoCellAnchor,
+        pub kind: ChartKind,
+        pub grouping: ChartGrouping,
+        pub title: Option<String>,
+        pub legend: Option<LegendPos>,
+        pub category_axis_title: Option<String>,
+        pub value_axis_title: Option<String>,
+        pub empty_cells: EmptyCellsMode,
+        pub series: Vec<ChartSeries>,
+        pub is_3d_unsupported: bool,
+        pub unsupported_plot: Option<String>,
+        pub external_source: Option<String>,
+    }
+    pub enum ChartEdit {
+        Add { sheet_id: u32, chart: ChartInfo },
+        Update { sheet_id: u32, chart: ChartInfo },
+        Move { sheet_id: u32, id: String, anchor: TwoCellAnchor },
+        Delete { sheet_id: u32, id: String },
+    }
+    #[derive(Copy)]
+    pub enum SparklineKind { Line, Column, Stacked }
+    pub struct SparklineItem {
+        pub coord: CellCoord,
+        pub formula: String,
+    }
+    #[derive(Default)]
+    pub struct SparklineColors {
+        pub series: Option<StyleColor>,
+        pub negative: Option<StyleColor>,
+        pub axis: Option<StyleColor>,
+        pub markers: Option<StyleColor>,
+        pub first: Option<StyleColor>,
+        pub last: Option<StyleColor>,
+        pub high: Option<StyleColor>,
+        pub low: Option<StyleColor>,
+    }
+    pub struct SparklineGroupInfo {
+        pub id: String,
+        pub kind: SparklineKind,
+        pub items: Vec<SparklineItem>,
+        pub colors: SparklineColors,
+        pub line_weight: f64,
+        pub empty_cells: EmptyCellsMode,
+        pub markers: bool, pub high: bool, pub low: bool,
+        pub first: bool, pub last: bool, pub negative: bool,
+        pub display_axis: bool, pub display_hidden: bool, pub right_to_left: bool,
+    }
+    pub enum SparklineEdit {
+        Upsert { sheet_id: u32, group: Box<SparklineGroupInfo> },
+        Delete { sheet_id: u32, coord: CellCoord },
+    }
+}
+
+xlsx_types! {
+    #[derive(Copy, Default)]
+    pub enum PageOrientation { #[default] Default, Portrait, Landscape }
+    /// All distances in inches.
+    #[derive(Copy, Default)]
+    pub struct PageMargins {
+        pub left: f64, pub right: f64, pub top: f64, pub bottom: f64,
+        pub header: f64, pub footer: f64,
+    }
+    #[derive(Default)]
+    pub struct HeaderFooter {
+        pub odd_header: Option<String>, pub odd_footer: Option<String>,
+        pub even_header: Option<String>, pub even_footer: Option<String>,
+        pub first_header: Option<String>, pub first_footer: Option<String>,
+        pub different_first: bool, pub different_odd_even: bool,
+    }
+    #[derive(Copy)]
+    pub struct ManualBreak {
+        pub id: u32,
+        pub min: u32,
+        pub max: u32,
+    }
+    #[derive(Default)]
+    pub struct PageSetupInfo {
+        pub orientation: PageOrientation,
+        pub paper_size: Option<u32>,
+        pub scale: Option<u32>,
+        pub fit_to_page: bool,
+        pub fit_to_width: Option<u32>,
+        pub fit_to_height: Option<u32>,
+        pub horizontal_centered: bool,
+        pub vertical_centered: bool,
+        pub grid_lines: bool,
+        pub headings: bool,
+        pub margins: Option<PageMargins>,
+        pub header_footer: HeaderFooter,
+        pub row_breaks: Vec<ManualBreak>,
+        pub col_breaks: Vec<ManualBreak>,
+        pub print_area: Vec<CellRange>,
+        pub repeat_rows: Option<(u32, u32)>,
+        pub repeat_cols: Option<(u32, u32)>,
+    }
+    pub enum PageEdit {
+        Set { sheet_id: u32, setup: Box<PageSetupInfo> },
+        Clear { sheet_id: u32 },
     }
 }
 
@@ -618,6 +904,14 @@ pub enum XlsxEdit {
     },
     Sort(SortEdit),
     Filter(FilterEdit),
+    ConditionalFormat(RuleEdit),
+    Validation(ValidationEdit),
+    Comment(CommentEdit),
+    Hyperlink(LinkEdit),
+    Chart(ChartEdit),
+    Sparkline(SparklineEdit),
+    PageSetup(PageEdit),
+    Protection(ProtectionEdit),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -631,6 +925,11 @@ pub struct EditOptions {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EditOutcome {
     pub edited: Vec<CellChange>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub objects: Vec<ObjectChange>,
     pub recalculated: Vec<CellChange>,
     pub calc_chain_removed: bool,
     pub deferred_recalc: bool,
@@ -704,6 +1003,7 @@ pub struct SheetProtection {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct WorkbookProtection {
     pub lock_structure: bool,
     pub lock_windows: bool,
@@ -802,6 +1102,14 @@ pub enum XlsxError {
         coord: String,
         range: String,
     },
+    ValidationFailed {
+        index: usize,
+        sheet: String,
+        coord: String,
+        style: ValidationAlert,
+        title: Option<String>,
+        message: String,
+    },
     BatchError {
         index: usize,
         sheet: String,
@@ -844,6 +1152,13 @@ impl fmt::Display for XlsxError {
             Self::ProtectedWorkbook => write!(f, "workbook structure is protected"),
             Self::SharedFormulaError { sheet, si, coord, detail } => write!(f, "{sheet}!{coord}: shared formula {si}: {detail}"),
             Self::ArrayFormulaOverlap { sheet, coord, range } => write!(f, "{sheet}!{coord}: overlaps array formula {range}"),
+            Self::ValidationFailed { index, sheet, coord, style, title, message } => {
+                write!(f, "edit {index} ({sheet}!{coord}): validation {style:?}: ")?;
+                if let Some(title) = title {
+                    write!(f, "{title}: ")?;
+                }
+                f.write_str(message)
+            }
             Self::BatchError { index, sheet, coord, message } => write!(f, "edit {index} ({sheet}!{coord}): {message}"),
             Self::MergeDataLoss { index, sheet, range, losing_coords } => write!(f, "edit {index} ({sheet}!{range}): merge would discard {} cells", losing_coords.len()),
             Self::UnsupportedStructuralOp(op) => write!(f, "unsupported structural operation: {op}"),

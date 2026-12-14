@@ -117,11 +117,13 @@ impl XlsxWorkbook {
                         format!("={f}")
                     }
                 };
-                if !matches(&text, query).is_empty() {
+                if let Some(span) = matches(&text, query).first() {
                     hits.push(FindHit {
                         matched: FindMatch {
                             sheet_id: s.sheet_id,
                             coord: c.coord,
+                            match_start: span.start,
+                            match_end: span.end,
                             text,
                         },
                         sheet_name: &s.name,
@@ -145,9 +147,11 @@ impl XlsxWorkbook {
                 sheet_id,
                 coord,
                 ref text,
+                ..
             } = hit.matched;
             if query.mode == FindMode::Values && hit.is_formula {
                 plan.skipped_formulas += 1;
+                plan.skipped_coords.push((hit.sheet_name.into(), coord));
             } else {
                 if hit.locked {
                     return Err(XlsxError::ProtectedSheet {
@@ -662,6 +666,9 @@ fn filter_xml(x: &str, edit: &FilterEdit) -> Result<String> {
         };
     }
     let f = filter.ok_or_else(|| unsupported("enable AutoFilter first"))?;
+    if matches!(edit, FilterEdit::Reapply { .. }) {
+        return Ok(x.to_owned());
+    }
     let columns = f.children(&ns, "filterColumn");
     let FilterEdit::SetColumn {
         col_offset, rule, ..
@@ -967,6 +974,7 @@ pub(crate) fn apply_filter_edit(
         FilterEdit::SetColumn {
             sheet_id, owner, ..
         }
+        | FilterEdit::Reapply { sheet_id, owner }
         | FilterEdit::ClearAllColumns { sheet_id, owner } => (*sheet_id, owner),
     };
     let mut t = Target::load(w, wb, id)?;
@@ -1978,6 +1986,13 @@ mod tests {
         assert_eq!(plan.matches, wb.find_cells(&q).unwrap());
         assert_eq!(plan.skipped_formulas, 2);
         assert_eq!(
+            plan.skipped_coords,
+            [
+                ("Sheet1".into(), coord("B1")),
+                ("Sheet1".into(), coord("C1"))
+            ]
+        );
+        assert_eq!(
             plan.edits,
             [XlsxEdit::Set {
                 sheet_id: 1,
@@ -2042,6 +2057,8 @@ mod tests {
             hits.iter().map(|h| h.matched.sheet_id).collect::<Vec<_>>(),
             [1, 7, 3]
         );
+        let hit = &hits[0].matched;
+        assert_eq!(&hit.text[hit.match_start..hit.match_end], "\u{212A}");
         assert_eq!(hits[1].sheet_name, "Tab7");
         assert_eq!(hits[1].sheet_visibility, SheetVisibility::Hidden);
         assert_eq!(hits[2].sheet_visibility, SheetVisibility::VeryHidden);
@@ -2068,6 +2085,17 @@ mod tests {
             r#"<s:worksheet xmlns:s="{MAIN}" xmlns:v="urn:vendor">
         <s:sheetData/><s:autoFilter ref="A1:B6"><s:filterColumn colId="0" showButton="0"><s:filters blank="1"/><s:extLst><v:source/></s:extLst></s:filterColumn><s:filterColumn colId="1"><s:filters blank="1"/></s:filterColumn><s:extLst/></s:autoFilter>
         <s:sortState ref="A2:B6" v:keep="yes"><s:sortCondition ref="B2:B6"/><s:extLst><v:sort/></s:extLst></s:sortState></s:worksheet>"#
+        );
+        assert_eq!(
+            filter_xml(
+                &x,
+                &FilterEdit::Reapply {
+                    sheet_id: 1,
+                    owner: Worksheet
+                }
+            )
+            .unwrap(),
+            x
         );
         let x = filter_xml(&x, &set(Worksheet, 0, custom(NotEqual, "*skip*"))).unwrap();
         assert!(x.contains(r#"showButton="0"><s:customFilters"#));
