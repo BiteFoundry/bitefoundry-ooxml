@@ -31,7 +31,7 @@ impl Theme {
                 if let Some(c) = slot
                     .children
                     .iter()
-                    .find_map(parse_color)
+                    .find_map(|n| t.parse_color(n, &ColorMap::new(), None))
                     .and_then(|c| t.resolve(&c, &ColorMap::new(), None))
                 {
                     t.colors.insert(slot.name.clone(), c);
@@ -95,23 +95,39 @@ impl Theme {
             1001.. => ("bgFillStyleLst", index - 1001),
             _ => return None,
         };
-        self.resolve(
-            self.solid_styles.get(list)?.get(i as usize)?.as_ref()?,
-            map,
-            ph,
-        )
+        let spec = self.solid_styles.get(list)?.get(i as usize)?.as_ref()?;
+        // Relative alpha and hue need the actual placeholder or mapped scheme color.
+        if let Some(xml) = self.formats.get(list).and_then(|v| v.get(i as usize)) {
+            if ["alphaMod", "alphaOff", "hueMod", "hueOff"]
+                .iter()
+                .any(|op| xml.contains(op))
+            {
+                // The saved fragment may inherit its DrawingML prefix from the theme.
+                let (prefix, _) = xml.strip_prefix('<')?.split_once("solidFill")?;
+                let namespace = match prefix.strip_suffix(':') {
+                    Some(prefix) => format!("xmlns:{prefix}"),
+                    None => "xmlns".into(),
+                };
+                let root = parse(&format!(r#"<root {namespace}="{NS_DML}">{xml}</root>"#)).ok()?;
+                let spec = root
+                    .children
+                    .first()?
+                    .children
+                    .iter()
+                    .find_map(|n| self.parse_color(n, map, ph))?;
+                return self.resolve(&spec, map, ph);
+            }
+        }
+        self.resolve(spec, map, ph)
     }
     pub fn font(&self, token: &str, script: &str) -> Option<&str> {
         let (prefix, kind) = token.rsplit_once('-')?;
-        self.fonts
-            .get(token)
-            .or_else(|| {
-                if kind == "lt" {
-                    return None;
-                }
-                self.fonts.get(&format!("{prefix}-{script}"))
-            })
-            .map(String::as_str)
+        if kind != "lt" && !script.is_empty() {
+            if let Some(face) = self.fonts.get(&format!("{prefix}-{script}")) {
+                return Some(face);
+            }
+        }
+        self.fonts.get(token).map(String::as_str)
     }
     pub fn resolve(
         &self,
@@ -119,6 +135,17 @@ impl Theme {
         map: &ColorMap,
         ph: Option<RgbaColor>,
     ) -> Option<RgbaColor> {
+        let (rgb, a, _) = self.channels(spec, map, ph)?;
+        let [r, g, b] = rgb.map(byte);
+        Some(RgbaColor { r, g, b, a })
+    }
+
+    fn channels(
+        &self,
+        spec: &ColorSpec,
+        map: &ColorMap,
+        ph: Option<RgbaColor>,
+    ) -> Option<Channels> {
         use ColorSpec::*;
         let mut alpha = 255;
         // Keep hue and saturation across consecutive HSL operations, even
@@ -185,10 +212,20 @@ impl Theme {
                 }
             }
         }
-        let [r, g, b] = rgb.map(byte);
-        Some(RgbaColor { r, g, b, a: alpha })
+        Some((rgb, alpha, hsl))
+    }
+
+    /// Resolve relative transforms on scheme colors with their mapped base available.
+    pub fn parse_color(
+        &self,
+        n: &Element,
+        map: &ColorMap,
+        ph: Option<RgbaColor>,
+    ) -> Option<ColorSpec> {
+        parse_with_base(n, |spec| self.channels(spec, map, ph))
     }
 }
+type Channels = ([f64; 3], u8, Option<(f64, f64, f64)>);
 
 pub fn color_map(node: &Element, master: &ColorMap, inherited: &ColorMap) -> ColorMap {
     let over = node.p("clrMapOvr");
@@ -201,40 +238,47 @@ pub fn color_map(node: &Element, master: &ColorMap, inherited: &ColorMap) -> Col
     }
     map
 }
-fn percent(s: &str) -> Option<i32> {
+pub(crate) fn percent(s: &str) -> Option<i32> {
     if let Some(v) = s.strip_suffix('%') {
-        Some((v.parse::<f64>().ok()? * 1000.).round() as i32)
+        let value = (v.parse::<f64>().ok()? * 1000.).round();
+        (i32::MIN as f64..=i32::MAX as f64)
+            .contains(&value)
+            .then_some(value as i32)
     } else {
         s.parse().ok()
     }
 }
+/// Parse a standalone color. Use [Theme::parse_color] for a scheme color whose
+/// hue or opacity depends on the mapped color or a style reference.
 pub fn parse_color(n: &Element) -> Option<ColorSpec> {
+    parse_with_base(n, |spec| {
+        Theme::default().channels(spec, &ColorMap::new(), None)
+    })
+}
+
+fn parse_with_base(
+    n: &Element,
+    channels: impl Fn(&ColorSpec) -> Option<Channels>,
+) -> Option<ColorSpec> {
+    fn transforms(spec: &mut ColorSpec) -> &mut Vec<ColorTransform> {
+        match spec {
+            Srgb(_, t)
+            | Scheme(_, t)
+            | Sys(_, _, t)
+            | Preset(_, t)
+            | Hsl(_, _, _, t)
+            | ScRgb(_, _, _, t) => t,
+        }
+    }
     if n.uri != NS_DML {
         return None;
     }
-    let ops = n
-        .children
-        .iter()
-        .filter(|e| e.uri == NS_DML)
-        .filter_map(|e| {
-            use ColorTransform::*;
-            let v = percent(e.attr("val")?)?;
-            Some(match e.name.as_str() {
-                "lumMod" => LumMod(v),
-                "lumOff" => LumOff(v),
-                "satMod" => SatMod(v),
-                "satOff" => SatOff(v),
-                "tint" => Tint(v),
-                "shade" => Shade(v),
-                "alpha" => Alpha(v),
-                _ => return None,
-            })
-        })
-        .collect();
     let v = n.attr("val");
     let p = |k| percent(n.attr(k)?);
     use ColorSpec::*;
-    Some(match n.name.as_str() {
+    use ColorTransform::*;
+    let ops = Vec::new();
+    let mut spec = match n.name.as_str() {
         "srgbClr" => Srgb(hex(v?)?, ops),
         "schemeClr" => Scheme(v?.into(), ops),
         "sysClr" => Sys(v?.into(), n.attr("lastClr").and_then(hex), ops),
@@ -242,7 +286,70 @@ pub fn parse_color(n: &Element) -> Option<ColorSpec> {
         "hslClr" => Hsl(n.num("hue")?, p("sat")?, p("lum")?, ops),
         "scrgbClr" => ScRgb(p("r")?, p("g")?, p("b")?, ops),
         _ => return None,
-    })
+    };
+    let mut alpha = None;
+    for e in n.children.iter().filter(|e| e.uri == NS_DML) {
+        let Some(v) = e.attr("val").and_then(percent) else {
+            continue;
+        };
+        let ops = transforms(&mut spec);
+        match e.name.as_str() {
+            "lumMod" => ops.push(LumMod(v)),
+            "lumOff" => ops.push(LumOff(v)),
+            "satMod" => ops.push(SatMod(v)),
+            "satOff" => ops.push(SatOff(v)),
+            "tint" => ops.push(Tint(v)),
+            "shade" => ops.push(Shade(v)),
+            "lum" => ops.extend([LumMod(0), LumOff(v)]),
+            "sat" => ops.extend([SatMod(0), SatOff(v)]),
+            "alpha" => {
+                alpha = Some(pct(v).clamp(0., 1.));
+                ops.push(Alpha(v));
+            }
+            "alphaMod" | "alphaOff" => {
+                let a = alpha
+                    .unwrap_or_else(|| channels(&spec).map_or(1., |(_, a, _)| a as f64 / 255.));
+                let value = if e.name == "alphaMod" {
+                    a * pct(v)
+                } else {
+                    a + pct(v)
+                };
+                let value = value.clamp(0., 1.);
+                alpha = Some(value);
+                let ops = transforms(&mut spec);
+                let new = Alpha((value * 100000.).round() as i32);
+                match ops.last_mut() {
+                    Some(last @ Alpha(_)) => *last = new,
+                    _ => ops.push(new),
+                }
+            }
+            "hueMod" | "hueOff" => {
+                let Some((rgb, a, hsl)) = channels(&spec) else {
+                    continue;
+                };
+                let (h, s, l) = hsl.unwrap_or_else(|| to_hsl(rgb));
+                let h = h.rem_euclid(1.);
+                let hue = if e.name == "hueMod" {
+                    h * pct(v)
+                } else {
+                    h + v as f64 / 21600000.
+                };
+                let mut ops = vec![];
+                if a != 255 || alpha.is_some() {
+                    let a = alpha.unwrap_or(a as f64 / 255.);
+                    ops.push(Alpha((a * 100000.).round() as i32));
+                }
+                spec = Hsl(
+                    (hue.rem_euclid(1.) * 21600000.).round() as i32 % 21600000,
+                    (s * 100000.).round() as i32,
+                    (l * 100000.).round() as i32,
+                    ops,
+                );
+            }
+            _ => {}
+        }
+    }
+    Some(spec)
 }
 fn hex(s: &str) -> Option<[u8; 3]> {
     if s.len() != 6 {
