@@ -12,3 +12,2455 @@ impl XlsxWorkbook {
 pub(crate) fn unsupported() -> XlsxError {
     XlsxError::UnsupportedStructuralOp("only Set and Clear are supported in cell batches".into())
 }
+
+use crate::coords::*;
+use crate::reader::{self, ParsedSheet, MAIN};
+use crate::types::*;
+use crate::xml_util::*;
+use bitefoundry_opc::{self as opc, rels_path_for, resolve_rel_target, OpcPackage, Relationship};
+use std::collections::{BTreeMap, BTreeSet};
+use TransformKind::*;
+
+type Result<T = ()> = std::result::Result<T, XlsxError>;
+const BOOK: &str = "xl/workbook.xml";
+const CT: &str = "[Content_Types].xml";
+const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const ORDER:&str="sheetPr dimension sheetViews sheetFormatPr cols sheetData sheetCalcPr sheetProtection protectedRanges scenarios autoFilter sortState dataConsolidate customSheetViews mergeCells phoneticPr conditionalFormatting dataValidations hyperlinks printOptions pageMargins pageSetup headerFooter rowBreaks colBreaks customProperties cellWatches ignoredErrors smartTags drawing legacyDrawing legacyDrawingHF picture oleObjects controls webPublishItems tableParts extLst";
+
+fn error(s: impl Into<String>) -> XlsxError {
+    XlsxError::UnsupportedStructuralOp(s.into())
+}
+fn decode(s: &str) -> String {
+    quick_xml::escape::unescape(s).map_or_else(|_| s.into(), |v| v.into_owned())
+}
+fn number(tag: &str, key: &str) -> Option<u32> {
+    attr(tag, key)?.parse().ok()
+}
+fn set(tag: &str, key: &str, val: impl ToString) -> String {
+    attribute(tag, key, Some(&xml_escape_attr(&val.to_string())))
+}
+fn find<'a>(ns: &'a [Element], name: &str) -> Option<&'a Element> {
+    ns.iter().find(|n| n.name == name)
+}
+fn wrap(tag: &str, body: &str) -> String {
+    let name = tag[1..]
+        .split([' ', '\n', '\r', '\t', '/', '>'])
+        .next()
+        .unwrap();
+    format!(
+        "{}>{body}</{name}>",
+        tag.trim_end_matches('>').trim_end_matches('/')
+    )
+}
+
+fn upsert(x: &str, parent: &str, child: &str, snippet: &str, order: &str) -> Result<String> {
+    let ns = elements(x)?;
+    let root = find(&ns, parent).ok_or_else(|| error(format!("missing {parent}")))?;
+    let rank = |s: &str| order.split_whitespace().position(|v| v == s);
+    let mut pos = root.close;
+    for n in ns
+        .iter()
+        .filter(|n| n.depth == root.depth + 1 && n.start >= root.body && n.end <= root.close)
+    {
+        if n.name == child {
+            return Ok(splice(x, vec![(n.start..n.end, snippet.into())]));
+        }
+        if rank(&n.name) > rank(child) {
+            pos = n.start;
+            break;
+        }
+    }
+    let change = if root.open(x).ends_with("/>") {
+        (root.start..root.end, wrap(root.open(x), snippet))
+    } else {
+        (pos..pos, snippet.into())
+    };
+    Ok(splice(x, vec![change]))
+}
+
+pub(crate) fn insert_worksheet_child_ordered(
+    xml: &str,
+    tag_name: &str,
+    snippet: &str,
+) -> Result<String> {
+    upsert(xml, "worksheet", tag_name, snippet, ORDER)
+}
+
+#[derive(Clone)]
+struct Tab {
+    id: u32,
+    name: String,
+    rid: String,
+    path: String,
+    xml: String,
+}
+impl Tab {
+    fn visible(&self) -> bool {
+        !matches!(attr(&self.xml, "state"), Some("hidden" | "veryHidden"))
+    }
+    fn parse(&self, x: &str) -> Result<ParsedSheet> {
+        reader::parse_sheet(&self.path, x, &self.name, &Default::default())
+    }
+}
+
+fn index(tabs: &[Tab], id: u32) -> Result<usize> {
+    tabs.iter()
+        .position(|t| t.id == id)
+        .ok_or_else(|| XlsxError::SheetNotFound(id.to_string()))
+}
+fn names(tabs: &[Tab]) -> Vec<String> {
+    tabs.iter().map(|t| t.name.clone()).collect()
+}
+
+/// One overlay per batch. Discard the overlay on failure.
+pub(crate) struct WorkingParts<'a> {
+    pub package: &'a OpcPackage,
+    pub parts: BTreeMap<String, Option<Vec<u8>>>,
+}
+
+impl<'a> WorkingParts<'a> {
+    #[allow(dead_code)] // Called by the batch integrator.
+    pub(crate) fn new(package: &'a OpcPackage) -> Self {
+        Self {
+            package,
+            parts: BTreeMap::new(),
+        }
+    }
+    pub(crate) fn has(&self, path: &str) -> bool {
+        self.parts
+            .get(path)
+            .map_or_else(|| self.package.has_part(path), Option::is_some)
+    }
+    pub(crate) fn xml(&self, path: &str) -> Result<String> {
+        match self.parts.get(path) {
+            Some(Some(bytes)) => {
+                String::from_utf8(bytes.clone()).map_err(|e| reader::xml_err(path, e))
+            }
+            Some(None) => Err(opc::OpcError::PartNotFound(path.into()).into()),
+            None => Ok(self.package.read_part_xml_utf8(path)?),
+        }
+    }
+    pub(crate) fn put(&mut self, path: &str, x: impl Into<Vec<u8>>) {
+        self.parts.insert(path.into(), Some(x.into()));
+    }
+    fn remove(&mut self, path: &str) {
+        if self.package.has_part(path) {
+            self.parts.insert(path.into(), None);
+        } else {
+            self.parts.remove(path);
+        }
+    }
+    fn rels(&self, path: &str) -> Result<Vec<Relationship>> {
+        let rp = rels_path_for(path);
+        if !self.has(&rp) {
+            return Ok(vec![]);
+        }
+        let mut rels = opc::parse_relationships(&rp, self.xml(&rp)?.as_bytes())?;
+        rels.retain(|r| !r.target_mode.as_ref().is_some_and(|m| same(m, "External")));
+        Ok(rels)
+    }
+    fn tabs(&self) -> Result<Vec<Tab>> {
+        let book = self.xml(BOOK)?;
+        let rels = self.rels(BOOK)?;
+        let mut tabs = Vec::<Tab>::new();
+        reader::walk(BOOK, &book, |path, n| {
+            if path == "/workbook/sheets/sheet" {
+                if let Some(e) = n.tag {
+                    let rid = reader::relationship_id(BOOK, e, n.resolver)?;
+                    let rel = rels
+                        .iter()
+                        .find(|r| r.id == rid)
+                        .ok_or_else(|| error(&rid))?;
+                    tabs.push(Tab {
+                        id: reader::number(BOOK, e, "sheetId")?.unwrap_or(0),
+                        name: reader::attr(BOOK, e, "name")?.unwrap_or_default(),
+                        rid,
+                        path: resolve_rel_target(BOOK, &rel.target)?,
+                        xml: String::new(),
+                    });
+                } else {
+                    tabs.last_mut().unwrap().xml = book[n.span].into()
+                }
+            }
+            Ok(())
+        })?;
+        Ok(tabs)
+    }
+
+    #[allow(dead_code)] // Structural arm of the sequential batch dispatcher.
+    pub(crate) fn apply(&mut self, edit: &XlsxEdit, i: usize, opts: EditOptions) -> Result {
+        let force = opts.force_unprotect;
+        match edit {
+            XlsxEdit::Rows(e) | XlsxEdit::Columns(e) => {
+                apply_axis_edit(self, e, matches!(edit, XlsxEdit::Rows(_)), force)
+            }
+            XlsxEdit::Merge(e) => apply_merge_edit(self, e, i, force),
+            XlsxEdit::Freeze(e) => apply_pane_edit(self, e),
+            XlsxEdit::Sheet(e) => apply_sheet_edit(self, e, force),
+            XlsxEdit::Name(e) => apply_name_edit(self, e),
+            XlsxEdit::MoveRange {
+                src_sheet_id,
+                src_range,
+                dst_sheet_id,
+                dst_origin,
+            } => apply_move_range(
+                self,
+                *src_sheet_id,
+                *src_range,
+                *dst_sheet_id,
+                *dst_origin,
+                force,
+            ),
+            _ => Err(unsupported()),
+        }
+    }
+}
+
+fn intersects(a: CellRange, b: CellRange) -> bool {
+    a.start.row <= b.end.row
+        && a.end.row >= b.start.row
+        && a.start.col <= b.end.col
+        && a.end.col >= b.start.col
+}
+fn check_arrays(t: &Tab, d: &ParsedSheet, r: CellRange, insert: bool) -> Result {
+    for c in &d.cells {
+        if let Some(
+            FormulaKind::ArrayCse { ref_range: Some(a) }
+            | FormulaKind::DynamicArray {
+                ref_range: Some(a), ..
+            },
+        ) = c.formula_kind
+        {
+            if intersects(a, r)
+                && (if insert {
+                    !contains(r, a.start)
+                } else {
+                    !contains(r, a.start) || !contains(r, a.end)
+                })
+            {
+                return Err(XlsxError::ArrayFormulaOverlap {
+                    sheet: t.name.clone(),
+                    coord: CellCoord {
+                        row: a.start.row.max(r.start.row),
+                        col: a.start.col.max(r.start.col),
+                    }
+                    .to_a1(),
+                    range: range_text(a),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_locks(w: &WorkingParts, t: &Tab, d: &ParsedSheet, area: CellRange, force: bool) -> Result {
+    if !force && d.protection.protected {
+        let styles = if w.has(reader::STYLES) {
+            crate::styles::parse_styles(reader::STYLES, &w.xml(reader::STYLES)?)?
+        } else {
+            Default::default()
+        };
+        let mut seen = 0;
+        for cell in d.cells.iter().filter(|c| contains(area, c.coord)) {
+            if styles.locked(cell.s) || styles.hidden(cell.s) && cell.formula.is_some() {
+                return Err(XlsxError::ProtectedSheet {
+                    sheet: t.name.clone(),
+                    coord: Some(cell.coord.to_a1()),
+                });
+            }
+            seen += 1;
+        }
+        if seen < area.cell_count() && styles.locked(None) {
+            return Err(XlsxError::ProtectedSheet {
+                sheet: t.name.clone(),
+                coord: Some(area.start.to_a1()),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn unlock(x: &str, d: &ParsedSheet, t: &Tab, force: bool, restricted: bool) -> Result<String> {
+    if force {
+        if let Some(span) = &d.protection_span {
+            return Ok(splice(x, vec![(span.clone(), String::new())]));
+        }
+    } else if restricted && d.protection.protected {
+        return Err(XlsxError::ProtectedSheet {
+            sheet: t.name.clone(),
+            coord: None,
+        });
+    }
+    Ok(x.into())
+}
+
+// Materialize implicit positions and shared followers before changing the grid.
+fn explicit(
+    x: &str,
+    d: &ParsedSheet,
+    positions: bool,
+    expand: impl Fn(&reader::RawCell) -> bool,
+) -> String {
+    let groups: BTreeSet<_> = d
+        .cells
+        .iter()
+        .filter_map(|c| match c.formula_kind {
+            Some(FormulaKind::SharedMaster { si, .. } | FormulaKind::SharedFollower { si })
+                if expand(c) =>
+            {
+                Some(si)
+            }
+            _ => None,
+        })
+        .collect();
+    let mut changes = vec![];
+    for (row, span) in &d.rows {
+        let tag = &x[span.start..span.start + x[span.clone()].find('>').unwrap() + 1];
+        if positions && attr(tag, "r").is_none() {
+            changes.push((span.start..span.start + tag.len(), set(tag, "r", row)))
+        }
+    }
+    for c in &d.cells {
+        let tag = &x[c.span.start..c.tag_end];
+        if positions && attr(tag, "r").is_none() {
+            changes.push((c.span.start..c.tag_end, set(tag, "r", c.coord)))
+        }
+        if matches!(
+            c.formula_kind,
+            Some(FormulaKind::SharedMaster { si,.. } | FormulaKind::SharedFollower { si }) if groups.contains(&si)
+        ) {
+            let span = c.f_span.clone().unwrap();
+            let p = prefix(&x[span.clone()]);
+            let f = xml_escape_text(c.formula.as_deref().unwrap());
+            changes.push((span, format!("<{p}f>{f}</{p}f>")))
+        }
+    }
+    splice(x, changes)
+}
+
+pub(crate) fn apply_axis_edit(
+    w: &mut WorkingParts,
+    e: &AxisEdit,
+    row: bool,
+    force: bool,
+) -> Result {
+    use AxisEdit::*;
+    let (id, lo, hi) = match *e {
+        Insert {
+            sheet_id,
+            at,
+            count,
+        }
+        | Delete {
+            sheet_id,
+            at,
+            count,
+        } => (sheet_id, at, at.saturating_add(count).saturating_sub(1)),
+        Resize {
+            sheet_id,
+            start,
+            end,
+            ..
+        }
+        | SetHidden {
+            sheet_id,
+            start,
+            end,
+            ..
+        }
+        | SetOutline {
+            sheet_id,
+            start,
+            end,
+            ..
+        } => (sheet_id, start, end),
+        SetCollapsed {
+            sheet_id, index, ..
+        } => (sheet_id, index, index),
+    };
+    let limit = if row {
+        CellCoord::MAX_ROW
+    } else {
+        CellCoord::MAX_COL
+    };
+    if lo == 0 || hi < lo || hi > limit {
+        return Err(XlsxError::InvalidAddress(format!("{lo}:{hi}")));
+    }
+    let tabs = w.tabs()?;
+    let t = &tabs[index(&tabs, id)?];
+    let x = w.xml(&t.path)?;
+    let d = t.parse(&x)?;
+    let p = d.protection;
+    let restricted = match (e, row) {
+        (Insert { .. }, true) => p.insert_rows,
+        (Insert { .. }, false) => p.insert_columns,
+        (Delete { .. }, true) => p.delete_rows,
+        (Delete { .. }, false) => p.delete_columns,
+        (_, true) => p.format_rows,
+        (_, false) => p.format_columns,
+    };
+    let mut x = unlock(&x, &d, t, force, restricted)?;
+    let mut attrs = vec![];
+    match *e {
+        Insert { count, .. } | Delete { count, .. } => {
+            let insert = matches!(e, Insert { .. });
+            let target_sheet = t.name.clone();
+            let k = if insert {
+                AxisInsert {
+                    target_sheet,
+                    is_row: row,
+                    index: lo,
+                    count,
+                }
+            } else {
+                AxisDelete {
+                    target_sheet,
+                    is_row: row,
+                    index: lo,
+                    count,
+                }
+            };
+            let point = |a, b| {
+                if row {
+                    CellCoord { row: a, col: b }
+                } else {
+                    CellCoord { row: b, col: a }
+                }
+            };
+            let last = if row {
+                CellCoord::MAX_COL
+            } else {
+                CellCoord::MAX_ROW
+            };
+            let affected = CellRange::new(point(lo, 1), point(if insert { lo } else { hi }, last));
+            if insert {
+                for c in d
+                    .cells
+                    .iter()
+                    .map(|c| c.coord)
+                    .chain(d.view.merges.iter().map(|m| m.end))
+                {
+                    if transform_range(CellRange::single(c), &k, &t.name).is_none() {
+                        return Err(XlsxError::InvalidAddress(c.to_a1()));
+                    }
+                }
+            }
+            check_arrays(t, &d, affected, insert)?;
+            w.put(&t.path, x);
+            return shift_parts(w, &tabs, &k);
+        }
+        Resize { size, .. } => {
+            if size < 0. || !size.is_finite() {
+                return Err(error("invalid axis size"));
+            }
+            if row {
+                x = explicit(&x, &t.parse(&x)?, true, |_| false);
+                w.put(&t.path, resize_rows(&x, lo, hi, Some(size))?);
+                return Ok(());
+            }
+            attrs.push(("width", Some(size.to_string())));
+            attrs.push(("customWidth", Some("1".into())));
+        }
+        SetHidden { hidden, .. } => attrs.push(("hidden", hidden.then(|| "1".into()))),
+        SetOutline { level, .. } => attrs.push((
+            "outlineLevel",
+            (level > 0).then(|| level.min(7).to_string()),
+        )),
+        SetCollapsed { collapsed, .. } => attrs.push(("collapsed", collapsed.then(|| "1".into()))),
+    }
+    let edit = |tag: &str| {
+        attrs.iter().fold(tag.to_owned(), |v, (key, value)| {
+            attribute(&v, key, value.as_deref())
+        })
+    };
+    if row {
+        x = explicit(&x, &t.parse(&x)?, true, |_| false);
+        x = edit_rows(&x, lo, hi, attrs[0].1.is_some(), edit)?;
+    } else {
+        let ns = elements(&x)?;
+        let p = prefix(ns[0].open(&x));
+        let mut cols = BTreeMap::new();
+        for n in ns.iter().filter(|n| n.name == "col") {
+            let tag = n.open(&x);
+            let mut style = attribute(&attribute(tag, "min", None), "max", None);
+            if !style.ends_with("/>") {
+                style.replace_range(style.len() - 1.., "/>")
+            }
+            for i in number(tag, "min").unwrap_or(1)
+                ..=number(tag, "max").unwrap_or(0).min(CellCoord::MAX_COL)
+            {
+                cols.insert(i, style.clone());
+            }
+        }
+        let empty = format!("<{p}col/>");
+        for i in lo..=hi {
+            let updated = edit(cols.get(&i).unwrap_or(&empty));
+            if updated != empty {
+                cols.insert(i, updated);
+            } else {
+                cols.remove(&i);
+            }
+        }
+        let mut body = String::new();
+        let mut it = cols.into_iter().peekable();
+        while let Some((a, tag)) = it.next() {
+            let mut b = a;
+            while it.next_if(|(i, s)| *i == b + 1 && *s == tag).is_some() {
+                b += 1
+            }
+            body += &set(&set(&tag, "min", a), "max", b);
+        }
+        let tag = find(&ns, "cols").map_or(format!("<{p}cols>"), |n| n.open(&x).into());
+        x = insert_worksheet_child_ordered(&x, "cols", &wrap(&tag, &body))?;
+    }
+    w.put(&t.path, x);
+    Ok(())
+}
+
+/// Rows have explicit positions here. Resetting the height never materializes blanks.
+pub(crate) fn resize_rows(x: &str, lo: u32, hi: u32, size: Option<f64>) -> Result<String> {
+    edit_rows(x, lo, hi, size.is_some(), |tag| {
+        let tag = attribute(tag, "ht", size.map(|s| s.to_string()).as_deref());
+        attribute(&tag, "customHeight", size.map(|_| "1"))
+    })
+}
+fn edit_rows(
+    x: &str,
+    lo: u32,
+    hi: u32,
+    create: bool,
+    edit: impl Fn(&str) -> String,
+) -> Result<String> {
+    let ns = elements(x)?;
+    let mut changes = vec![];
+    let mut missing = BTreeMap::new();
+    let rows: BTreeMap<_, _> = ns
+        .iter()
+        .filter(|n| n.name == "row")
+        .filter_map(|n| Some((number(n.open(x), "r")?, n)))
+        .collect();
+    for i in lo..=hi {
+        if let Some(n) = rows.get(&i) {
+            changes.push((n.start..n.body, edit(n.open(x))))
+        } else if create {
+            missing.insert(
+                i,
+                edit(&format!("<{}row r=\"{i}\"/>", prefix(ns[0].open(x)))),
+            );
+        }
+    }
+    add_rows(&splice(x, changes), missing)
+}
+
+fn add_rows(x: &str, rows: BTreeMap<u32, String>) -> Result<String> {
+    if rows.is_empty() {
+        return Ok(x.into());
+    }
+    let ns = elements(x)?;
+    let data = find(&ns, "sheetData").ok_or_else(|| error("missing sheetData"))?;
+    if data.open(x).ends_with("/>") {
+        return insert_worksheet_child_ordered(
+            x,
+            "sheetData",
+            &wrap(data.open(x), &rows.into_values().collect::<String>()),
+        );
+    }
+    let mut changes = vec![];
+    let mut existing = data.children(&ns, "row").peekable();
+    for (r, s) in rows {
+        while existing
+            .next_if(|n| number(n.open(x), "r") < Some(r))
+            .is_some()
+        {}
+        let pos = existing.peek().map_or(data.close, |n| n.start);
+        changes.push((pos..pos, s));
+    }
+    Ok(splice(x, changes))
+}
+
+fn merges(x: &str, ranges: &[CellRange]) -> Result<String> {
+    let ns = elements(x)?;
+    let p = prefix(ns[0].open(x));
+    let mut body = String::new();
+    if !ranges.is_empty() {
+        let tag = find(&ns, "mergeCells").map_or(format!("<{p}mergeCells>"), |n| n.open(x).into());
+        let existing: BTreeMap<_, _> = ns
+            .iter()
+            .filter(|n| n.name == "mergeCell")
+            .filter_map(|n| Some((attr(n.open(x), "ref")?, &x[n.start..n.end])))
+            .collect();
+        for &r in ranges {
+            let key = range_text(r);
+            if let Some(s) = existing.get(key.as_str()) {
+                body += s
+            } else {
+                body += &format!("<{p}mergeCell ref=\"{key}\"/>")
+            }
+        }
+        body = wrap(&set(&tag, "count", ranges.len()), &body);
+    }
+    insert_worksheet_child_ordered(x, "mergeCells", &body)
+}
+
+pub(crate) fn apply_merge_edit(
+    w: &mut WorkingParts,
+    e: &MergeEdit,
+    i: usize,
+    force: bool,
+) -> Result {
+    let (id, r) = match *e {
+        MergeEdit::Merge {
+            sheet_id, range, ..
+        }
+        | MergeEdit::Unmerge { sheet_id, range } => (sheet_id, range),
+    };
+    if !r.is_valid() {
+        return Err(XlsxError::InvalidAddress(range_text(r)));
+    }
+    let tabs = w.tabs()?;
+    let t = &tabs[index(&tabs, id)?];
+    let x = w.xml(&t.path)?;
+    let d = t.parse(&x)?;
+    let mut x = unlock(&x, &d, t, force, d.protection.format_cells)?;
+    let mut ranges = d.view.merges.clone();
+    if let MergeEdit::Merge {
+        allow_data_loss, ..
+    } = e
+    {
+        if r.is_single() || ranges.iter().any(|&m| intersects(m, r)) {
+            return Err(error(format!("invalid merge {}", range_text(r))));
+        }
+        check_arrays(t, &d, r, false)?;
+        check_locks(w, t, &d, r, force)?;
+        let losing_coords: Vec<_> = d
+            .cells
+            .iter()
+            .filter(|c| {
+                contains(r, c.coord)
+                    && c.coord != r.start
+                    && (c.formula.is_some() || c.v.is_some() || c.inline.is_some())
+            })
+            .map(|c| c.coord)
+            .collect();
+        if !allow_data_loss && !losing_coords.is_empty() {
+            return Err(XlsxError::MergeDataLoss {
+                index: i,
+                sheet: t.name.clone(),
+                range: range_text(r),
+                losing_coords,
+            });
+        }
+        x = explicit(&x, &t.parse(&x)?, false, |c| contains(r, c.coord));
+        let mut changes = vec![];
+        for c in t.parse(&x)?.cells {
+            if contains(r, c.coord) && c.coord != r.start {
+                let mut tag = x[c.span.start..c.tag_end].to_string();
+                for key in ["t", "cm", "vm"] {
+                    tag = attribute(&tag, key, None)
+                }
+                changes.push((c.span.start..c.tag_end, tag));
+                for span in [c.f_span, c.v_span, c.is_span].into_iter().flatten() {
+                    changes.push((span, String::new()))
+                }
+            }
+        }
+        x = splice(&x, changes);
+        ranges.push(r);
+    } else {
+        ranges.retain(|&m| !intersects(m, r))
+    }
+    w.put(&t.path, merges(&x, &ranges)?);
+    Ok(())
+}
+
+pub(crate) fn apply_pane_edit(w: &mut WorkingParts, e: &PaneEdit) -> Result {
+    let PaneEdit::Freeze {
+        sheet_id,
+        rows,
+        cols,
+    } = *e;
+    let tabs = w.tabs()?;
+    let t = &tabs[index(&tabs, sheet_id)?];
+    let x = w.xml(&t.path)?;
+    let ns = elements(&x)?;
+    let p = prefix(ns[0].open(&x));
+    let mut body = String::new();
+    let c = CellCoord::new(rows.saturating_add(1), cols.saturating_add(1))
+        .ok_or_else(|| error("pane outside grid"))?;
+    let mut pane = String::new();
+    if rows + cols > 0 {
+        let active = match (rows, cols) {
+            (0, _) => "topRight",
+            (_, 0) => "bottomLeft",
+            _ => "bottomRight",
+        };
+        let mut tag =
+            format!("<{p}pane topLeftCell=\"{c}\" activePane=\"{active}\" state=\"frozen\"/>");
+        if cols > 0 {
+            tag = set(&tag, "xSplit", cols)
+        }
+        if rows > 0 {
+            tag = set(&tag, "ySplit", rows)
+        }
+        body += &tag;
+        if rows > 0 && cols > 0 {
+            body += &format!("<{p}selection pane=\"topRight\"/><{p}selection pane=\"bottomLeft\"/>")
+        }
+        pane = format!(" pane=\"{active}\"");
+    }
+    body += &format!("<{p}selection{pane} activeCell=\"{c}\" sqref=\"{c}\"/>");
+    let view = if let Some(n) = find(&ns, "sheetView") {
+        let drops = ns
+            .iter()
+            .filter(|v| {
+                v.start >= n.body
+                    && v.end <= n.close
+                    && v.depth == n.depth + 1
+                    && matches!(v.name.as_str(), "pane" | "selection")
+            })
+            .map(|v| (v.start - n.body..v.end - n.body, String::new()))
+            .collect();
+        body += &splice(&x[n.body..n.close], drops);
+        wrap(n.open(&x), &body)
+    } else {
+        format!("<{p}sheetView workbookViewId=\"0\">{body}</{p}sheetView>")
+    };
+    let updated = if find(&ns, "sheetViews").is_some() {
+        upsert(&x, "sheetViews", "sheetView", &view, "sheetView extLst")?
+    } else {
+        insert_worksheet_child_ordered(
+            &x,
+            "sheetViews",
+            &format!("<{p}sheetViews>{view}</{p}sheetViews>"),
+        )?
+    };
+    w.put(&t.path, updated);
+    Ok(())
+}
+
+// Traverse only worksheet-owned objects. Media and other shared targets keep their links.
+fn graph(w: &WorkingParts, path: &str, seen: &mut BTreeSet<String>) -> Result {
+    if seen.insert(path.into()) {
+        for r in w.rels(path)? {
+            if matches!(
+                r.rel_type.rsplit('/').next(),
+                Some(
+                    "drawing"
+                        | "chart"
+                        | "table"
+                        | "comments"
+                        | "threadedComment"
+                        | "vmlDrawing"
+                        | "chartStyle"
+                        | "chartColorStyle"
+                )
+            ) {
+                graph(w, &resolve_rel_target(path, &r.target)?, seen)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn shift_parts(w: &mut WorkingParts, tabs: &[Tab], k: &TransformKind) -> Result {
+    let all = names(tabs);
+    let mut seen = BTreeSet::new();
+    let mut parts = vec![(BOOK.into(), String::new())];
+    for t in tabs {
+        let mut paths = BTreeSet::new();
+        graph(w, &t.path, &mut paths)?;
+        for path in paths {
+            if seen.insert(path.clone()) {
+                parts.push((path, t.name.clone()))
+            }
+        }
+    }
+    for (path, sheet) in parts {
+        let x = w.xml(&path)?;
+        let mut y = x.clone();
+        if matches!(k, AxisInsert { .. } | AxisDelete { .. } | MoveRange { .. })
+            && x.contains("sheetData")
+        {
+            let d = reader::parse_sheet(&path, &x, &sheet, &Default::default())?;
+            let target = match k {
+                AxisInsert { target_sheet, .. } | AxisDelete { target_sheet, .. } => {
+                    target_sheet == &sheet
+                }
+                MoveRange {
+                    src_sheet,
+                    dst_sheet,
+                    ..
+                } => src_sheet == &sheet || dst_sheet == &sheet,
+                _ => false,
+            };
+            y = explicit(&x, &d, target, |c| {
+                let f = c.formula.as_deref().unwrap_or_default();
+                (target
+                    && (matches!(k, MoveRange { .. })
+                        || transform_range(CellRange::single(c.coord), k, &sheet)
+                            != Some(CellRange::single(c.coord))))
+                    || transform_formula(f, &sheet, &all, k) != f
+            });
+        }
+        y = rewrite(&y, &sheet, &all, k, &BTreeMap::new())?;
+        if y.is_empty() && !x.is_empty() {
+            let t = tabs
+                .iter()
+                .find(|t| t.name == sheet)
+                .ok_or_else(|| error(&path))?;
+            let rel = w
+                .rels(&t.path)?
+                .into_iter()
+                .find(|r| resolve_rel_target(&t.path, &r.target).is_ok_and(|p| p == path))
+                .ok_or_else(|| error(&path))?;
+            let xml = w.xml(&t.path)?;
+            let nodes = elements(&xml)?;
+            if let Some(parent) = find(&nodes, "tableParts") {
+                let items: Vec<_> = parent.children(&nodes, "tablePart").collect();
+                let mut changes = vec![];
+                for n in &items {
+                    if attr(n.open(&xml), "r:id") == Some(&rel.id) {
+                        changes.push((n.start..n.end, String::new()))
+                    }
+                }
+                if items.len() == changes.len() {
+                    changes = vec![(parent.start..parent.end, String::new())]
+                } else {
+                    changes.push((
+                        parent.start..parent.body,
+                        set(parent.open(&xml), "count", items.len() - changes.len()),
+                    ))
+                }
+                w.put(&t.path, splice(&xml, changes));
+            }
+            remove_tree(w, &t.path, &path, &rel.id)?;
+        } else if y != x {
+            w.put(&path, y)
+        }
+    }
+    Ok(())
+}
+
+fn local<'a>(n: &'a Element, x: &'a str) -> &'a str {
+    if n.name == "?" {
+        let tag = n.open(x);
+        let p = prefix(tag);
+        if matches!(
+            p,
+            "x:" | "v:" | "xm:" | "x14:" | "xdr:" | "c:" | "x15:" | ""
+        ) {
+            return tag[1 + p.len()..]
+                .split([' ', '\t', '\n', '\r', '/', '>'])
+                .next()
+                .unwrap();
+        }
+    }
+    &n.name
+}
+
+fn rewrite(
+    x: &str,
+    sheet: &str,
+    all: &[String],
+    k: &TransformKind,
+    tables: &BTreeMap<String, String>,
+) -> Result<String> {
+    let ns = elements(x)?;
+    let axis = match k {
+        AxisInsert {
+            target_sheet,
+            is_row,
+            index,
+            count,
+        }
+        | AxisDelete {
+            target_sheet,
+            is_row,
+            index,
+            count,
+        } if same(sheet, target_sheet) => {
+            Some((*is_row, *index, *count, matches!(k, AxisInsert { .. })))
+        }
+        _ => None,
+    };
+    let mut changes = vec![];
+    let mut skip = 0;
+    let mut cell = None;
+    let mut filter = 0;
+    let mut table = 0;
+    let mut table_col = 0;
+    let mut row_break = false;
+    let mut collapsed = None;
+    let mut selected = false;
+    let mut anchor = "";
+    let mut from = true;
+    let mut movement = 0i64;
+    let mut cache = false;
+    let mut internal = k.clone();
+    if let MoveRange {
+        same_sheet_internal_shift,
+        ..
+    } = &mut internal
+    {
+        *same_sheet_internal_shift = true
+    }
+    for n in &ns {
+        if n.start < skip {
+            continue;
+        }
+        let name = local(n, x);
+        let open = n.open(x);
+        let mut tag = open.to_string();
+        let text = &x[n.body..n.close];
+        let mut drop = false;
+        if name == "c" {
+            cell = attr(open, "r").and_then(CellCoord::from_a1)
+        }
+        let origin = number(open, "localSheetId")
+            .and_then(|i| all.get(i as usize))
+            .map_or(sheet, String::as_str);
+        let inside = matches!(k,MoveRange{src_sheet,src_range,..} if sheet==src_sheet&&cell.is_some_and(|c|contains(*src_range,c))&&name=="f"&&n.name=="f");
+        let formula = |s: &str| {
+            formula_with_tables(s, origin, all, if inside { &internal } else { k }, tables)
+        };
+        match name {
+            "f"
+            | "formula"
+            | "formula1"
+            | "formula2"
+            | "definedName"
+            | "calculatedColumnFormula"
+            | "totalsRowFormula"
+                if !text.is_empty() && !text.contains('<') =>
+            {
+                let old = decode(text);
+                let new = formula(&old);
+                cache = new != old && n.name == "?";
+                if new != old {
+                    changes.push((n.body..n.close, xml_escape_text(&new).into_owned()))
+                }
+                if inside {
+                    if let Some(r) = attr(open, "ref")
+                        .and_then(CellRange::parse)
+                        .and_then(|r| transform_range(r, k, sheet))
+                    {
+                        tag = set(open, "ref", range_text(r))
+                    }
+                }
+            }
+            "numCache" | "strCache" | "multiLvlStrCache" if cache => {
+                drop = true;
+                cache = false
+            }
+            "hyperlink" => {
+                if let Some(loc) = attr(open, "location") {
+                    let old = decode(loc);
+                    let new = formula(&old);
+                    if old != new {
+                        tag = set(open, "location", new)
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some((row, i, count, insert)) = axis {
+            let span = |a, b| bounds(a, b, i, count, insert);
+            let one = |a| span(a, a).map(|v| v.0);
+            let zero = |a: u32| one(a.saturating_add(1)).unwrap_or(i) - 1;
+            let sq = |v: &str| transform_sqref(v, k, sheet);
+            let mut keys: &[&str] = &[];
+            match name {
+                "row" if n.name != "?" => {
+                    if !row {
+                        if let Some(raw) = attr(open, "spans") {
+                            let ranges = raw
+                                .split_whitespace()
+                                .filter_map(|s| {
+                                    let (a, b) = s.split_once(':')?;
+                                    let (a, b) = span(a.parse().ok()?, b.parse().ok()?)?;
+                                    Some(format!("{a}:{b}"))
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            tag = attribute(open, "spans", (!ranges.is_empty()).then_some(&ranges));
+                        }
+                    }
+                    if row {
+                        if let Some(r) = number(open, "r").and_then(one) {
+                            tag = set(&tag, "r", r)
+                        } else {
+                            drop = true
+                        }
+                    }
+                }
+                "col" if !row && n.name != "?" => {
+                    if let Some((a, b)) = span(
+                        number(open, "min").unwrap_or(1),
+                        number(open, "max").unwrap_or(1),
+                    )
+                    .filter(|v| v.0 <= CellCoord::MAX_COL)
+                    {
+                        tag = set(&set(open, "min", a), "max", b.min(CellCoord::MAX_COL))
+                    } else {
+                        drop = true
+                    }
+                }
+                "shape" | "sparkline" => {
+                    let marker = if name == "sparkline" {
+                        "sqref"
+                    } else if row {
+                        "Row"
+                    } else {
+                        "Column"
+                    };
+                    drop = ns
+                        .iter()
+                        .skip_while(|m| m.start < n.body)
+                        .take_while(|m| m.end <= n.close)
+                        .any(|m| {
+                            if local(m, x) != marker {
+                                return false;
+                            }
+                            let s = x[m.body..m.close].trim();
+                            if marker == "sqref" {
+                                sq(s).is_empty()
+                            } else {
+                                s.parse::<u32>()
+                                    .is_ok_and(|a| one(a.saturating_add(1)).is_none())
+                            }
+                        });
+                }
+                "table" => {
+                    table = attr(open, "ref")
+                        .and_then(CellRange::parse)
+                        .map_or(1, |r| r.start.col);
+                    table_col = table;
+                    keys = &["ref"];
+                }
+                "tableColumns" if !row => {
+                    let cols: Vec<_> = n.children(&ns, "tableColumn").collect();
+                    let total = cols.len() as u32;
+                    if let Some((lo, hi)) = span(table, table + total.saturating_sub(1)) {
+                        tag = set(open, "count", hi - lo + 1);
+                        if insert && i > table && i < table + total {
+                            let pos = cols[(i - table) as usize].start;
+                            let mut id = cols
+                                .iter()
+                                .filter_map(|v| number(v.open(x), "id"))
+                                .max()
+                                .unwrap_or(0);
+                            let mut items = String::new();
+                            for _ in 0..count {
+                                loop {
+                                    id = id.wrapping_add(1);
+                                    let name = format!("Column{id}");
+                                    if !cols.iter().any(|v| {
+                                        attr(v.open(x), "name").is_some_and(|s| same(s, &name))
+                                    }) {
+                                        items += &format!(
+                                            "<{}tableColumn id=\"{id}\" name=\"{name}\"/>",
+                                            prefix(open)
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                            changes.push((pos..pos, items));
+                        }
+                    }
+                }
+                "tableColumn" if !row => {
+                    drop = one(table_col).is_none();
+                    table_col += 1;
+                }
+                "autoFilter" => {
+                    filter = attr(open, "ref")
+                        .and_then(CellRange::parse)
+                        .map_or(1, |r| r.start.col);
+                    keys = &["ref"];
+                }
+                "filterColumn" if !row => {
+                    let col = filter.saturating_add(number(open, "colId").unwrap_or(0));
+                    if let Some(v) = one(col) {
+                        tag = set(open, "colId", v - one(filter).unwrap_or(i))
+                    } else {
+                        drop = true
+                    }
+                }
+                "c" => keys = &["r"],
+                "f" | "dimension" | "sortState" | "sortCondition" | "mergeCell" | "hyperlink"
+                | "comment" | "ThreadedComment" | "threadedComment" => keys = &["ref"],
+                "conditionalFormatting" | "dataValidation" => keys = &["sqref"],
+                "selection" => {
+                    if let Some(pane) = collapsed {
+                        drop = selected;
+                        selected = true;
+                        tag = attribute(open, "pane", pane);
+                    }
+                    keys = &["activeCell", "sqref"];
+                }
+                "sheetView" | "pane" => {
+                    collapsed = None;
+                    selected = false;
+                    keys = &["topLeftCell"];
+                    let key = if row { "ySplit" } else { "xSplit" };
+                    if let Some(s) = number(open, key) {
+                        let v = zero(s);
+                        tag = attribute(open, key, (v > 0).then(|| v.to_string()).as_deref());
+                        let a = number(&tag, "xSplit").unwrap_or(0);
+                        let b = number(&tag, "ySplit").unwrap_or(0);
+                        if v == 0 {
+                            collapsed = Some(match (a, b) {
+                                (0, 0) => None,
+                                (0, _) => Some("bottomLeft"),
+                                _ => Some("topRight"),
+                            })
+                        }
+                        if a == 0 && b == 0 {
+                            drop = true
+                        } else {
+                            tag = set(
+                                &tag,
+                                "activePane",
+                                match (a, b) {
+                                    (0, _) => "bottomLeft",
+                                    (_, 0) => "topRight",
+                                    _ => "bottomRight",
+                                },
+                            )
+                        }
+                    }
+                }
+                "rowBreaks" | "colBreaks" => row_break = name == "rowBreaks",
+                "brk" if row == row_break => {
+                    if let Some(v) = number(open, "id").and_then(one) {
+                        tag = set(open, "id", v)
+                    } else {
+                        drop = true
+                    }
+                }
+                "twoCellAnchor" | "oneCellAnchor" => {
+                    anchor = attr(open, "editAs").unwrap_or("twoCell")
+                }
+                "from" | "to" => from = name == "from",
+                "Row" | "Column" | "row" | "col" if n.name == "?" => {
+                    if row == matches!(name, "Row" | "row") && anchor != "absolute" {
+                        if let Ok(a) = text.trim().parse() {
+                            let mut v = i64::from(zero(a));
+                            if from {
+                                movement = v - i64::from(a)
+                            } else if anchor == "oneCell" {
+                                v = i64::from(a) + movement
+                            }
+                            changes.push((n.body..n.close, v.to_string()))
+                        }
+                    }
+                }
+                "Anchor" => {
+                    let mut fields: Vec<_> = text.split(',').map(|f| f.trim().to_owned()).collect();
+                    for j in if row { [2, 6] } else { [0, 4] } {
+                        if let Some(v) = fields.get_mut(j) {
+                            if let Ok(a) = v.parse() {
+                                *v = zero(a).to_string()
+                            }
+                        }
+                    }
+                    changes.push((n.body..n.close, fields.join(", ")));
+                }
+                "sqref" => changes.push((n.body..n.close, sq(text))),
+                _ => {}
+            }
+            for key in keys {
+                if let Some(raw) = attr(open, key) {
+                    let mut new = sq(raw);
+                    if new.is_empty()
+                        && matches!(name, "selection" | "sheetView" | "pane" | "dimension")
+                    {
+                        new = "A1".into()
+                    }
+                    if name == "table" && new.is_empty() {
+                        if insert {
+                            return Err(XlsxError::InvalidAddress(raw.into()));
+                        }
+                        return Ok(String::new());
+                    }
+                    if new.is_empty() || name == "mergeCell" && !new.contains(':') {
+                        drop = true
+                    } else if raw != new {
+                        tag = set(&tag, key, new)
+                    }
+                }
+            }
+        }
+        if drop {
+            changes.push((n.start..n.end, String::new()));
+            skip = n.end
+        } else if tag != open {
+            changes.push((n.start..n.body, tag))
+        }
+    }
+    let y = splice(x, changes);
+    if axis.is_none() {
+        return Ok(y);
+    }
+    let nodes = elements(&y)?;
+    let mut changes = vec![];
+    for n in &nodes {
+        let child = match n.name.as_str() {
+            "mergeCells" => "mergeCell",
+            "rowBreaks" | "colBreaks" => "brk",
+            "dataValidations" => "dataValidation",
+            "hyperlinks" => "hyperlink",
+            "cols" => "col",
+            _ => continue,
+        };
+        let count = n.children(&nodes, child).count();
+        if count == 0 {
+            changes.push((n.start..n.end, String::new()))
+        } else if !matches!(child, "hyperlink" | "col") {
+            let mut tag = set(n.open(&y), "count", count);
+            if child == "brk" {
+                tag = set(&tag, "manualBreakCount", count)
+            }
+            changes.push((n.start..n.body, tag))
+        }
+    }
+    Ok(splice(&y, changes))
+}
+
+pub(crate) fn apply_name_edit(w: &mut WorkingParts, e: &NameEdit) -> Result {
+    let x = w.xml(BOOK)?;
+    let ns = elements(&x)?;
+    let p = prefix(ns[0].open(&x));
+    let (name, id) = match e {
+        NameEdit::Set {
+            name,
+            local_sheet_id,
+            ..
+        }
+        | NameEdit::Delete {
+            name,
+            local_sheet_id,
+        } => (name, *local_sheet_id),
+    };
+    if id.is_some_and(|i| i as usize >= ns.iter().filter(|n| n.name == "sheet").count()) {
+        return Err(error("invalid localSheetId"));
+    }
+    let old = ns.iter().find(|n| {
+        n.name == "definedName"
+            && number(n.open(&x), "localSheetId") == id
+            && attr(n.open(&x), "name").is_some_and(|v| same(&decode(v), name))
+    });
+    let mut item = String::new();
+    if let NameEdit::Set {
+        formula, hidden, ..
+    } = e
+    {
+        validate_xml10_str("definedName", name)?;
+        validate_xml10_str(name, formula)?;
+        let mut tag = old.map_or_else(|| format!("<{p}definedName>"), |n| n.open(&x).into());
+        tag = set(&tag, "name", name);
+        if let Some(i) = id {
+            tag = set(&tag, "localSheetId", i)
+        }
+        tag = attribute(&tag, "hidden", hidden.then_some("1"));
+        item = wrap(&tag, &xml_escape_text(formula));
+    }
+    let y = if let Some(n) = old {
+        splice(&x, vec![(n.start..n.end, item)])
+    } else if item.is_empty() {
+        return Ok(());
+    } else if let Some(n) = find(&ns, "definedNames") {
+        let body = format!("{}{item}", &x[n.body..n.close]);
+        splice(&x, vec![(n.start..n.end, wrap(n.open(&x), &body))])
+    } else {
+        upsert(&x,"workbook","definedNames",&format!("<{p}definedNames>{item}</{p}definedNames>"),"sheets functionGroups externalReferences definedNames calcPr oleSize customWorkbookViews pivotCaches smartTagPr smartTagTypes webPublishing fileRecoveryPr webPublishObjects extLst")?
+    };
+    w.put(BOOK, y);
+    Ok(())
+}
+
+fn override_type(w: &mut WorkingParts, path: &str, kind: &str) -> Result {
+    if let Some(bytes) = opc::ensure_content_type_override(w.xml(CT)?.as_bytes(), path, kind)? {
+        w.put(CT, bytes)
+    }
+    Ok(())
+}
+
+fn copy_tree(w: &mut WorkingParts, t: &Tab, new: &Tab) -> Result {
+    let mut paths = BTreeSet::new();
+    graph(w, &t.path, &mut paths)?;
+    let mut mapping = BTreeMap::new();
+    for path in paths {
+        let mut dest = new.path.clone();
+        if path != t.path {
+            let (stem, ext) = path.rsplit_once('.').ok_or_else(|| error(&path))?;
+            dest = (new.id..)
+                .map(|i| format!("{stem}_copy{i}.{ext}"))
+                .find(|s| !w.has(s))
+                .unwrap();
+        }
+        mapping.insert(path, dest);
+    }
+    let ct = w.xml(CT)?;
+    let overrides = elements(&ct)?;
+    let rename = RenameSheet {
+        old_name: t.name.clone(),
+        new_name: new.name.clone(),
+    };
+    let mut used = BTreeSet::new();
+    let mut taken = BTreeSet::new();
+    let mut copies = BTreeMap::new();
+    let mut tables = BTreeMap::new();
+    for path in w
+        .package
+        .entry_names()
+        .iter()
+        .chain(w.parts.keys())
+        .filter(|p| p.contains("/tables/") && p.ends_with(".xml") && w.has(p))
+    {
+        let table = w.xml(path)?;
+        if let Some(n) = find(&elements(&table)?, "table") {
+            let tag = n.open(&table);
+            used.insert(number(tag, "id").unwrap_or(0));
+            let name = decode(attr(tag, "displayName").unwrap_or_default()).to_lowercase();
+            taken.insert(name.clone());
+            if mapping.contains_key(path) {
+                copies.insert(path.clone(), name);
+            }
+        }
+    }
+    let mut ids = BTreeMap::new();
+    for (src, old) in copies {
+        let id = (1..)
+            .find(|i| !taken.contains(&format!("table{i}")) && used.insert(*i))
+            .unwrap();
+        ids.insert(src, id);
+        tables.insert(old, format!("Table{id}"));
+    }
+    for (src, dst) in &mapping {
+        let mut x = rewrite(&w.xml(src)?, &t.name, &[], &rename, &tables)?;
+        if let (Some(n), Some(id)) = (find(&elements(&x)?, "table"), ids.get(src)) {
+            let mut tag = set(n.open(&x), "id", id);
+            for key in ["name", "displayName"] {
+                tag = set(&tag, key, format!("Table{id}"))
+            }
+            x.replace_range(n.start..n.body, &tag);
+        }
+        w.put(dst, x);
+        for n in &overrides {
+            let tag = n.open(&ct);
+            if attr(tag, "PartName").is_some_and(|v| v.trim_start_matches('/') == src) {
+                override_type(w, dst, attr(tag, "ContentType").unwrap_or_default())?;
+            }
+        }
+        let rp = rels_path_for(src);
+        if w.has(&rp) {
+            let links = w.xml(&rp)?;
+            let mut changes = vec![];
+            for n in elements(&links)? {
+                let tag = n.open(&links);
+                if let Some(target) =
+                    attr(tag, "Target").filter(|_| attr(tag, "TargetMode") != Some("External"))
+                {
+                    if let Some(path) = mapping.get(&resolve_rel_target(src, &decode(target))?) {
+                        changes.push((n.start..n.body, set(tag, "Target", format!("/{path}"))))
+                    }
+                }
+            }
+            w.put(&rels_path_for(dst), splice(&links, changes))
+        }
+    }
+    Ok(())
+}
+
+fn remove_tree(w: &mut WorkingParts, owner: &str, path: &str, rid: &str) -> Result {
+    let mut owned = BTreeSet::new();
+    graph(w, path, &mut owned)?;
+    let rp = rels_path_for(owner);
+    if let Some(bytes) = opc::remove_relationship_by_id(w.xml(&rp)?.as_bytes(), rid)? {
+        w.put(&rp, bytes)
+    }
+    // Keep targets referenced by any other owner, including their dependants.
+    let mut keep = BTreeSet::new();
+    for rp in w
+        .package
+        .entry_names()
+        .iter()
+        .chain(w.parts.keys())
+        .filter(|p| p.ends_with(".rels") && w.has(p))
+    {
+        let source = rp.trim_end_matches(".rels").replace("/_rels/", "/");
+        let source = source.trim_start_matches("_rels/");
+        if !owned.contains(source) {
+            for r in w.rels(source)? {
+                let target = resolve_rel_target(source, &r.target)?;
+                if owned.contains(&target) {
+                    graph(w, &target, &mut keep)?
+                }
+            }
+        }
+    }
+    for path in owned.difference(&keep) {
+        if let Some(ct) = opc::remove_content_type_override(w.xml(CT)?.as_bytes(), path)? {
+            w.put(CT, ct)
+        }
+        let rp = rels_path_for(path);
+        if w.has(&rp) {
+            w.remove(&rp);
+        }
+        w.remove(path);
+    }
+    Ok(())
+}
+
+fn tab_color(w: &mut WorkingParts, t: &Tab, color: &Option<StyleColor>) -> Result {
+    let x = w.xml(&t.path)?;
+    let ns = elements(&x)?;
+    let p = prefix(ns[0].open(&x));
+    let item = if let Some(c) = color {
+        let v = match c {
+            StyleColor::Auto => "auto=\"1\"".into(),
+            StyleColor::Rgb(s) => format!("rgb=\"{}\"", xml_escape_attr(s)),
+            StyleColor::Indexed(i) => format!("indexed=\"{i}\""),
+            StyleColor::Theme { theme, tint } => format!(
+                "theme=\"{theme}\"{}",
+                tint.map_or(String::new(), |t| format!(" tint=\"{t}\""))
+            ),
+        };
+        format!("<{p}tabColor {v}/>")
+    } else {
+        String::new()
+    };
+    let y = if find(&ns, "sheetPr").is_some() {
+        upsert(
+            &x,
+            "sheetPr",
+            "tabColor",
+            &item,
+            "tabColor outlinePr pageSetUpPr",
+        )?
+    } else {
+        insert_worksheet_child_ordered(&x, "sheetPr", &format!("<{p}sheetPr>{item}</{p}sheetPr>"))?
+    };
+    w.put(&t.path, y);
+    Ok(())
+}
+
+pub(crate) fn apply_sheet_edit(w: &mut WorkingParts, e: &SheetEdit, force: bool) -> Result {
+    use SheetEdit::*;
+    let old = w.tabs()?;
+    let mut tabs = old.clone();
+    let all = names(&tabs);
+    let book = w.xml(BOOK)?;
+    let ns = elements(&book)?;
+    let p = prefix(ns[0].open(&book));
+    if let Some(n) = find(&ns, "workbookProtection") {
+        if force {
+            w.put(BOOK, splice(&book, vec![(n.start..n.end, String::new())]))
+        } else if matches!(attr(n.open(&book), "lockStructure"), Some("1" | "true")) {
+            return Err(XlsxError::ProtectedWorkbook);
+        }
+    }
+    let mut duplicate = None;
+    match e {
+        Add { name, sheet_id, .. }
+        | Duplicate {
+            new_name: name,
+            sheet_id,
+            ..
+        } => {
+            let id = sheet_id.unwrap_or_else(|| {
+                tabs.iter()
+                    .map(|t| t.id)
+                    .max()
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .unwrap_or_else(|| (1..).find(|i| !tabs.iter().any(|t| t.id == *i)).unwrap())
+            });
+            if id == 0 || tabs.iter().any(|t| t.id == id) {
+                return Err(error("invalid or duplicate sheetId"));
+            }
+            let name = if name.is_empty() {
+                (1..)
+                    .map(|i| format!("Sheet{i}"))
+                    .find(|s| !all.iter().any(|v| same(v, s)))
+                    .unwrap()
+            } else {
+                name.clone()
+            };
+            validate_sheet_name(&name, &all, None)?;
+            let rp = rels_path_for(BOOK);
+            let links = w.xml(&rp)?;
+            let rels = opc::parse_relationships(&rp, links.as_bytes())?;
+            let rid = (1..)
+                .map(|i| format!("rId{i}"))
+                .find(|v| !rels.iter().any(|r| r.id == *v))
+                .unwrap();
+            let path = (1..)
+                .map(|i| format!("xl/worksheets/sheet{i}.xml"))
+                .find(|s| !w.has(s))
+                .unwrap();
+            let xml = format!(
+                "<{p}sheet name=\"{}\" sheetId=\"{id}\" xmlns:r=\"{REL}\" r:id=\"{rid}\"/>",
+                xml_escape_attr(&name)
+            );
+            let tab = Tab {
+                id,
+                name,
+                rid,
+                path,
+                xml,
+            };
+            let pos = match *e {
+                Duplicate {
+                    source_sheet_id, ..
+                } => {
+                    let j = index(&old, source_sheet_id)?;
+                    copy_tree(w, &old[j], &tab)?;
+                    duplicate = Some((j, j + 1));
+                    j + 1
+                }
+                _ => {
+                    w.put(
+                        &tab.path,
+                        format!("<worksheet xmlns=\"{MAIN}\"><sheetData/></worksheet>"),
+                    );
+                    override_type(
+                        w,
+                        &tab.path,
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml",
+                    )?;
+                    if let Add {
+                        after_sheet_id: Some(id),
+                        ..
+                    } = *e
+                    {
+                        index(&old, id)? + 1
+                    } else {
+                        tabs.len()
+                    }
+                }
+            };
+            w.put(
+                &rp,
+                opc::add_relationship(
+                    links.as_bytes(),
+                    &tab.rid,
+                    &format!("{REL}/worksheet"),
+                    &tab.path[3..],
+                )?,
+            );
+            tabs.insert(pos, tab);
+        }
+        _ => {
+            let id = match *e {
+                Rename { sheet_id, .. }
+                | Reorder { sheet_id, .. }
+                | SetTabColor { sheet_id, .. }
+                | SetVisibility { sheet_id, .. }
+                | Delete { sheet_id } => sheet_id,
+                _ => unreachable!(),
+            };
+            let i = index(&tabs, id)?;
+            let t = &old[i];
+            match e {
+                Rename { new_name, .. } => {
+                    validate_sheet_name(new_name, &all, Some(&t.name))?;
+                    shift_parts(
+                        w,
+                        &old,
+                        &RenameSheet {
+                            old_name: t.name.clone(),
+                            new_name: new_name.clone(),
+                        },
+                    )?;
+                    tabs[i].xml = set(&t.xml, "name", new_name);
+                }
+                Delete { .. } => {
+                    tabs.remove(i);
+                    if tabs.iter().any(Tab::visible) {
+                        shift_parts(
+                            w,
+                            &old,
+                            &DeleteSheet {
+                                sheet_name: t.name.clone(),
+                            },
+                        )?;
+                        remove_tree(w, BOOK, &t.path, &t.rid)?;
+                    }
+                }
+                Reorder { to_index, .. } => {
+                    if *to_index >= tabs.len() {
+                        return Err(error("invalid tab index"));
+                    }
+                    let t = tabs.remove(i);
+                    tabs.insert(*to_index, t)
+                }
+                SetVisibility { visibility, .. } => {
+                    tabs[i].xml = attribute(
+                        &t.xml,
+                        "state",
+                        match visibility {
+                            SheetVisibility::Hidden => Some("hidden"),
+                            SheetVisibility::VeryHidden => Some("veryHidden"),
+                            _ => None,
+                        },
+                    )
+                }
+                SetTabColor { color, .. } => return tab_color(w, t, color),
+                _ => unreachable!(),
+            }
+        }
+    }
+    let visible = tabs
+        .iter()
+        .position(Tab::visible)
+        .ok_or_else(|| error("last visible sheet"))?;
+    let remap = |i: usize| index(&tabs, old.get(i)?.id).ok();
+    let x = w.xml(BOOK)?;
+    let ns = elements(&x)?;
+    let mut changes = vec![];
+    let mut next = tabs.iter();
+    let last = ns.iter().rfind(|v| v.name == "sheet").unwrap().start;
+    for n in &ns {
+        let tag = n.open(&x);
+        match n.name.as_str() {
+            "sheet" => {
+                let mut item = next.next().map_or(String::new(), |t| t.xml.clone());
+                if n.start == last {
+                    for t in &mut next {
+                        item += &t.xml
+                    }
+                }
+                changes.push((n.start..n.end, item))
+            }
+            "workbookView" => {
+                let mut v = tag.to_owned();
+                for key in ["activeTab", "firstSheet"] {
+                    let i = number(tag, key).unwrap_or(0) as usize;
+                    v = set(
+                        &v,
+                        key,
+                        remap(i).filter(|&j| tabs[j].visible()).unwrap_or(visible),
+                    );
+                }
+                changes.push((n.start..n.body, v))
+            }
+            "definedName" => {
+                if let Some(i) = number(tag, "localSheetId").map(|i| i as usize) {
+                    let Some(j) = remap(i) else {
+                        changes.push((n.start..n.end, String::new()));
+                        continue;
+                    };
+                    changes.push((n.start..n.body, set(tag, "localSheetId", j)));
+                    if let Some((_, dest)) = duplicate.filter(|(source, _)| *source == i) {
+                        let k = RenameSheet {
+                            old_name: old[i].name.clone(),
+                            new_name: tabs[dest].name.clone(),
+                        };
+                        let f =
+                            transform_formula(&decode(&x[n.body..n.close]), &old[i].name, &all, &k);
+                        changes.push((
+                            n.end..n.end,
+                            wrap(&set(tag, "localSheetId", dest), &xml_escape_text(&f)),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    w.put(BOOK, splice(&x, changes));
+    Ok(())
+}
+
+// Cut from a snapshot. A missing cell in the snapshot also clears its destination.
+pub(crate) fn apply_move_range(
+    w: &mut WorkingParts,
+    src: u32,
+    r: CellRange,
+    dst: u32,
+    to: CellCoord,
+    force: bool,
+) -> Result {
+    let tabs = w.tabs()?;
+    let a = &tabs[index(&tabs, src)?];
+    let b = &tabs[index(&tabs, dst)?];
+    let k = MoveRange {
+        src_sheet: a.name.clone(),
+        src_range: r,
+        dst_sheet: b.name.clone(),
+        dst_origin: to,
+        same_sheet_internal_shift: false,
+    };
+    if !r.is_valid() || !to.is_valid() {
+        return Err(error("invalid move bounds"));
+    }
+    let dest =
+        transform_range(r, &k, &a.name).ok_or_else(|| XlsxError::InvalidAddress(to.to_a1()))?;
+    let mut moved_merges = vec![];
+    if src == dst && dest == r {
+        return Ok(());
+    }
+    for (t, area) in [(a, r), (b, dest)] {
+        let x = w.xml(&t.path)?;
+        let d = t.parse(&x)?;
+        check_arrays(t, &d, area, false)?;
+        check_locks(w, t, &d, area, force)?;
+        for &m in &d.view.merges {
+            if t.id == src && contains(r, m.start) && contains(r, m.end) {
+                if area == r {
+                    moved_merges.push(transform_range(m, &k, &a.name).unwrap())
+                }
+            } else if intersects(m, area) {
+                return Err(error(format!("move intersects merge {}", range_text(m))));
+            }
+        }
+    }
+    shift_parts(w, &tabs, &k)?;
+    let source = w.xml(&a.path)?;
+    let mut cells = BTreeMap::new();
+    for c in a
+        .parse(&source)?
+        .cells
+        .into_iter()
+        .filter(|c| contains(r, c.coord))
+    {
+        let coord = transform_range(CellRange::single(c.coord), &k, &a.name)
+            .unwrap()
+            .start;
+        let mut s = set(&source[c.span.start..c.tag_end], "r", coord);
+        s += &source[c.tag_end..c.span.end];
+        cells.insert(coord, s);
+    }
+    for t in tabs.iter().filter(|t| t.id == src || t.id == dst) {
+        let x = w.xml(&t.path)?;
+        let d = t.parse(&x)?;
+        let ns = elements(&x)?;
+        let p = prefix(ns[0].open(&x));
+        let mut changes = vec![];
+        let mut by_row = BTreeMap::<u32, BTreeMap<u32, usize>>::new();
+        for c in &d.cells {
+            if t.id == src && contains(r, c.coord) || t.id == dst && contains(dest, c.coord) {
+                changes.push((c.span.clone(), String::new()))
+            } else {
+                by_row
+                    .entry(c.coord.row)
+                    .or_default()
+                    .insert(c.coord.col, c.span.start);
+            }
+        }
+        let mut missing = BTreeMap::<u32, String>::new();
+        let mut new_ranges = d.view.merges;
+        if t.id == src {
+            new_ranges.retain(|m| !contains(r, m.start))
+        }
+        if t.id == dst {
+            new_ranges.extend_from_slice(&moved_merges);
+            let rows: BTreeMap<_, _> = ns
+                .iter()
+                .filter(|n| n.name == "row")
+                .filter_map(|n| Some((number(n.open(&x), "r")?, n)))
+                .collect();
+            for (c, s) in &cells {
+                if let Some(n) = rows.get(&c.row).filter(|n| !n.open(&x).ends_with("/>")) {
+                    let pos = by_row
+                        .get(&c.row)
+                        .and_then(|v| v.range(c.col..).next())
+                        .map_or(n.close, |(_, p)| *p);
+                    changes.push((pos..pos, s.clone()))
+                } else {
+                    *missing.entry(c.row).or_default() += s
+                }
+            }
+            missing.retain(|i, s| {
+                if let Some(n) = rows.get(i) {
+                    changes.push((n.start..n.end, wrap(n.open(&x), s)));
+                    false
+                } else {
+                    *s = format!("<{p}row r=\"{i}\">{s}</{p}row>");
+                    true
+                }
+            });
+        }
+        if force {
+            if let Some(span) = d.protection_span {
+                changes.push((span, String::new()))
+            }
+        }
+        let mut y = add_rows(&splice(&x, changes), missing)?;
+        if !moved_merges.is_empty() {
+            y = merges(&y, &new_ranges)?
+        }
+        if let Some(n) = find(&elements(&y)?, "dimension") {
+            let bounds = t
+                .parse(&y)?
+                .cells
+                .iter()
+                .map(|c| CellRange::single(c.coord))
+                .chain(new_ranges)
+                .reduce(|a, b| {
+                    let mut r = CellRange::new(a.start, b.start);
+                    r.end = CellRange::new(a.end, b.end).end;
+                    r
+                });
+            y.replace_range(
+                n.start..n.body,
+                &set(n.open(&y), "ref", bounds.map_or("A1".into(), range_text)),
+            );
+        }
+        w.put(&t.path, y);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use SheetEdit::*;
+    const S: &str = "xl/worksheets/sheet1.xml";
+    const S2: &str = "xl/worksheets/sheet2.xml";
+    fn sheet(body: &str) -> String {
+        format!("<worksheet xmlns=\"{MAIN}\">{body}</worksheet>")
+    }
+    fn range(s: &str) -> CellRange {
+        CellRange::parse(s).unwrap()
+    }
+    fn apply(w: &mut WorkingParts, e: XlsxEdit) {
+        w.apply(&e, 3, EditOptions::default()).unwrap()
+    }
+    fn tab(w: &mut WorkingParts, e: SheetEdit) {
+        apply(w, XlsxEdit::Sheet(e))
+    }
+    fn add(w: &mut WorkingParts) {
+        tab(
+            w,
+            Add {
+                name: "".into(),
+                after_sheet_id: None,
+                sheet_id: Some(7),
+            },
+        );
+        assert_eq!(names(&w.tabs().unwrap()), ["Sheet1", "Sheet2"]);
+    }
+    fn links(w: &mut WorkingParts, src: &str, items: &[(&str, &str)]) {
+        let mut x=String::from("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
+        for (i, (kind, target)) in items.iter().enumerate() {
+            x += &format!(r#"<Relationship Id="rId{i}" Type="{REL}/{kind}" Target="{target}"/>"#)
+        }
+        w.put(&rels_path_for(src), x + "</Relationships>")
+    }
+    fn reopen(w: &WorkingParts) -> XlsxWorkbook {
+        let mut patch = opc::PackagePatch::default();
+        for (p, v) in &w.parts {
+            match v {
+                Some(b) if w.package.has_part(p) => patch.replace(p, b.clone()),
+                Some(b) => patch.add(p, b.clone()),
+                None => patch.remove(p),
+            };
+        }
+        let bytes = w.package.save_patched_to_bytes(&patch).unwrap();
+        reader::load_workbook(OpcPackage::from_bytes(bytes, Default::default()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn insert_updates_all_linked_parts_and_preserves_unknown_siblings() {
+        let pkg = reader::create_blank_package().unwrap();
+        let mut w = WorkingParts::new(&pkg);
+        add(&mut w);
+        w.put(S,sheet(r#"<dimension ref="A1:C5"/><sheetData><row r="4"><c r="B4"><f>SUM($B$2:$B$5)</f></c></row></sheetData>
+        <autoFilter ref="A1:C5"/><conditionalFormatting sqref="B2:B5"><cfRule><formula>B4&gt;0</formula></cfRule></conditionalFormatting>
+        <dataValidations count="1"><dataValidation sqref="B4"><formula1>C4</formula1></dataValidation></dataValidations>
+        <hyperlinks><hyperlink ref="C4" location="Sheet1!A5"/></hyperlinks><rowBreaks><brk id="4"/></rowBreaks>
+        <extLst><ext><z:foo xmlns:z="urn:custom" ref="A4"/><x14:sparkline xmlns:x14="urn:x14" xmlns:xm="urn:xm"><xm:f>Sheet1!A4:A5</xm:f><xm:sqref>B4</xm:sqref></x14:sparkline></ext></extLst>"#));
+        w.put(S2,sheet(r#"<sheetData><row><c><f>Sheet1!C4+A4</f></c></row></sheetData><sheetProtection sheet="1"/>"#));
+        links(
+            &mut w,
+            S,
+            &[
+                ("comments", "../comments1.xml"),
+                ("vmlDrawing", "../drawings/v.vml"),
+                ("drawing", "../drawings/d.xml"),
+            ],
+        );
+        links(&mut w, "xl/drawings/d.xml", &[("chart", "../charts/c.xml")]);
+        w.put("xl/comments1.xml",format!(r#"<comments xmlns="{MAIN}"><commentList><comment ref="C4"/></commentList></comments>"#));
+        w.put("xl/drawings/v.vml",r#"<xml xmlns:x="urn:schemas-microsoft-com:office:excel"><x:Row>3</x:Row><x:Column>2</x:Column><x:Anchor>2,0,3,0,5,0,7,0</x:Anchor></xml>"#);
+        w.put("xl/drawings/d.xml",r#"<xdr:wsDr xmlns:xdr="urn:d"><xdr:twoCellAnchor editAs="oneCell"><xdr:from><xdr:row>2</xdr:row></xdr:from><xdr:to><xdr:row>6</xdr:row></xdr:to></xdr:twoCellAnchor></xdr:wsDr>"#);
+        w.put(
+            "xl/charts/c.xml",
+            r#"<c:numRef xmlns:c="urn:c"><c:f>Sheet1!A2:A5</c:f><c:numCache/></c:numRef>"#,
+        );
+        apply(
+            &mut w,
+            XlsxEdit::Rows(AxisEdit::Insert {
+                sheet_id: 1,
+                at: 4,
+                count: 2,
+            }),
+        );
+        let x = w.xml(S).unwrap();
+        for part in [
+            "SUM($B$2:$B$7)",
+            "A1:C7",
+            "B2:B7",
+            "B6&gt;0",
+            "ref=\"C6\"",
+            "Sheet1!A7",
+            "<formula1>C6",
+            "id=\"6\"",
+            "<xm:sqref>B6",
+            "Sheet1!A6:A7",
+            "urn:custom\" ref=\"A4\"",
+        ] {
+            assert!(x.contains(part), "{part} in {x}")
+        }
+        assert!(w.xml(S2).unwrap().contains("Sheet1!C6+A4"));
+        assert!(w.xml("xl/comments1.xml").unwrap().contains("C6"));
+        assert!(w
+            .xml("xl/drawings/v.vml")
+            .unwrap()
+            .contains("<x:Row>5</x:Row><x:Column>2</x:Column><x:Anchor>2, 0, 5, 0, 5, 0, 9, 0"));
+        assert!(w.xml("xl/drawings/d.xml").unwrap().contains("<xdr:row>6"));
+        let chart = w.xml("xl/charts/c.xml").unwrap();
+        assert!(chart.contains("Sheet1!A2:A7") && !chart.contains("numCache"));
+        assert!(reopen(&w).sheet_protection("Sheet2").unwrap().protected)
+    }
+
+    #[test]
+    fn shared_master_deleted_and_merged_anchor_never_resurrected() {
+        let pkg = reader::create_blank_package().unwrap();
+        let mut w = WorkingParts::new(&pkg);
+        w.put(S,sheet(r#"<sheetData><row r="2"><c r="A2"><f t="shared" si="2" ref="A2:A3">C2+$D$2</f></c><c r="B2"><v>99</v></c></row><row r="3"><c r="A3"><f t="shared" si="2"/></c></row></sheetData><mergeCells count="1"><mergeCell ref="B2:B3"/></mergeCells>"#));
+        apply(
+            &mut w,
+            XlsxEdit::Rows(AxisEdit::Delete {
+                sheet_id: 1,
+                at: 2,
+                count: 1,
+            }),
+        );
+        let x = w.xml(S).unwrap();
+        assert!(!x.contains("99") && !x.contains("mergeCell") && !x.contains("shared"));
+        let wb = reopen(&w);
+        let c = &wb.parsed[S].cells[0];
+        assert_eq!(c.coord.to_a1(), "A2");
+        assert_eq!(c.formula.as_deref(), Some("C2+#REF!"))
+    }
+
+    #[test]
+    fn overflow_array_and_protection_checks_precede_writes() {
+        let pkg = reader::create_blank_package().unwrap();
+        let mut w = WorkingParts::new(&pkg);
+        let insert = XlsxEdit::Columns(AxisEdit::Insert {
+            sheet_id: 1,
+            at: 2,
+            count: 1,
+        });
+        for body in [
+            r#"<sheetData><row><c r="XFD1"><v>1</v></c></row></sheetData>"#,
+            r#"<sheetData/><mergeCells><mergeCell ref="XFC1:XFD1"/></mergeCells>"#,
+            r#"<sheetData><row><c><f t="array" ref="A1:C1">B1:C1</f></c></row></sheetData>"#,
+            r#"<sheetData/><sheetProtection sheet="1"/>"#,
+        ] {
+            w.put(S, sheet(body));
+            let before = w.parts.clone();
+            assert!(w.apply(&insert, 0, Default::default()).is_err());
+            assert_eq!(before, w.parts)
+        }
+        w.apply(
+            &insert,
+            0,
+            EditOptions {
+                force_unprotect: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!w.xml(S).unwrap().contains("sheetProtection"));
+    }
+
+    #[test]
+    fn resize_splits_and_coalesces_columns_and_creates_sparse_rows() {
+        let pkg = reader::create_blank_package().unwrap();
+        let mut w = WorkingParts::new(&pkg);
+        let resize = |start, end, size| {
+            XlsxEdit::Columns(AxisEdit::Resize {
+                sheet_id: 1,
+                start,
+                end,
+                size,
+            })
+        };
+        apply(&mut w, resize(1, 5, 12.));
+        apply(&mut w, resize(2, 3, 15.));
+        let x = w.xml(S).unwrap();
+        assert_eq!(x.matches("<col ").count(), 3);
+        assert!(x.find("<cols>").unwrap() < x.find("<sheetData").unwrap());
+        assert!(x.contains("customWidth=\"1\""));
+        apply(&mut w, resize(2, 3, 12.));
+        assert_eq!(w.xml(S).unwrap().matches("<col ").count(), 1);
+        apply(
+            &mut w,
+            XlsxEdit::Rows(AxisEdit::Resize {
+                sheet_id: 1,
+                start: 8,
+                end: 9,
+                size: 20.,
+            }),
+        );
+        apply(
+            &mut w,
+            XlsxEdit::Rows(AxisEdit::SetOutline {
+                sheet_id: 1,
+                start: 8,
+                end: 8,
+                level: 9,
+            }),
+        );
+        let wb = reopen(&w);
+        assert_eq!(wb.parsed[S].rows.len(), 2);
+        assert_eq!(wb.parsed[S].view.row_outline[&8].0, 7);
+        assert_eq!(wb.parsed[S].view.row_heights[&9], 20.)
+    }
+
+    #[test]
+    fn empty_anchor_still_needs_consent() {
+        let pkg = reader::create_blank_package().unwrap();
+        let mut w = WorkingParts::new(&pkg);
+        w.put(S,sheet(r#"<sheetData><row r="1"><c r="B1" s="1"><v>8</v></c><c r="C1"><f>1+1</f></c></row></sheetData>"#));
+        let r = range("A1:B1");
+        let merge = |allow_data_loss| {
+            XlsxEdit::Merge(MergeEdit::Merge {
+                sheet_id: 1,
+                range: r,
+                allow_data_loss,
+            })
+        };
+        assert!(
+            matches!(w.apply(&merge(false),9,Default::default()),Err(XlsxError::MergeDataLoss{index:9,losing_coords,..}) if losing_coords==[r.end])
+        );
+        apply(&mut w, merge(true));
+        let x = w.xml(S).unwrap();
+        assert!(x.contains("s=\"1\"") && !x.contains("<v>8") && x.contains("<f>1+1"));
+        assert_eq!(reopen(&w).parsed[S].view.merges, [r]);
+        assert!(w.apply(&merge(true), 0, Default::default()).is_err());
+        apply(
+            &mut w,
+            XlsxEdit::Merge(MergeEdit::Unmerge {
+                sheet_id: 1,
+                range: range("B1:C2"),
+            }),
+        );
+        assert!(!w.xml(S).unwrap().contains("mergeCells"))
+    }
+
+    #[test]
+    fn linked_table_columns_and_filter_offsets_follow_grid() {
+        let pkg = reader::create_blank_package().unwrap();
+        let mut w = WorkingParts::new(&pkg);
+        links(&mut w, S, &[("table", "../tables/t.xml")]);
+        let path = "xl/tables/t.xml";
+        w.put(path,format!(r#"<table xmlns="{MAIN}" id="1" displayName="Sales" ref="B1:D6"><autoFilter ref="B1:D6"><filterColumn colId="1"/></autoFilter><tableColumns count="3"><tableColumn id="1" name="A"/><tableColumn id="2" name="B"/><tableColumn id="3" name="C"/></tableColumns></table>"#));
+        w.put(S,sheet(&format!(r#"<sheetData/><tableParts count="1" xmlns:r="{REL}"><tablePart r:id="rId0"/></tableParts>"#)));
+        apply(
+            &mut w,
+            XlsxEdit::Columns(AxisEdit::Insert {
+                sheet_id: 1,
+                at: 3,
+                count: 2,
+            }),
+        );
+        let x = w.xml(path).unwrap();
+        for part in [
+            "B1:F6",
+            "colId=\"3\"",
+            "count=\"5\"",
+            "name=\"Column4\"",
+            "name=\"Column5\"",
+        ] {
+            assert!(x.contains(part), "{part} missing from {x}")
+        }
+        apply(
+            &mut w,
+            XlsxEdit::Columns(AxisEdit::Delete {
+                sheet_id: 1,
+                at: 5,
+                count: 2,
+            }),
+        );
+        let x = w.xml(path).unwrap();
+        assert!(!x.contains("filterColumn"));
+        assert!(x.contains("B1:D6") && x.contains("count=\"3\""));
+        apply(
+            &mut w,
+            XlsxEdit::Columns(AxisEdit::Delete {
+                sheet_id: 1,
+                at: 2,
+                count: 3,
+            }),
+        );
+        assert!(!w.has(path));
+        assert!(!w.xml(S).unwrap().contains("tableParts"));
+        assert!(w.rels(S).unwrap().is_empty());
+        reopen(&w);
+    }
+
+    #[test]
+    fn delete_removes_note_shape_and_sparkline_and_height_reset_stays_sparse() {
+        let x = sheet(
+            r#"<sheetData><row r="3" ht="20" customHeight="1"/></sheetData><extLst><ext><x14:sparkline xmlns:x14="urn:x14" xmlns:xm="urn:xm"><xm:f>A3</xm:f><xm:sqref>B3</xm:sqref></x14:sparkline></ext></extLst>"#,
+        );
+        let y = resize_rows(&x, 1, 5, None).unwrap();
+        assert_eq!(y.matches("<row ").count(), 1);
+        assert!(!y.contains("ht=") && !y.contains("customHeight"));
+        let del = AxisDelete {
+            target_sheet: "S".into(),
+            is_row: true,
+            index: 3,
+            count: 1,
+        };
+        let run = |xml: &str| rewrite(xml, "S", &[], &del, &BTreeMap::new()).unwrap();
+        assert!(!run(&y).contains("sparkline"));
+        let vml = r#"<xml xmlns:v="urn:v" xmlns:x="urn:x"><v:shape><x:Row>2</x:Row></v:shape><v:shape><x:Row>3</x:Row></v:shape></xml>"#;
+        let v = run(vml);
+        assert_eq!(v.matches("<v:shape>").count(), 1);
+        assert!(v.contains("<x:Row>2</x:Row>"));
+    }
+
+    #[test]
+    fn removing_last_split_drops_stale_selection_panes() {
+        let pkg = reader::create_blank_package().unwrap();
+        let mut w = WorkingParts::new(&pkg);
+        apply(
+            &mut w,
+            XlsxEdit::Freeze(PaneEdit::Freeze {
+                sheet_id: 1,
+                rows: 2,
+                cols: 2,
+            }),
+        );
+        let del = AxisEdit::Delete {
+            sheet_id: 1,
+            at: 1,
+            count: 2,
+        };
+        apply(&mut w, XlsxEdit::Columns(del.clone()));
+        let x = w.xml(S).unwrap();
+        assert_eq!(x.matches("<selection ").count(), 1);
+        assert!(x.contains("pane=\"bottomLeft\""));
+        apply(&mut w, XlsxEdit::Rows(del));
+        assert!(!w.xml(S).unwrap().contains("pane"));
+    }
+
+    #[test]
+    fn normalized_panes() {
+        let pkg = reader::create_blank_package().unwrap();
+        let mut w = WorkingParts::new(&pkg);
+        for (rows, cols, corner, pane, n) in [
+            (1, 0, "A2", "bottomLeft", 1),
+            (0, 2, "C1", "topRight", 1),
+            (2, 2, "C3", "bottomRight", 3),
+            (0, 0, "A1", "", 1),
+        ] {
+            apply(
+                &mut w,
+                XlsxEdit::Freeze(PaneEdit::Freeze {
+                    sheet_id: 1,
+                    rows,
+                    cols,
+                }),
+            );
+            let x = w.xml(S).unwrap();
+            assert_eq!(x.matches("<selection").count(), n);
+            if pane.is_empty() {
+                assert!(!x.contains("pane"))
+            } else {
+                assert!(x.contains(&format!("activePane=\"{pane}\"")));
+                assert!(x.contains(&format!("topLeftCell=\"{corner}\"")));
+                let f = reopen(&w).parsed[S].view.freeze.unwrap();
+                assert_eq!((f.rows, f.cols), (rows, cols));
+            }
+        }
+    }
+
+    #[test]
+    fn workbook_names_and_chart_indices_follow_real_tabs() {
+        let pkg = reader::create_blank_package().unwrap();
+        let mut w = WorkingParts::new(&pkg);
+        let book = w
+            .xml(BOOK)
+            .unwrap()
+            .replace(
+                "<sheets>",
+                r#"<sheets><sheet sheetId="9" name="Chart" r:id="rId3"/>"#,
+            )
+            .replace("activeTab=\"0\"", "activeTab=\"1\" firstSheet=\"1\"");
+        w.put(BOOK, book);
+        let rp = rels_path_for(BOOK);
+        w.put(
+            &rp,
+            opc::add_relationship(
+                w.xml(&rp).unwrap().as_bytes(),
+                "rId3",
+                &format!("{REL}/chartsheet"),
+                "chartsheets/a.xml",
+            )
+            .unwrap(),
+        );
+        w.put(
+            "xl/chartsheets/a.xml",
+            format!(r#"<chartsheet xmlns="{MAIN}"/>"#),
+        );
+        let name = |id| {
+            XlsxEdit::Name(NameEdit::Set {
+                name: "Local".into(),
+                formula: "Sheet1!$A$4".into(),
+                local_sheet_id: Some(id),
+                hidden: true,
+            })
+        };
+        apply(&mut w, name(1));
+        tab(
+            &mut w,
+            Reorder {
+                sheet_id: 1,
+                to_index: 0,
+            },
+        );
+        let wb = reopen(&w);
+        assert_eq!(wb.active_tab, 0);
+        assert!(w.xml(BOOK).unwrap().contains("firstSheet=\"0\""));
+        assert_eq!(wb.defined_names[0].local_sheet_id, Some(0));
+        assert!(wb.defined_names[0].hidden);
+        tab(
+            &mut w,
+            Duplicate {
+                source_sheet_id: 1,
+                new_name: "Sales".into(),
+                sheet_id: None,
+            },
+        );
+        let wb = reopen(&w);
+        assert_eq!(wb.defined_names[1].formula, "Sales!$A$4");
+        assert_eq!(wb.defined_names[1].local_sheet_id, Some(1));
+        apply(
+            &mut w,
+            XlsxEdit::Name(NameEdit::Delete {
+                name: "Local".into(),
+                local_sheet_id: Some(0),
+            }),
+        );
+        assert_eq!(reopen(&w).defined_names.len(), 1);
+        tab(&mut w, Delete { sheet_id: 10 });
+        assert!(reopen(&w).defined_names.is_empty())
+    }
+
+    #[test]
+    fn sheet_crud_tracks_hidden_references_and_protection() {
+        let pkg = reader::create_blank_package().unwrap();
+        let mut w = WorkingParts::new(&pkg);
+        let del = |sheet_id| XlsxEdit::Sheet(Delete { sheet_id });
+        assert!(w.apply(&del(1), 0, Default::default()).is_err());
+        add(&mut w);
+        tab(
+            &mut w,
+            SetVisibility {
+                sheet_id: 7,
+                visibility: SheetVisibility::VeryHidden,
+            },
+        );
+        assert!(w.apply(&del(1), 0, Default::default()).is_err());
+        w.put(
+            S2,
+            sheet(r#"<sheetData><row><c><f>Sheet1!A1+[1]Sheet1!A1</f></c></row></sheetData>"#),
+        );
+        tab(
+            &mut w,
+            Rename {
+                sheet_id: 1,
+                new_name: "O'Brien".into(),
+            },
+        );
+        assert!(w.xml(S2).unwrap().contains("'O''Brien'!A1+[1]Sheet1!A1"));
+        tab(
+            &mut w,
+            SetVisibility {
+                sheet_id: 7,
+                visibility: SheetVisibility::Visible,
+            },
+        );
+        tab(
+            &mut w,
+            SetTabColor {
+                sheet_id: 7,
+                color: Some(StyleColor::Rgb("FF0000FF".into())),
+            },
+        );
+        apply(&mut w, del(1));
+        assert!(!w.has(S));
+        assert!(!w.xml(CT).unwrap().contains(S));
+        let wb = reopen(&w);
+        assert_eq!(
+            wb.parsed[S2].cells[0].formula.as_deref(),
+            Some("#REF!+[1]Sheet1!A1")
+        );
+        assert!(wb.parsed[S2].view.tab_color.is_some());
+        w.put(
+            BOOK,
+            w.xml(BOOK).unwrap().replace(
+                "<bookViews>",
+                "<workbookProtection lockStructure=\"1\"/><bookViews>",
+            ),
+        );
+        assert!(matches!(
+            w.apply(&del(7), 0, Default::default()),
+            Err(XlsxError::ProtectedWorkbook)
+        ));
+    }
+
+    #[test]
+    fn duplicate_owns_private_parts_and_media_stays_shared() {
+        let pkg = reader::create_blank_package().unwrap();
+        let mut w = WorkingParts::new(&pkg);
+        links(
+            &mut w,
+            S,
+            &[
+                ("table", "../tables/t.xml"),
+                ("drawing", "../drawings/d.xml"),
+                ("comments", "../comments1.xml"),
+            ],
+        );
+        links(
+            &mut w,
+            "xl/drawings/d.xml",
+            &[("image", "../media/image.png")],
+        );
+        w.put(
+            "xl/tables/t.xml",
+            format!(
+                r#"<table xmlns="{MAIN}" id="1" name="Sales" displayName="Sales" ref="A1:C6"/>"#
+            ),
+        );
+        override_type(
+            &mut w,
+            "xl/tables/t.xml",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml",
+        )
+        .unwrap();
+        w.put("xl/drawings/d.xml", "<drawing/>");
+        w.put("xl/comments1.xml", "<comments/>");
+        w.put("xl/media/image.png", vec![1, 2, 3]);
+        w.put(
+            S,
+            sheet(r#"<sheetData><row><c><f>SUM(Sales[Q1])+"Sales[Q1]"</f></c></row></sheetData>"#),
+        );
+        tab(
+            &mut w,
+            Duplicate {
+                source_sheet_id: 1,
+                new_name: "Copy".into(),
+                sheet_id: Some(2),
+            },
+        );
+        assert!(w
+            .xml(S2)
+            .unwrap()
+            .contains(r#"SUM(Table2[Q1])+"Sales[Q1]""#));
+        let rels = w.rels(S2).unwrap();
+        assert_eq!(rels.len(), 3);
+        let table = resolve_rel_target(S2, &rels[0].target).unwrap();
+        assert_ne!(table, "xl/tables/t.xml");
+        assert!(w.xml(&table).unwrap().contains("displayName=\"Table2\""));
+        assert!(w.xml(CT).unwrap().contains(&table));
+        let drawing = resolve_rel_target(S2, &rels[1].target).unwrap();
+        assert_eq!(w.rels(&drawing).unwrap()[0].target, "../media/image.png");
+        tab(&mut w, Delete { sheet_id: 1 });
+        assert!(w.has("xl/media/image.png") && w.has(&drawing) && w.has(&table));
+        assert!(
+            !w.has("xl/comments1.xml") && !w.has("xl/tables/t.xml") && !w.has(&rels_path_for(S))
+        );
+        assert_eq!(reopen(&w).total_tabs, 1)
+    }
+
+    #[test]
+    fn cut_and_merge_check_locked_cells_before_data_loss() {
+        let pkg = reader::create_blank_package().unwrap();
+        let mut w = WorkingParts::new(&pkg);
+        add(&mut w);
+        w.put(S,sheet(r#"<sheetData><row><c r="B1"><v>1</v></c></row></sheetData><sheetProtection sheet="1" formatCells="0"/>"#));
+        let before = w.parts.clone();
+        for edit in [
+            XlsxEdit::Merge(MergeEdit::Merge {
+                sheet_id: 1,
+                range: range("A1:B1"),
+                allow_data_loss: true,
+            }),
+            XlsxEdit::MoveRange {
+                src_sheet_id: 7,
+                src_range: range("A1"),
+                dst_sheet_id: 1,
+                dst_origin: range("B1").start,
+            },
+            XlsxEdit::MoveRange {
+                src_sheet_id: 1,
+                src_range: range("B1"),
+                dst_sheet_id: 7,
+                dst_origin: range("A1").start,
+            },
+        ] {
+            assert!(matches!(
+                w.apply(&edit, 0, Default::default()),
+                Err(XlsxError::ProtectedSheet { .. })
+            ));
+            assert_eq!(before, w.parts);
+        }
+    }
+
+    #[test]
+    fn overlapping_cut_and_cross_sheet_cut_update_dependents() {
+        let pkg = reader::create_blank_package().unwrap();
+        let mut w = WorkingParts::new(&pkg);
+        add(&mut w);
+        tab(
+            &mut w,
+            SetVisibility {
+                sheet_id: 7,
+                visibility: SheetVisibility::Hidden,
+            },
+        );
+        w.put(S,sheet(r#"<dimension ref="A1:D1"/><sheetData><row r="1"><c r="A1" s="0"><v>10</v></c><c r="B1"><f>$A$1+D1</f></c><c r="C1"><v>22</v></c><c r="D1"><f>A1</f></c></row></sheetData>"#));
+        w.put(
+            S2,
+            sheet(r#"<sheetData><row><c><f>Sheet1!A1:B1</f></c></row></sheetData>"#),
+        );
+        let cut = |s, dst_sheet_id, d: &str| XlsxEdit::MoveRange {
+            src_sheet_id: 1,
+            src_range: range(s),
+            dst_sheet_id,
+            dst_origin: range(d).start,
+        };
+        apply(&mut w, cut("A1:B1", 1, "B1"));
+        let wb = reopen(&w);
+        let cells = &wb.parsed[S].cells;
+        assert_eq!(cells.len(), 3);
+        assert_eq!(cells[0].coord.to_a1(), "B1");
+        assert_eq!(cells[0].s, Some(0));
+        assert_eq!(cells[0].v.as_deref(), Some("10"));
+        assert_eq!(cells[1].formula.as_deref(), Some("$B$1+D1"));
+        assert_eq!(cells[2].formula.as_deref(), Some("B1"));
+        assert_eq!(
+            wb.parsed[S2].cells[0].formula.as_deref(),
+            Some("Sheet1!B1:C1")
+        );
+        apply(&mut w, cut("B1:C1", 7, "A3"));
+        let wb = reopen(&w);
+        assert_eq!(wb.parsed[S].cells[0].formula.as_deref(), Some("Sheet2!A3"));
+        assert_eq!(
+            wb.parsed[S2].cells[2].formula.as_deref(),
+            Some("$A$3+Sheet1!D1")
+        );
+    }
+}
