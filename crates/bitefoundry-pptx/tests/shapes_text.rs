@@ -464,7 +464,8 @@ fn pictures_use_uri_for_svg_and_preserve_shared_media() -> Result<()> {
     assert_eq!(actual, &Some(crop));
     assert!(svg_part_path.is_none());
     assert_eq!(w.read(new)?, svg);
-    assert_eq!(w.read(part_path)?, image);
+    // The replaced image and SVG lost their last reference.
+    assert!(!w.has_part(part_path) && !w.has_part("ppt/media/custom.svg"));
     assert!(w.read_utf8(overlay::CONTENT_TYPES)?.contains("image/gif"));
     Ok(())
 }
