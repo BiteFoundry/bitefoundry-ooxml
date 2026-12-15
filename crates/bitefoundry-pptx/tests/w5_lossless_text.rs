@@ -133,11 +133,11 @@ fn set_text_keeps_every_unedited_byte_of_a_rich_body() -> Result<()> {
     );
     assert_eq!(p.runs[1].field, Some(FieldKind::SlideNum));
     assert_eq!(p.runs[1].text, "7");
-    // Without a14 support the reader sees the fallback run.
-    assert_eq!(
-        (p.runs[2].text.as_str(), &p.runs[2].equation),
-        ("a/b", &None)
-    );
+    // With a14 support enabled in xml_util::parse, the reader parses the OMML equation directly.
+    assert!(matches!(
+        p.runs[2].equation.as_deref(),
+        Some(OmmlNode::Fraction { .. })
+    ));
     let end = p.end_para_rpr.as_deref().unwrap();
     assert_eq!(end.size_100pt, Some(1800));
     assert_eq!(
@@ -282,7 +282,10 @@ fn wrapped_math_parses_and_an_edited_equation_is_rewritten() -> Result<()> {
         all_branches(&xml).paragraphs[0].runs[2].equation,
         body.paragraphs[0].runs[2].equation
     );
-    assert_eq!(text_of(&w).paragraphs[0].runs[2].text, "a/b");
+    assert_eq!(
+        text_of(&w).paragraphs[0].runs[2].equation,
+        body.paragraphs[0].runs[2].equation
+    );
     Ok(())
 }
 

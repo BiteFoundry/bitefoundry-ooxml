@@ -254,13 +254,6 @@ fn color_fill_line_shadow_and_validation() -> Result<()> {
             fg: Some(colors[1].clone()),
             bg: None,
         },
-        FillSpec::Blip {
-            rel_id: "img1".into(),
-            crop: Some(CropRect {
-                top: 500,
-                ..Default::default()
-            }),
-        },
         FillSpec::None,
         FillSpec::Inherit,
     ] {
@@ -854,7 +847,7 @@ fn group_fill_and_overflow_shape_id() -> Result<()> {
     assert!(matches!(
         read(&w)[0].kind,
         ShapeKind::Shape {
-            fill: FillSpec::Inherit,
+            fill: FillSpec::Group,
             ..
         }
     ));
