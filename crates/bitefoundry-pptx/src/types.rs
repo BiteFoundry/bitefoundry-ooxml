@@ -1254,6 +1254,12 @@ pub enum PptxEdit {
         slide_id: u32,
         fill: FillSpec,
     },
+    /// `p:bgRef`: the theme's background style `idx` (1001 and up) drawn in `color`.
+    SetSlideBackgroundRef {
+        slide_id: u32,
+        idx: u32,
+        color: ColorSpec,
+    },
     SetSlideLayout {
         slide_id: u32,
         layout_part: String,

@@ -1946,6 +1946,12 @@ fn add_drawing(
     if let Some(e) = d.effects.filter(|e| **e != EffectSpec::default()) {
         pr += &text::render_effects_xml(e)?;
     }
+    let style = s
+        .style
+        .as_ref()
+        .map(style_xml)
+        .transpose()?
+        .unwrap_or_default();
     let body = d
         .body
         .map(|t| text::render_text_body_with_rels(w, part, "p:txBody", t, None, &w.slide_ids()?))
@@ -1961,8 +1967,36 @@ fn add_drawing(
             s.placeholder.as_ref(),
             &connections,
         );
-        format!("<p:{tag}>{nv}<p:spPr>{pr}</p:spPr>{body}</p:{tag}>")
+        format!("<p:{tag}>{nv}<p:spPr>{pr}</p:spPr>{style}{body}</p:{tag}>")
     })
+}
+
+/// `p:style` with its four theme references, in schema order.
+fn style_xml(s: &ShapeStyleRef) -> Result<String> {
+    let color = |c: &Option<ColorSpec>| -> Result<String> {
+        Ok(c.as_ref()
+            .map(text::render_color_xml)
+            .transpose()?
+            .unwrap_or_default())
+    };
+    let mut out = String::from("<p:style>");
+    for (tag, r) in [
+        ("lnRef", &s.ln_ref),
+        ("fillRef", &s.fill_ref),
+        ("effectRef", &s.effect_ref),
+    ] {
+        out += &format!(r#"<a:{tag} idx="{}">{}</a:{tag}>"#, r.idx, color(&r.color)?);
+    }
+    let font = match s.font_ref.idx {
+        FontCollection::Major => "major",
+        FontCollection::Minor => "minor",
+        FontCollection::None => "none",
+    };
+    out += &format!(
+        r#"<a:fontRef idx="{font}">{}</a:fontRef></p:style>"#,
+        color(&s.font_ref.color)?
+    );
+    Ok(out)
 }
 
 pub fn add_shape(w: &mut WorkingParts<'_>, part: &str, shape: &ShapeNode) -> Result<u32> {

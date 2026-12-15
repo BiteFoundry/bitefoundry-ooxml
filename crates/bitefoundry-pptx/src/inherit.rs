@@ -899,7 +899,8 @@ pub fn set_header_footer(
         let parents: Vec<String> = layout.into_iter().chain(master).collect();
         write_footers(w, &s, &parents, spec, true)?;
     }
-    Ok(())
+    // New slide number placeholders and a new firstSlideNum change the cached numbers.
+    slide_ops::refresh_slide_number_fields(w, main)
 }
 
 fn write_footers(

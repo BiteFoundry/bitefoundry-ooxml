@@ -23,9 +23,16 @@ pub mod xml_util;
 use bitefoundry_opc::{self as opc, OpcError};
 pub use bitefoundry_opc::{OpcConfig, OpcPackage, PackagePatch};
 pub use blank::{blank_presentation_bytes, builtin_themes};
+pub use diff::{
+    CommentChange, CommentDiff, DeckChanges, NotesChange, PropertyChange, ShapeChange, ShapeDiff,
+    SlideChanges, SlideStatus, ValueChange,
+};
 pub use inherit::{Background, Inheritance, SlideInheritance, SlideVisibility};
 pub use overlay::WorkingParts;
+pub use package_transfer::EmbeddedFontData;
+pub use shapes::set_slide_background_ref;
 use std::path::{Path, PathBuf};
+pub use tables::resolve_table_background;
 pub use theme::{ColorMap, Theme};
 pub use types::*;
 use xml_util::{REL_CORE, REL_OFFICE_DOCUMENT, REL_TABLE_STYLES};
@@ -202,8 +209,15 @@ impl PptxDeck {
     pub fn diff_against(&self, target: &PptxDeck) -> Result<DeckDiff> {
         diff::diff_decks(self, target)
     }
+    /// See [diff::compare_decks].
+    pub fn compare_against(&self, target: &PptxDeck) -> Result<DeckChanges> {
+        diff::compare_decks(self, target)
+    }
     pub fn embedded_fonts(&self) -> Result<Vec<EmbeddedFont>> {
         package_transfer::embedded_fonts(self)
+    }
+    pub fn embedded_font_data(&self, face: &EmbeddedFontFace) -> Result<EmbeddedFontData> {
+        package_transfer::embedded_font_data(self, face)
     }
     pub fn table_styles(&self) -> Result<Option<tables::TableStyleSet>> {
         opc::related_part(&self.package, &self.main_part, REL_TABLE_STYLES)?
@@ -287,6 +301,11 @@ impl PptxDeck {
             SetSlideBackground { slide_id, fill } => {
                 shapes::set_slide_background(w, &slide(slide_id)?, fill)?
             }
+            SetSlideBackgroundRef {
+                slide_id,
+                idx,
+                color,
+            } => shapes::set_slide_background_ref(w, &slide(slide_id)?, *idx, color)?,
             SetSlideLayout {
                 slide_id,
                 layout_part,

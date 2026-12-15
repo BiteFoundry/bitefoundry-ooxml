@@ -25,6 +25,25 @@ const CX: &str = NS_CHART_EX;
 const PACKAGE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/package";
 const CHART_EX: &str = "ppt/charts/chartEx";
 const CHART_EX_CT: &str = "application/vnd.ms-office.chartex+xml";
+const REL_CHART_STYLE: &str = "http://schemas.microsoft.com/office/2011/relationships/chartStyle";
+const REL_CHART_COLORS: &str =
+    "http://schemas.microsoft.com/office/2011/relationships/chartColorStyle";
+/// PowerPoint refuses a ChartEx part without its style and color parts as
+/// corrupt; these are the defaults Office writes for a new waterfall.
+const CHART_EX_STYLES: [(&str, &str, &str, &str); 2] = [
+    (
+        "ppt/charts/style",
+        REL_CHART_STYLE,
+        "application/vnd.ms-office.chartstyle+xml",
+        include_str!("chartex_style.xml"),
+    ),
+    (
+        "ppt/charts/colors",
+        REL_CHART_COLORS,
+        "application/vnd.ms-office.chartcolorstyle+xml",
+        r#"<cs:colorStyle xmlns:cs="http://schemas.microsoft.com/office/drawing/2012/chartStyle" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" meth="cycle" id="10"><a:schemeClr val="accent1"/><a:schemeClr val="accent2"/><a:schemeClr val="accent3"/><a:schemeClr val="accent4"/><a:schemeClr val="accent5"/><a:schemeClr val="accent6"/><cs:variation/><cs:variation><a:lumMod val="60000"/></cs:variation><cs:variation><a:lumMod val="80000"/><a:lumOff val="20000"/></cs:variation><cs:variation><a:lumMod val="80000"/></cs:variation><cs:variation><a:lumMod val="60000"/><a:lumOff val="40000"/></cs:variation><cs:variation><a:lumMod val="50000"/></cs:variation><cs:variation><a:lumMod val="70000"/><a:lumOff val="30000"/></cs:variation><cs:variation><a:lumMod val="70000"/></cs:variation><cs:variation><a:lumMod val="50000"/><a:lumOff val="50000"/></cs:variation></cs:colorStyle>"#,
+    ),
+];
 // Child orders from the chart schema. A list used by several families is their
 // union, which keeps each family's own sequence.
 const SPACE_ORDER: &str = "date1904 lang roundedCorners style clrMapOvr pivotSource protection \
@@ -2307,6 +2326,14 @@ pub fn upsert_chart(
         }
         return Ok(id);
     }
+    if ex {
+        for (prefix, kind, content_type, body) in CHART_EX_STYLES {
+            let part = w.next_part_path(prefix, "xml");
+            link(w, &path, kind, &part)?;
+            w.ensure_ct_override(&part, content_type)?;
+            w.stage(&part, body);
+        }
+    }
     let rid = link(w, slide, rel, &path)?;
     let (ns, px) = if ex { (CX, "cx") } else { (C, "c") };
     frame(
@@ -2343,7 +2370,16 @@ pub fn delete_chart(w: &mut WorkingParts<'_>, slide: &str, id: u32) -> Result<()
         w.remove_rel(slide, rid)?;
         if inbound(w, &part)? == 0 {
             let book = related(w, &part, PACKAGE)?;
+            let styles = [REL_CHART_STYLE, REL_CHART_COLORS]
+                .map(|kind| related(w, &part, kind))
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?;
             drop_part(w, &part)?;
+            for s in styles.into_iter().flatten() {
+                if inbound(w, &s)? == 0 {
+                    drop_part(w, &s)?
+                }
+            }
             if let Some(b) = book {
                 if b.to_ascii_lowercase().ends_with(".xlsx") && inbound(w, &b)? == 0 {
                     drop_part(w, &b)?

@@ -63,6 +63,7 @@ pub fn merge_deck(
         .collect::<Result<Vec<_>>>()?;
     let ids = t.register(index, &parts)?;
     t.fix_comments(&parts, &ids)?;
+    slide_ops::refresh_slide_number_fields(&mut t.w, main)?;
     let notes = ids.iter().map(|id| format!("slide {id}")).collect();
     finish(t.w, main, opts, notes)
 }
@@ -711,7 +712,14 @@ impl<'s, 'd> Transfer<'s, 'd> {
 
         let items: Vec<&Element> = list(&root, "sldIdLst", "sldId").collect();
         let mut taken: BTreeSet<u32> = items.iter().filter_map(|n| n.num("id")).collect();
-        let ids: Vec<u32> = slide_rels.iter().map(|_| take(&mut taken, 256)).collect();
+        let ids = slide_rels
+            .iter()
+            .map(|_| {
+                let id = slide_ops::next_slide_id(&taken)?;
+                taken.insert(id);
+                Ok(id)
+            })
+            .collect::<Result<Vec<u32>>>()?;
         if !ids.is_empty() {
             let value: String = ids
                 .iter()
