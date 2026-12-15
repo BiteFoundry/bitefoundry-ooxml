@@ -786,7 +786,7 @@ fn unsupported_charts_and_smartart_stay_discoverable() -> Result<()> {
     ] {
         let path = format!("ppt/charts/chart{id}.xml");
         let rid = w.ensure_rel(SLIDE, kind, &format!("/{path}"), false)?;
-        w.stage(&path,format!(r#"<x:chartSpace xmlns:x="{uri}"><x:chart><x:plotArea><x:radarChart/></x:plotArea></x:chart></x:chartSpace>"#));
+        w.stage(&path,format!(r#"<x:chartSpace xmlns:x="{uri}"><x:chart><x:plotArea><x:surfaceChart/></x:plotArea></x:chart></x:chartSpace>"#));
         let frame = format!(
             r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="{id}"/></p:nvGraphicFramePr><a:graphic><a:graphicData uri="{uri}"><x:chart xmlns:x="{uri}" r:id="{rid}"/></a:graphicData></a:graphic></p:graphicFrame>"#
         );
@@ -825,7 +825,7 @@ fn unsupported_charts_and_smartart_stay_discoverable() -> Result<()> {
     assert!(w.has_part("ppt/diagrams/drawing1.xml"));
     assert!(!w.has_part("ppt/diagrams/drawing2.xml"));
     assert!(!w.has_part("ppt/diagrams/data1.xml"));
-    for (node, raw) in nodes[..2].iter().zip(["radarChart", "chartEx"]) {
+    for (node, raw) in nodes[..2].iter().zip(["surfaceChart", "chartEx"]) {
         assert!(
             matches!(&node.kind,ShapeKind::GraphicFrame(GraphicFrameKind::Chart(c)) if c.kind==ChartKind::Unsupported && c.raw_family.as_deref()==Some(raw))
         );
