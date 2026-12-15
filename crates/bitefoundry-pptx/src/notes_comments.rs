@@ -443,6 +443,18 @@ fn anchor_xml(a: &CommentAnchor, slide: u32) -> String {
         CommentAnchor::Unknown => "<p188:unknownAnchor/>".into(),
     }
 }
+/// One `a:p` per line of a comment, each run starting with `rpr`.
+fn paragraphs(text: &str, xmlns: &str, rpr: &str) -> String {
+    text.replace("\r\n", "\n")
+        .split(['\r', '\n'])
+        .map(|line| {
+            format!(
+                r#"<a:p{xmlns}><a:r>{rpr}<a:t xml:space="preserve">{}</a:t></a:r></a:p>"#,
+                xml_escape_text(line)
+            )
+        })
+        .collect()
+}
 fn modern(
     root: &Element,
     tag: &str,
@@ -461,16 +473,7 @@ fn modern(
     } else {
         ""
     };
-    let paragraphs: String = text
-        .replace("\r\n", "\n")
-        .split(['\r', '\n'])
-        .map(|line| {
-            format!(
-                r#"<a:p><a:r><a:t xml:space="preserve">{}</a:t></a:r></a:p>"#,
-                xml_escape_text(line)
-            )
-        })
-        .collect();
+    let paragraphs = paragraphs(text, "", "");
     let xml = format!(
         r#"<p188:{tag} xmlns:p188="{NS_P188}" xmlns:pc="{PC}" xmlns:ac="{AC}" xmlns:a="{NS_DML}" id="{id}" authorId="{author}" created="{}"{status}>{anchor}<p188:txBody><a:bodyPr/><a:lstStyle/>{paragraphs}</p188:txBody></p188:{tag}>"#,
         now_utc()
@@ -557,11 +560,12 @@ pub fn add_comment(
     w.stage(&path, splice(&xml, vec![append(&xml, &root, value)])?);
     Ok(cid)
 }
+/// `legacy`: whether the edit also applies to legacy comments.
 fn edit_comment(
     w: &mut WorkingParts<'_>,
     slide: &str,
     id: &str,
-    delete: bool,
+    legacy: bool,
     edit: impl FnOnce(&mut WorkingParts<'_>, &str, &str, &Element, &Element) -> Result<Change>,
 ) -> Result<()> {
     for (f, path) in parts(w, slide)? {
@@ -570,7 +574,7 @@ fn edit_comment(
         if let Some(cm) = nodes(&root)
             .find(|n| (n.is(&root.uri, "cm") || n.is(NS_P188, "reply")) && comment_id(n) == id)
         {
-            if f == Legacy && !delete {
+            if f == Legacy && !legacy {
                 return Err(PptxError::Unsupported(
                     "legacy comments have no replies or status".into(),
                 ));
@@ -684,4 +688,59 @@ pub(crate) fn clone_comments(
     }
     w.stage(dest, splice(&xml, edits)?);
     Ok(())
+}
+
+/// [PptxEdit::EditComment]: replace the text of a legacy comment, or of a
+/// modern comment or reply. Only `p:text`, or the paragraphs of
+/// `p188:txBody`, change; new runs keep the first old run's `a:rPr`.
+pub fn edit_comment_text(
+    w: &mut WorkingParts<'_>,
+    slide: &str,
+    id: &str,
+    text: &str,
+) -> Result<()> {
+    validate_xml10_str(text)?;
+    edit_comment(w, slide, id, true, |_, _, xml, _, n| {
+        if n.uri == NS_PML {
+            let value = xml_escape_text(text).into_owned();
+            return Ok(match n.p("text") {
+                Some(t) if t.open(xml).ends_with("/>") => insert(xml, t, None, value),
+                Some(t) => (t.body..t.close, value),
+                None => insert(
+                    xml,
+                    n,
+                    n.p("extLst"),
+                    format!(r#"<p:text xmlns:p="{NS_PML}">{value}</p:text>"#),
+                ),
+            });
+        }
+        let Some(body) = n.child(NS_P188, "txBody") else {
+            let value = paragraphs(text, "", "");
+            return Ok(insert(
+                xml,
+                n,
+                n.child(NS_P188, "extLst"),
+                format!(
+                    r#"<p188:txBody xmlns:p188="{NS_P188}" xmlns:a="{NS_DML}"><a:bodyPr/><a:lstStyle/>{value}</p188:txBody>"#
+                ),
+            ));
+        };
+        let old: Vec<_> = body.children.iter().filter(|p| p.is(NS_DML, "p")).collect();
+        let rpr = old
+            .first()
+            .and_then(|p| p.children.iter().find(|r| r.is(NS_DML, "r")))
+            .and_then(|r| r.a("rPr"))
+            .map_or("", |r| &xml[r.range()]);
+        let bound = body.namespaces.get("a").map(String::as_str) == Some(NS_DML);
+        let xmlns = if bound {
+            String::new()
+        } else {
+            format!(r#" xmlns:a="{NS_DML}""#)
+        };
+        let value = paragraphs(text, &xmlns, rpr);
+        Ok(match (old.first(), old.last()) {
+            (Some(a), Some(b)) => (a.span.start..b.span.end, value),
+            _ => insert(xml, body, None, value),
+        })
+    })
 }
