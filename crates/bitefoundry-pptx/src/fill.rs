@@ -1,10 +1,12 @@
 //! Replace ranges of displayed text without rebuilding run properties.
+//! Covers slides, their notes and the SmartArt data and drawing parts they use.
 use crate::{
     slide_ops::{nodes, related, slides, Change},
     xml_util::*,
     Result, WorkingParts,
 };
-use std::collections::BTreeMap;
+use bitefoundry_opc::resolve_rel_target;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn replace_group(
     xml: &str,
@@ -61,9 +63,21 @@ fn replace(w: &mut WorkingParts<'_>, main: &str, pairs: &[(&str, &str)]) -> Resu
         validate_xml10_str(v)?
     }
     let mut count = 0;
+    let mut seen = BTreeSet::new();
     for (_, _, slide) in slides(w, main)? {
-        let notes = related(w, &slide, REL_NOTES_SLIDE)?;
-        for path in std::iter::once(slide).chain(notes) {
+        let mut parts = vec![slide.clone()];
+        parts.extend(related(w, &slide, REL_NOTES_SLIDE)?);
+        for r in w.read_rels(&slide)? {
+            if !r.is_external()
+                && matches!(r.rel_type.as_str(), REL_DIAGRAM_DATA | REL_DIAGRAM_DRAWING)
+            {
+                parts.push(resolve_rel_target(&slide, &r.target)?);
+            }
+        }
+        for path in parts {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
             let xml = w.read_utf8(&path)?;
             let root = scan(&xml, None)?;
             let mut edits = vec![];
@@ -74,15 +88,17 @@ fn replace(w: &mut WorkingParts<'_>, main: &str, pairs: &[(&str, &str)]) -> Resu
                 for r in &p.children {
                     let t = r.a("t").filter(|n| !n.text.is_empty());
                     let linked = r.a("rPr").and_then(|pr| pr.a("hlinkClick")).is_some();
-                    if !r.is(NS_DML, "r") || linked {
+                    // Links and fields replace inside their own text only.
+                    let alone = linked || r.is(NS_DML, "fld");
+                    if !r.is(NS_DML, "r") || alone {
                         count += replace_group(&xml, &group, pairs, &mut edits)?;
                         group.clear();
-                        if !r.is(NS_DML, "r") {
+                        if !r.is(NS_DML, "r") && !r.is(NS_DML, "fld") {
                             continue;
                         }
                     }
                     if let Some(t) = t {
-                        if linked {
+                        if alone {
                             count += replace_group(&xml, &[t], pairs, &mut edits)?
                         } else {
                             group.push(t)
