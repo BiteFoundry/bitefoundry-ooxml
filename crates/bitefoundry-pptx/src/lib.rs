@@ -135,7 +135,8 @@ impl PptxDeck {
         let w = self.working_parts();
         let ids = self.slide_ids();
         for owner_part in master.into_iter().chain(layout) {
-            for shape in shapes::read_shapes(&w, &owner_part, &Inheritance::default(), &ids)? {
+            let inheritance = self.resolve_owner(&owner_part)?;
+            for shape in shapes::read_shapes(&w, &owner_part, &inheritance, &ids)? {
                 if shape.placeholder.is_none() {
                     result.push(MasterLayoutShape {
                         owner_part: owner_part.clone(),
