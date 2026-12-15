@@ -346,22 +346,25 @@ fn chart_unsupported_siblings_and_direct_edit_guards() -> Result<()> {
     let other = upsert_chart(&mut w, S, None, None, &chart_kind(Col))?;
     let charts = read_charts(&w, S)?;
     let path = &charts[1].part_path;
-    for family in [
-        "pie3DChart",
-        "line3DChart",
-        "area3DChart",
-        "ofPieChart",
-        "radarChart",
-        "bubbleChart",
-        "stockChart",
-        "surfaceChart",
-        "surface3DChart",
-        "bar3DChart",
+    // Families without a ChartKind stay discoverable; the last one is staged
+    // for the edit guards below.
+    for (family, kind) in [
+        ("pie3DChart", Pie3D),
+        ("line3DChart", Line3D),
+        ("area3DChart", Area3D),
+        ("ofPieChart", OfPie),
+        ("radarChart", Radar),
+        ("bubbleChart", Bubble),
+        ("stockChart", Stock),
+        ("bar3DChart", Bar3D),
+        ("surfaceChart", Unsupported),
+        ("surface3DChart", Unsupported),
     ] {
         w.stage(path,format!(r#"<chartSpace xmlns="{CHART_NS}"><chart><plotArea><{family}/></plotArea></chart></chartSpace>"#));
         let summary = read_charts(&w, S)?.pop().unwrap();
-        assert_eq!(summary.kind, Unsupported);
-        assert_eq!(summary.raw_family.as_deref(), Some(family));
+        assert_eq!(summary.kind, kind);
+        let raw = (kind == Unsupported).then_some(family);
+        assert_eq!(summary.raw_family.as_deref(), raw);
     }
     let ex = "ppt/charts/chartEx1.xml";
     let rid = w.ensure_rel(
