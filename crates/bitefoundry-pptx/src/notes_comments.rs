@@ -685,3 +685,13 @@ pub(crate) fn clone_comments(
     w.stage(dest, splice(&xml, edits)?);
     Ok(())
 }
+
+/// [PptxEdit::EditComment]: replace a legacy or modern comment's text.
+pub fn edit_comment_text(
+    _w: &mut WorkingParts<'_>,
+    _slide: &str,
+    _id: &str,
+    _text: &str,
+) -> Result<()> {
+    Err(PptxError::Unsupported("comment edit".into()))
+}

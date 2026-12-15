@@ -1,8 +1,8 @@
 //! Physical DrawingML grids, including the cells covered by each merge.
 use crate::{
     slide_ops::{append, nodes},
-    text,
-    theme::parse_color,
+    table_styles_catalog, text,
+    theme::{parse_color, ColorMap, Theme},
     types::*,
     xml_util::*,
     WorkingParts,
@@ -19,6 +19,15 @@ impl Default for TableCell {
             text: TextBody::default(),
             fill: FillSpec::Inherit,
             borders: BTreeMap::new(),
+            mar_l_emu: None,
+            mar_r_emu: None,
+            mar_t_emu: None,
+            mar_b_emu: None,
+            anchor: None,
+            anchor_ctr: None,
+            vert: None,
+            diag_tl_br: None,
+            diag_bl_tr: None,
         }
     }
 }
@@ -209,17 +218,7 @@ pub(crate) fn color_xml(color: &ColorSpec) -> String {
     };
     let mut out = format!("<a:{tag} {attrs}>");
     for op in ops {
-        use ColorTransform::*;
-        let (key, v) = match op {
-            LumMod(v) => ("lumMod", v),
-            LumOff(v) => ("lumOff", v),
-            Tint(v) => ("tint", v),
-            Shade(v) => ("shade", v),
-            SatMod(v) => ("satMod", v),
-            SatOff(v) => ("satOff", v),
-            Alpha(v) => ("alpha", v),
-        };
-        out += &format!(r#"<a:{key} val="{v}"/>"#)
+        out += &text::transform_xml(op)
     }
     out + &format!("</a:{tag}>")
 }
@@ -309,6 +308,17 @@ pub fn parse_table_styles(xml: &str) -> Result<TableStyleSet> {
     Ok(set)
 }
 pub fn resolve_cell_style(set: &TableStyleSet, t: &TableData, r: usize, c: usize) -> CellStyle {
+    resolve_cell_style_with_theme(set, None, None, t, r, c)
+}
+/// Resolve a cell with the slide's theme, for built-in styles and scheme colors.
+pub fn resolve_cell_style_with_theme(
+    set: &TableStyleSet,
+    _theme: Option<&Theme>,
+    _clr_map: Option<&ColorMap>,
+    t: &TableData,
+    r: usize,
+    c: usize,
+) -> CellStyle {
     let mut out = CellStyle::default();
     let Some(cell) = t.rows.get(r).and_then(|r| r.cells.get(c)) else {
         return out;
@@ -317,12 +327,11 @@ pub fn resolve_cell_style(set: &TableStyleSet, t: &TableData, r: usize, c: usize
     let fc = t.first_col && c == 0;
     let lr = t.last_row && r + 1 == t.rows.len();
     let lc = t.last_col && c + 1 == t.cols_emu.len();
-    if let Some(map) = t
-        .style_id
-        .as_ref()
-        .or(set.default_id.as_ref())
-        .and_then(|id| set.styles.get(id))
-    {
+    let id = t.style_id.as_ref().or(set.default_id.as_ref());
+    let builtin = id
+        .filter(|id| !set.styles.contains_key(*id))
+        .and_then(|id| table_styles_catalog::builtin_table_style(id));
+    if let Some(map) = id.and_then(|id| set.styles.get(id)).or(builtin.as_ref()) {
         for (use_it, key) in [
             (true, "wholeTbl"),
             (
@@ -412,6 +421,8 @@ pub(crate) fn parse_table_with_rels(
         first_col: flag("firstCol"),
         last_row: flag("lastRow"),
         last_col: flag("lastCol"),
+        tbl_bg: None,
+        rtl: false,
         rows: tbl
             .children
             .iter()
@@ -437,6 +448,7 @@ pub(crate) fn parse_table_with_rels(
                                     .unwrap_or_default(),
                                 fill: s.fill,
                                 borders: s.borders,
+                                ..Default::default()
                             })
                         })
                         .collect::<Result<_>>()?,

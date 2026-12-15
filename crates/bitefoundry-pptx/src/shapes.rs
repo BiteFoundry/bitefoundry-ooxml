@@ -238,13 +238,43 @@ fn geom(pr: &Element, xml: &str) -> Option<ShapeGeom> {
         })
     } else {
         let g = pr.a("custGeom")?;
+        let guides = |key| -> Vec<GeomGuide> {
+            g.a(key)
+                .into_iter()
+                .flat_map(|l| &l.children)
+                .filter(|n| n.is(NS_DML, "gd"))
+                .filter_map(|n| {
+                    Some(GeomGuide {
+                        name: n.attr("name")?.into(),
+                        fmla: n.attr("fmla")?.into(),
+                    })
+                })
+                .collect()
+        };
         Some(ShapeGeom::Custom {
+            av_lst: guides("avLst"),
+            gd_lst: guides("gdLst"),
+            text_rect: g.a("rect").map(|n| {
+                let edge = |k| n.attr(k).unwrap_or_default().to_owned();
+                CustomTextRect {
+                    l: edge("l"),
+                    t: edge("t"),
+                    r: edge("r"),
+                    b: edge("b"),
+                }
+            }),
             paths: g
                 .a("pathLst")
                 .into_iter()
                 .flat_map(|l| &l.children)
                 .filter(|n| n.is(NS_DML, "path"))
-                .map(|n| xml[n.range()].into())
+                .map(|n| CustomPath {
+                    w: n.num("w"),
+                    h: n.num("h"),
+                    fill: n.attr("fill").map(Into::into),
+                    stroke: n.flag("stroke"),
+                    xml_cmds: n.children.iter().map(|c| &xml[c.range()]).collect(),
+                })
                 .collect(),
         })
     }
@@ -344,7 +374,7 @@ impl Reader<'_> {
                     None
                 } else {
                     match charts::parse_chart(self.parts, &path, shape_id, rid) {
-                        Ok(summary) => return Ok(GraphicFrameKind::Chart(summary)),
+                        Ok(summary) => return Ok(GraphicFrameKind::Chart(Box::new(summary))),
                         Err(PptxError::Unsupported(_)) => {
                             let root = parse(&self.parts.read_utf8(&path)?)?;
                             descendant(&root, uri, "plotArea")
@@ -358,18 +388,14 @@ impl Reader<'_> {
                         Err(e) => return Err(e),
                     }
                 };
-                GraphicFrameKind::Chart(ChartSummary {
+                GraphicFrameKind::Chart(Box::new(ChartSummary {
                     shape_id,
                     rel_id: rid.into(),
                     part_path: path,
                     kind: ChartKind::Unsupported,
                     raw_family,
-                    grouping: None,
-                    title: None,
-                    series: vec![],
-                    workbook_part: None,
-                    external_data: false,
-                })
+                    ..Default::default()
+                }))
             }
             "http://schemas.openxmlformats.org/drawingml/2006/diagram" => {
                 let rel_ids = data
@@ -390,15 +416,19 @@ impl Reader<'_> {
                 GraphicFrameKind::SmartArt {
                     rel_ids,
                     fallback_drawing,
+                    nodes: vec![],
+                    fallback_shapes: vec![],
                 }
             }
-            "http://schemas.openxmlformats.org/presentationml/2006/ole" => GraphicFrameKind::Ole {
-                prog_id: data
-                    .p("oleObj")
-                    .and_then(|o| o.attr("progId"))
-                    .unwrap_or_default()
-                    .into(),
-            },
+            "http://schemas.openxmlformats.org/presentationml/2006/ole" => {
+                GraphicFrameKind::Ole(OleNode {
+                    prog_id: data
+                        .p("oleObj")
+                        .and_then(|o| o.attr("progId"))
+                        .map(Into::into),
+                    preview_pic: None,
+                })
+            }
             _ => GraphicFrameKind::Unknown { uri: uri.into() },
         })
     }
@@ -459,7 +489,10 @@ impl Reader<'_> {
                     geom,
                     fill,
                     line,
-                    shadow: pr.and_then(text::parse_shadow),
+                    effects: EffectSpec {
+                        outer_shadow: pr.and_then(text::parse_shadow),
+                        ..Default::default()
+                    },
                     text,
                 }
             }
@@ -479,6 +512,8 @@ impl Reader<'_> {
                     crop: fill.and_then(text::crop),
                     geom,
                     line,
+                    effects: PictureEffects::default(),
+                    media: None,
                 }
             }
             "cxnSp" => ShapeKind::Connector {
@@ -506,6 +541,8 @@ impl Reader<'_> {
             raw_xfrm,
             effective_xfrm,
             xml_span: s.span,
+            style: None,
+            locks: ShapeLock::default(),
             kind,
         })
     }
@@ -1035,16 +1072,53 @@ fn geom_xml(g: &ShapeGeom) -> Result<String> {
             }
             xml + "</a:avLst></a:prstGeom>"
         }
-        ShapeGeom::Custom { paths } => {
-            for path in paths {
-                let n = parse(path)?;
-                if n.name != "path" {
-                    return Err(PptxError::InvalidPptx(
-                        "expected custom geometry path".into(),
-                    ));
+        ShapeGeom::Custom {
+            av_lst,
+            gd_lst,
+            text_rect,
+            paths,
+        } => {
+            let guides = |tag: &str, list: &[GeomGuide]| {
+                let mut xml = format!("<a:{tag}>");
+                for g in list {
+                    xml += &format!(
+                        r#"<a:gd name="{}" fmla="{}"/>"#,
+                        xml_escape_attr(&g.name),
+                        xml_escape_attr(&g.fmla)
+                    );
                 }
+                xml + &format!("</a:{tag}>")
+            };
+            let rect = text_rect
+                .as_ref()
+                .map(|r| {
+                    format!(
+                        r#"<a:rect l="{}" t="{}" r="{}" b="{}"/>"#,
+                        xml_escape_attr(&r.l),
+                        xml_escape_attr(&r.t),
+                        xml_escape_attr(&r.r),
+                        xml_escape_attr(&r.b)
+                    )
+                })
+                .unwrap_or_default();
+            let mut list = String::new();
+            for p in paths {
+                let path = format!(
+                    "<a:path{}{}{}{}>{}</a:path>",
+                    text::attr("w", p.w.map(|v| v.to_string()).as_deref()),
+                    text::attr("h", p.h.map(|v| v.to_string()).as_deref()),
+                    text::attr("fill", p.fill.as_deref()),
+                    text::attr("stroke", p.stroke.map(|s| if s { "1" } else { "0" })),
+                    p.xml_cmds
+                );
+                parse(&path)?;
+                list += &path;
             }
-            format!("<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:pathLst>{}</a:pathLst></a:custGeom>",paths.concat())
+            format!(
+                "<a:custGeom>{}{}<a:ahLst/><a:cxnLst/>{rect}<a:pathLst>{list}</a:pathLst></a:custGeom>",
+                guides("avLst", av_lst),
+                guides("gdLst", gd_lst)
+            )
         }
     })
 }
@@ -1119,13 +1193,13 @@ fn drawing(s: &ShapeNode, connector: bool) -> Result<Drawing<'_>> {
             geom,
             fill,
             line,
-            shadow,
+            effects,
             text,
         } if !connector => Ok(Drawing {
             geom: geom.as_ref(),
             line: line.as_deref(),
             fill,
-            shadow: shadow.as_ref(),
+            shadow: effects.outer_shadow.as_ref(),
             body: text.as_deref(),
             links: None,
         }),
@@ -1401,21 +1475,45 @@ pub fn add_picture(
     xfrm: &Transform2D,
     alt_desc: Option<&str>,
 ) -> Result<u32> {
+    let none = PictureEffects::default();
+    add_picture_with(w, part, bytes, None, xfrm, None, alt_desc, None, &none)
+}
+
+/// [PptxEdit::AddPicture]. With `svg`, `bytes` is its PNG fallback.
+#[allow(clippy::too_many_arguments)]
+pub fn add_picture_with(
+    w: &mut WorkingParts<'_>,
+    part: &str,
+    bytes: &[u8],
+    svg: Option<&[u8]>,
+    xfrm: &Transform2D,
+    alt_title: Option<&str>,
+    alt_desc: Option<&str>,
+    crop: Option<&CropRect>,
+    effects: &PictureEffects,
+) -> Result<u32> {
+    if svg.is_some() || *effects != PictureEffects::default() {
+        return Err(PptxError::Unsupported(
+            "SVG picture or picture effects".into(),
+        ));
+    }
+    validate_xml10_str(alt_title.unwrap_or_default())?;
     validate_xml10_str(alt_desc.unwrap_or_default())?;
     let rid = xml_escape_attr(&add_media(w, part, bytes)?);
     let x = xfrm_xml("a:xfrm", xfrm, None);
+    let crop = crop.map(text::crop_xml).unwrap_or_default();
     append_shape(w, part, |id| {
         let nv = nv_xml(
             "Pic",
             id,
             &format!("Picture {id}"),
-            None,
+            alt_title,
             alt_desc,
             None,
             "",
         );
         format!(
-            r#"<p:pic>{nv}<p:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>{x}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#
+            r#"<p:pic>{nv}<p:blipFill><a:blip r:embed="{rid}"/>{crop}<a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>{x}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#
         )
     })
 }
@@ -1428,6 +1526,27 @@ pub fn update_picture(
     bytes: Option<&[u8]>,
     crop: Option<&CropRect>,
 ) -> Result<()> {
+    update_picture_with(w, part, shape_id, bytes, None, crop, None, None, None)
+}
+
+/// [PptxEdit::UpdatePicture]. None keeps the current value.
+#[allow(clippy::too_many_arguments)]
+pub fn update_picture_with(
+    w: &mut WorkingParts<'_>,
+    part: &str,
+    shape_id: u32,
+    bytes: Option<&[u8]>,
+    svg: Option<&[u8]>,
+    crop: Option<&CropRect>,
+    alt_title: Option<&str>,
+    alt_desc: Option<&str>,
+    effects: Option<&PictureEffects>,
+) -> Result<()> {
+    if svg.is_some() || alt_title.is_some() || alt_desc.is_some() || effects.is_some() {
+        return Err(PptxError::Unsupported(
+            "picture SVG, alt text or effects update".into(),
+        ));
+    }
     let xml = w.read_utf8(part)?;
     let root = parse(&xml)?;
     let s = find_shape(&root, shape_id)?;
@@ -1494,4 +1613,35 @@ pub fn set_slide_background(w: &mut WorkingParts<'_>, part: &str, fill: &FillSpe
     };
     w.stage(part, splice(&xml, vec![edit])?);
     Ok(())
+}
+
+/// [PptxEdit::AddMedia]: an audio or video poster picture.
+pub fn add_media_shape(
+    _w: &mut WorkingParts<'_>,
+    _part: &str,
+    _xfrm: &Transform2D,
+    _media: &MediaInput,
+) -> Result<u32> {
+    Err(PptxError::Unsupported("audio and video".into()))
+}
+
+/// [PptxEdit::UpdateSmartArtText]: the data model and its drawing together.
+pub fn update_smart_art_text(
+    _w: &mut WorkingParts<'_>,
+    _part: &str,
+    _shape_id: u32,
+    _model_id: &str,
+    _text: &str,
+) -> Result<()> {
+    Err(PptxError::Unsupported("SmartArt text edit".into()))
+}
+
+/// [PptxEdit::SetShapeLock].
+pub fn set_shape_lock(
+    _w: &mut WorkingParts<'_>,
+    _part: &str,
+    _shape_id: u32,
+    _lock: &ShapeLock,
+) -> Result<()> {
+    Err(PptxError::Unsupported("shape locks".into()))
 }

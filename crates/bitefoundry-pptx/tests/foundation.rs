@@ -129,7 +129,7 @@ fn two_content_layout_keeps_both_positions_and_never_matches_sentinel() {
     synthetic_slide(&mut w, 4, &shapes);
     let d = patched(&d, w);
     let s = d.resolve_slide_inheritance(256).unwrap().slide;
-    assert!(!s.show_master_sp);
+    assert!(!s.visibility.show_master_sp);
     let p = &s.placeholders;
     assert_eq!(p[0].effective_xfrm.unwrap().off_x, 838200);
     assert_eq!(p[1].effective_xfrm.unwrap().off_x, 6172200);
@@ -639,6 +639,7 @@ fn metadata_batch_and_modify_protection() {
     let d = patched(&d, w);
     assert_eq!(d.slides()[0].section.as_deref(), Some("Intro"));
     assert_eq!(d.custom_shows()[0].slide_rel_ids, ["rId3"]);
+    assert_eq!(d.custom_shows_full().unwrap()[0].slide_ids, [256]);
     let edits = [
         PptxEdit::SetCoreProperties(CoreProperties {
             title: Some("한글 <&>".into()),

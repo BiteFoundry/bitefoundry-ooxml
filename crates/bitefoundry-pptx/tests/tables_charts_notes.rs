@@ -158,6 +158,7 @@ fn payload(kind: ChartKind, n: u8) -> ChartEditPayload {
                 "accent1".into(),
                 vec![ColorTransform::Tint(50000)],
             )),
+            ..Default::default()
         }]),
         workbook_bytes: Some(vec![n; 10]),
         ..Default::default()

@@ -198,9 +198,9 @@ impl Theme {
                     };
                     rgb = rgb.map(|c| gamma(linear(c) * pct(v) + offset));
                 }
-                op => {
+                LumMod(_) | LumOff(_) | SatMod(_) | SatOff(_) => {
                     let (h, mut s, mut l) = hsl.unwrap_or_else(|| to_hsl(rgb));
-                    match op {
+                    match *op {
                         LumMod(v) => l *= pct(v),
                         LumOff(v) => l += pct(v),
                         SatMod(v) => s *= pct(v),
@@ -210,6 +210,8 @@ impl Theme {
                     hsl = Some((h, s.clamp(0., 1.), l.clamp(0., 1.)));
                     rgb = from_hsl(h, s, l);
                 }
+                // The other transforms are resolved from Stage 1B on.
+                _ => {}
             }
         }
         Some((rgb, alpha, hsl))
@@ -453,4 +455,14 @@ fn from_hsl(h: f64, s: f64, l: f64) -> [f64; 3] {
         let k = (n + h * 12.).rem_euclid(12.);
         l - a * (k - 3.).min(9. - k).clamp(-1., 1.)
     })
+}
+
+/// [crate::PptxEdit::SetThemeVariant].
+pub fn set_theme_variant(
+    _w: &mut crate::WorkingParts<'_>,
+    _master: &str,
+    _colors: &BTreeMap<String, ColorSpec>,
+    _fonts: &BTreeMap<String, String>,
+) -> Result<()> {
+    Err(crate::PptxError::Unsupported("theme variant".into()))
 }

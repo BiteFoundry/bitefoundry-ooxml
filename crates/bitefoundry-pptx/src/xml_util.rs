@@ -13,6 +13,13 @@ pub const NS_MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/
 pub const NS_P14: &str = "http://schemas.microsoft.com/office/powerpoint/2010/main";
 pub const NS_P188: &str = "http://schemas.microsoft.com/office/powerpoint/2018/8/main";
 pub const NS_SVG_BLIP: &str = "http://schemas.microsoft.com/office/drawing/2016/SVG/main";
+pub const NS_P15: &str = "http://schemas.microsoft.com/office/powerpoint/2012/main";
+pub const NS_P159: &str = "http://schemas.microsoft.com/office/powerpoint/2015/09/main";
+pub const NS_A14: &str = "http://schemas.microsoft.com/office/drawing/2010/main";
+/// Office Math (OMML).
+pub const NS_M: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+pub const NS_DGM: &str = "http://schemas.openxmlformats.org/drawingml/2006/diagram";
+pub const NS_DSP: &str = "http://schemas.microsoft.com/office/drawing/2008/diagram";
 pub const REL_SLIDE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide";
 pub const REL_SLIDE_LAYOUT: &str =
@@ -47,6 +54,18 @@ pub const REL_VBA_PROJECT: &str =
     "http://schemas.microsoft.com/office/2006/relationships/vbaProject";
 pub const REL_CORE: &str =
     "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
+pub const REL_THEME_OVERRIDE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/themeOverride";
+pub const REL_MEDIA: &str = "http://schemas.microsoft.com/office/2007/relationships/media";
+pub const REL_AUDIO: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/audio";
+pub const REL_VIDEO: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/video";
+pub const REL_CHART_EX: &str = "http://schemas.microsoft.com/office/2014/relationships/chartEx";
+pub const REL_DIAGRAM_DRAWING: &str =
+    "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing";
+pub const REL_DIAGRAM_DATA: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramData";
 
 #[derive(Debug, Clone)]
 pub struct AltWrapper {
@@ -225,6 +244,8 @@ pub fn parse(xml: &str) -> Result<Element> {
             NS_DML,
             NS_REL,
             NS_P14,
+            NS_P15,
+            NS_P159,
             NS_P188,
             NS_SVG_BLIP,
             NS_CHART_EX,

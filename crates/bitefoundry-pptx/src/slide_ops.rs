@@ -728,3 +728,66 @@ pub fn prune_timing_for_shapes(w: &mut WorkingParts<'_>, slide: &str, ids: &[u32
     }
     Ok(())
 }
+
+/// Custom shows with slide IDs. Entries for slides no longer in the deck are left out.
+pub fn read_custom_shows(
+    w: &WorkingParts<'_>,
+    main: &str,
+    shows: &[CustomShowInfo],
+) -> Result<Vec<CustomShowSpec>> {
+    let slides = slides(w, main)?;
+    Ok(shows
+        .iter()
+        .map(|s| CustomShowSpec {
+            id: s.id,
+            name: s.name.clone(),
+            slide_ids: s
+                .slide_rel_ids
+                .iter()
+                .filter_map(|rid| slides.iter().find(|x| &x.1 == rid).map(|x| x.0))
+                .collect(),
+        })
+        .collect())
+}
+
+pub fn read_transition(_w: &WorkingParts<'_>, _slide: &str) -> Result<Option<TransitionSpec>> {
+    Err(PptxError::Unsupported("transition read".into()))
+}
+
+/// The main sequence in playback order.
+pub fn read_animations(_w: &WorkingParts<'_>, _slide: &str) -> Result<Vec<AnimationNode>> {
+    Err(PptxError::Unsupported("animation read".into()))
+}
+
+pub fn upsert_animation(
+    _w: &mut WorkingParts<'_>,
+    _slide: &str,
+    _animation: &AnimationNode,
+) -> Result<()> {
+    Err(PptxError::Unsupported("animation edit".into()))
+}
+
+pub fn delete_animation(_w: &mut WorkingParts<'_>, _slide: &str, _ctn_id: u32) -> Result<()> {
+    Err(PptxError::Unsupported("animation edit".into()))
+}
+
+pub fn reorder_animation(
+    _w: &mut WorkingParts<'_>,
+    _slide: &str,
+    _ctn_id: u32,
+    _order: usize,
+) -> Result<()> {
+    Err(PptxError::Unsupported("animation edit".into()))
+}
+
+pub fn upsert_custom_show(
+    _w: &mut WorkingParts<'_>,
+    _main: &str,
+    _show: &CustomShowSpec,
+) -> Result<()> {
+    Err(PptxError::Unsupported("custom show edit".into()))
+}
+
+pub fn delete_custom_show(_w: &mut WorkingParts<'_>, _main: &str, _id: u32) -> Result<()> {
+    Err(PptxError::Unsupported("custom show edit".into()))
+}

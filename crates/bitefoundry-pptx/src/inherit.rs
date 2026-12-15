@@ -17,10 +17,17 @@ pub struct Inheritance {
     pub theme_part: Option<String>,
     pub theme: Theme,
     pub color_map: ColorMap,
-    pub show_master_sp: bool,
+    pub visibility: SlideVisibility,
     pub background: Option<Background>,
     pub placeholders: Vec<PlaceholderInfo>,
     pub default_style: TextStyleCascade,
+}
+/// Whether the master's and the layout's own shapes show on this part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SlideVisibility {
+    pub show_master_sp: bool,
+    pub show_layout_sp: bool,
 }
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -599,10 +606,50 @@ impl PptxDeck {
             theme,
             color_map,
             background,
-            show_master_sp: root.flag("showMasterSp").unwrap_or(true)
-                && layout.flag("showMasterSp").unwrap_or(true),
+            // Stage 1B splits the slide flag (hides both) from the layout flag (hides the master).
+            visibility: {
+                let shown = root.flag("showMasterSp").unwrap_or(true)
+                    && layout.flag("showMasterSp").unwrap_or(true);
+                SlideVisibility {
+                    show_master_sp: shown,
+                    show_layout_sp: shown,
+                }
+            },
             placeholders,
             default_style: base,
         })
     }
+}
+
+/// The slide's header and footer flags, or the deck's defaults for no slide.
+pub fn read_header_footer(
+    _w: &WorkingParts<'_>,
+    _main: &str,
+    _slide: Option<&str>,
+) -> Result<HeaderFooterSpec> {
+    Err(PptxError::Unsupported("header and footer read".into()))
+}
+
+pub fn set_slide_size(_w: &mut WorkingParts<'_>, _main: &str, _size: &SlideSize) -> Result<()> {
+    Err(PptxError::Unsupported("slide size edit".into()))
+}
+
+/// None edits every slide and the masters and layouts.
+pub fn set_header_footer(
+    _w: &mut WorkingParts<'_>,
+    _main: &str,
+    _slide: Option<&str>,
+    _spec: &HeaderFooterSpec,
+) -> Result<()> {
+    Err(PptxError::Unsupported("header and footer edit".into()))
+}
+
+pub fn update_master_layout(
+    _w: &mut WorkingParts<'_>,
+    _part: &str,
+    _name: Option<&str>,
+    _background: Option<&FillSpec>,
+    _shapes: &[ShapeNode],
+) -> Result<()> {
+    Err(PptxError::Unsupported("master and layout edit".into()))
 }

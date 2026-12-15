@@ -108,25 +108,49 @@ pub fn render_color_xml(color: &ColorSpec) -> Result<String> {
     }
     let mut xml = format!("<a:{name}{attrs}>");
     for op in ops {
-        use ColorTransform::*;
-        let (key, v) = match op {
-            LumMod(v) => ("lumMod", v),
-            LumOff(v) => ("lumOff", v),
-            SatMod(v) => ("satMod", v),
-            SatOff(v) => ("satOff", v),
-            Tint(v) => ("tint", v),
-            Shade(v) => ("shade", v),
-            Alpha(v) => ("alpha", v),
-        };
-        xml += &format!(r#"<a:{key} val="{v}"/>"#);
+        xml += &transform_xml(op);
     }
     validated(xml + &format!("</a:{name}>"))
+}
+
+pub(crate) fn transform_xml(op: &ColorTransform) -> String {
+    use ColorTransform::*;
+    let (key, v) = match op {
+        LumMod(v) => ("lumMod", v),
+        LumOff(v) => ("lumOff", v),
+        SatMod(v) => ("satMod", v),
+        SatOff(v) => ("satOff", v),
+        Tint(v) => ("tint", v),
+        Shade(v) => ("shade", v),
+        Alpha(v) => ("alpha", v),
+        Hue(v) => ("hue", v),
+        HueMod(v) => ("hueMod", v),
+        HueOff(v) => ("hueOff", v),
+        AlphaMod(v) => ("alphaMod", v),
+        AlphaOff(v) => ("alphaOff", v),
+        Red(v) => ("red", v),
+        RedMod(v) => ("redMod", v),
+        RedOff(v) => ("redOff", v),
+        Green(v) => ("green", v),
+        GreenMod(v) => ("greenMod", v),
+        GreenOff(v) => ("greenOff", v),
+        Blue(v) => ("blue", v),
+        BlueMod(v) => ("blueMod", v),
+        BlueOff(v) => ("blueOff", v),
+        Comp => return "<a:comp/>".into(),
+        Inv => return "<a:inv/>".into(),
+        Gray => return "<a:gray/>".into(),
+        Gamma => return "<a:gamma/>".into(),
+        InvGamma => return "<a:invGamma/>".into(),
+    };
+    format!(r#"<a:{key} val="{v}"/>"#)
 }
 
 pub fn render_fill_xml(fill: &FillSpec) -> Result<String> {
     validated(match fill {
         FillSpec::Inherit => String::new(),
         FillSpec::None => "<a:noFill/>".into(),
+        FillSpec::Group => "<a:grpFill/>".into(),
         FillSpec::Solid(c) => format!("<a:solidFill>{}</a:solidFill>", render_color_xml(c)?),
         FillSpec::Gradient {
             stops,
@@ -178,6 +202,7 @@ pub fn parse_line(ln: &Element) -> LineSpec {
         cap: ln.attr("cap").map(Into::into),
         head: end("headEnd"),
         tail: end("tailEnd"),
+        ..Default::default()
     }
 }
 
@@ -241,6 +266,7 @@ fn props(n: &Element) -> TextBodyProps {
         wrap: n.attr("wrap").map(|v| v != "none"),
         vertical: n.attr("vert").map(Into::into),
         autofit,
+        ..Default::default()
     }
 }
 
@@ -336,6 +362,8 @@ pub fn parse_text_body(
                 style,
                 line_break,
                 field_type: r.attr("type").map(Into::into),
+                field: None,
+                equation: None,
                 hyperlink: pr
                     .and_then(|pr| pr.a("hlinkClick"))
                     .map(|h| hyperlink(h, slide_part, rels, slide_ids))

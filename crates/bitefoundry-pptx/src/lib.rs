@@ -2,14 +2,17 @@
 //! [PptxDeck::apply_edits], then save its patch or keep the replay for undo.
 pub mod blank;
 pub mod charts;
+pub mod diff;
 pub mod fill;
 pub mod inherit;
 pub mod media;
 pub mod notes_comments;
 pub mod overlay;
+pub mod package_transfer;
 pub mod sanitize;
 pub mod shapes;
 pub mod slide_ops;
+pub(crate) mod table_styles_catalog;
 pub mod tables;
 pub mod template;
 pub mod text;
@@ -20,7 +23,7 @@ pub mod xml_util;
 use bitefoundry_opc::{self as opc, OpcError};
 pub use bitefoundry_opc::{OpcConfig, OpcPackage, PackagePatch};
 pub use blank::{blank_presentation_bytes, builtin_themes};
-pub use inherit::{Background, Inheritance, SlideInheritance};
+pub use inherit::{Background, Inheritance, SlideInheritance, SlideVisibility};
 pub use overlay::WorkingParts;
 use std::path::{Path, PathBuf};
 pub use theme::{ColorMap, Theme};
@@ -126,17 +129,18 @@ impl PptxDeck {
     pub fn master_layout_shapes(&self, slide_id: u32) -> Result<Vec<MasterLayoutShape>> {
         let slide = self.slide_resolved(slide_id)?.slide;
         let mut result = Vec::new();
-        if slide.show_master_sp {
-            let w = self.working_parts();
-            let ids = self.slide_ids();
-            for owner_part in slide.master_part.into_iter().chain(slide.layout_part) {
-                for shape in shapes::read_shapes(&w, &owner_part, &Inheritance::default(), &ids)? {
-                    if shape.placeholder.is_none() {
-                        result.push(MasterLayoutShape {
-                            owner_part: owner_part.clone(),
-                            shape,
-                        });
-                    }
+        let visible = slide.visibility;
+        let master = slide.master_part.filter(|_| visible.show_master_sp);
+        let layout = slide.layout_part.filter(|_| visible.show_layout_sp);
+        let w = self.working_parts();
+        let ids = self.slide_ids();
+        for owner_part in master.into_iter().chain(layout) {
+            for shape in shapes::read_shapes(&w, &owner_part, &Inheritance::default(), &ids)? {
+                if shape.placeholder.is_none() {
+                    result.push(MasterLayoutShape {
+                        owner_part: owner_part.clone(),
+                        shape,
+                    });
                 }
             }
         }
@@ -164,6 +168,41 @@ impl PptxDeck {
     }
     pub fn tables(&self, slide_id: u32) -> Result<Vec<(u32, TableData)>> {
         tables::read_tables(&self.working_parts(), self.slide_part(slide_id)?)
+    }
+    pub fn slide_transition(&self, slide_id: u32) -> Result<Option<TransitionSpec>> {
+        slide_ops::read_transition(&self.working_parts(), self.slide_part(slide_id)?)
+    }
+    pub fn slide_animations(&self, slide_id: u32) -> Result<Vec<AnimationNode>> {
+        slide_ops::read_animations(&self.working_parts(), self.slide_part(slide_id)?)
+    }
+    /// The slide's header and footer, or the deck's defaults for None.
+    pub fn header_footer(&self, slide_id: Option<u32>) -> Result<HeaderFooterSpec> {
+        let slide = slide_id.map(|id| self.slide_part(id)).transpose()?;
+        inherit::read_header_footer(&self.working_parts(), &self.main_part, slide)
+    }
+    /// [PptxDeck::custom_shows] with slide IDs instead of relationship IDs.
+    pub fn custom_shows_full(&self) -> Result<Vec<CustomShowSpec>> {
+        slide_ops::read_custom_shows(&self.working_parts(), &self.main_part, self.custom_shows())
+    }
+    /// See [package_transfer::merge_deck].
+    pub fn merge_from(
+        &self,
+        source: &PptxDeck,
+        slide_ids: &[u32],
+        index: Option<usize>,
+        opts: &EditOptions,
+    ) -> Result<(PackagePatch, EditReplay)> {
+        package_transfer::merge_deck(self, source, slide_ids, index, opts)
+    }
+    /// See [package_transfer::split_deck].
+    pub fn split_slides(&self, groups: &[Vec<u32>]) -> Result<Vec<Vec<u8>>> {
+        package_transfer::split_deck(self, groups)
+    }
+    pub fn diff_against(&self, target: &PptxDeck) -> Result<DeckDiff> {
+        diff::diff_decks(self, target)
+    }
+    pub fn embedded_fonts(&self) -> Result<Vec<EmbeddedFont>> {
+        package_transfer::embedded_fonts(self)
     }
     pub fn table_styles(&self) -> Result<Option<tables::TableStyleSet>> {
         opc::related_part(&self.package, &self.main_part, REL_TABLE_STYLES)?
@@ -315,22 +354,44 @@ impl PptxDeck {
             AddPicture {
                 slide_id,
                 bytes,
+                svg_bytes,
                 xfrm,
+                alt_title,
                 alt_desc,
+                crop,
+                effects,
             } => {
-                shapes::add_picture(w, &slide(slide_id)?, bytes, xfrm, alt_desc.as_deref())?;
+                shapes::add_picture_with(
+                    w,
+                    &slide(slide_id)?,
+                    bytes,
+                    svg_bytes.as_deref(),
+                    xfrm,
+                    alt_title.as_deref(),
+                    alt_desc.as_deref(),
+                    crop.as_ref(),
+                    effects,
+                )?;
             }
             UpdatePicture {
                 slide_id,
                 shape_id,
                 bytes,
+                svg_bytes,
                 crop,
-            } => shapes::update_picture(
+                alt_title,
+                alt_desc,
+                effects,
+            } => shapes::update_picture_with(
                 w,
                 &slide(slide_id)?,
                 *shape_id,
                 bytes.as_deref(),
+                svg_bytes.as_deref(),
                 crop.as_ref(),
+                alt_title.as_deref(),
+                alt_desc.as_deref(),
+                effects.as_ref(),
             )?,
             AddConnector { slide_id, shape } => {
                 shapes::add_connector(w, &slide(slide_id)?, shape)?;
@@ -409,6 +470,63 @@ impl PptxDeck {
                 *notes,
                 *hidden_slides,
             )?,
+            SetSlideSize(size) => inherit::set_slide_size(w, main, size)?,
+            SetHeaderFooter { slide_id, spec } => {
+                let part = slide_id.as_ref().map(slide).transpose()?;
+                inherit::set_header_footer(w, main, part.as_deref(), spec)?
+            }
+            UpsertAnimation {
+                slide_id,
+                animation,
+            } => slide_ops::upsert_animation(w, &slide(slide_id)?, animation)?,
+            DeleteAnimation { slide_id, ctn_id } => {
+                slide_ops::delete_animation(w, &slide(slide_id)?, *ctn_id)?
+            }
+            ReorderAnimation {
+                slide_id,
+                ctn_id,
+                order,
+            } => slide_ops::reorder_animation(w, &slide(slide_id)?, *ctn_id, *order)?,
+            AddMedia {
+                slide_id,
+                xfrm,
+                media,
+            } => {
+                shapes::add_media_shape(w, &slide(slide_id)?, xfrm, media)?;
+            }
+            UpdateMasterLayout {
+                part,
+                name,
+                background,
+                shapes: layout_shapes,
+            } => inherit::update_master_layout(
+                w,
+                part,
+                name.as_deref(),
+                background.as_ref(),
+                layout_shapes,
+            )?,
+            EditComment { slide_id, id, text } => {
+                notes_comments::edit_comment_text(w, &slide(slide_id)?, id, text)?
+            }
+            UpsertCustomShow(show) => slide_ops::upsert_custom_show(w, main, show)?,
+            DeleteCustomShow { id } => slide_ops::delete_custom_show(w, main, *id)?,
+            UpdateSmartArtText {
+                slide_id,
+                shape_id,
+                model_id,
+                text,
+            } => shapes::update_smart_art_text(w, &slide(slide_id)?, *shape_id, model_id, text)?,
+            SetShapeLock {
+                slide_id,
+                shape_id,
+                lock,
+            } => shapes::set_shape_lock(w, &slide(slide_id)?, *shape_id, lock)?,
+            SetThemeVariant {
+                master_part,
+                colors,
+                fonts,
+            } => theme::set_theme_variant(w, master_part, colors, fonts)?,
         }
         Ok(())
     }
