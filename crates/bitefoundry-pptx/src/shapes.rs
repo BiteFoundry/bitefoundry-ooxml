@@ -1,6 +1,8 @@
 //! Slide drawing tree, group transforms and span-based shape edits.
 use crate::{
-    charts, inherit, media, slide_ops, tables, text,
+    charts, inherit, media,
+    overlay::{content_type_in, CONTENT_TYPES},
+    slide_ops, tables, text,
     theme::{self, StyleMatrix, ThemeStyle},
     types::*,
     xml_util::*,
@@ -8,6 +10,7 @@ use crate::{
 };
 use bitefoundry_opc::{resolve_rel_target, Relationship};
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     ops::Range,
 };
@@ -337,8 +340,20 @@ struct Reader<'a> {
     rels: &'a [Relationship],
     inheritance: &'a Inheritance,
     slide_ids: &'a BTreeMap<String, u32>,
+    /// `[Content_Types].xml`, parsed on first use by a media shape.
+    types: &'a OnceCell<Element>,
 }
 impl Reader<'_> {
+    fn content_type(&self, part: &str) -> Result<Option<String>> {
+        let types = match self.types.get() {
+            Some(types) => types,
+            None => {
+                let types = parse(&self.parts.read_utf8(CONTENT_TYPES)?)?;
+                self.types.get_or_init(|| types)
+            }
+        };
+        Ok(content_type_in(types, part).map(|(ct, _)| ct))
+    }
     fn target(&self, id: &str) -> Result<Option<String>> {
         self.rels
             .iter()
@@ -553,7 +568,7 @@ impl Reader<'_> {
             None => linked.map(|id| self.target(id)).transpose()?.flatten(),
         };
         let mime = match &path {
-            Some(p) => self.parts.content_type(p)?.map(|(ct, _)| ct),
+            Some(p) => self.content_type(p)?,
             None => None,
         };
         let kind = match file.map(|f| f.name.as_str()) {
@@ -1047,6 +1062,7 @@ pub fn read_shapes(
         rels: &w.read_rels(slide_part)?,
         inheritance,
         slide_ids,
+        types: &OnceCell::new(),
     }
     .children(tree(&root)?, Frame::root(), &FillSpec::Inherit)
 }
@@ -1360,6 +1376,9 @@ pub fn sync_attached_connectors(
     moved_shape_id: u32,
     new_xfrm: &Transform2D,
 ) -> Result<String> {
+    if !xml.contains("cxnSp") {
+        return Ok(xml.to_owned());
+    }
     let root = parse(xml)?;
     let mut nodes = vec![];
     walk(tree(&root)?, Affine2D::identity(), &mut nodes);
@@ -2048,6 +2067,7 @@ fn update_drawing(
         rels: &w.read_rels(part)?,
         inheritance: &inheritance,
         slide_ids: &slide_ids,
+        types: &OnceCell::new(),
     }
     .node(s, Frame::root(), &group_fill)?;
     let previous = drawing(&old_node, connector)?;

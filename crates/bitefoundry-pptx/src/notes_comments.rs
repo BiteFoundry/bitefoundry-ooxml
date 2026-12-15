@@ -171,14 +171,22 @@ const AC: &str = "http://schemas.microsoft.com/office/drawing/2013/main/command"
 const COMMENT_EXT: &str = "{6950BFC3-D8DA-4A85-94F7-54DA5524770B}";
 fn parts(w: &WorkingParts<'_>, slide: &str) -> Result<Vec<(CommentFormat, String)>> {
     let mut parts = vec![];
+    let rels = w.read_rels(slide)?;
+    let rels: Vec<_> = rels
+        .iter()
+        .filter(|r| {
+            !r.is_external()
+                && matches!(
+                    r.rel_type.as_str(),
+                    REL_COMMENTS_MODERN | REL_COMMENTS_LEGACY
+                )
+        })
+        .collect();
+    if rels.is_empty() {
+        return Ok(parts);
+    }
     let types = parse(&w.read_utf8(CONTENT_TYPES)?)?;
-    for r in w.read_rels(slide)?.iter().filter(|r| {
-        !r.is_external()
-            && matches!(
-                r.rel_type.as_str(),
-                REL_COMMENTS_MODERN | REL_COMMENTS_LEGACY
-            )
-    }) {
+    for r in rels {
         let path = resolve_rel_target(slide, &r.target)?;
         let ct = types
             .children

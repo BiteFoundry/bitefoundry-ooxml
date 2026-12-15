@@ -65,7 +65,7 @@ pub fn merge_deck(
     t.fix_comments(&parts, &ids)?;
     slide_ops::refresh_slide_number_fields(&mut t.w, main)?;
     let notes = ids.iter().map(|id| format!("slide {id}")).collect();
-    finish(t.w, main, opts, notes)
+    finish(target, t.w, opts, notes)
 }
 
 /// One standalone `.pptx` per group of slide IDs, holding those slides in that order.
@@ -153,14 +153,96 @@ pub fn insert_shape_snapshot(
     t.slides.insert(from.to_ascii_lowercase(), part.clone());
     let xml = t.src.read_utf8(from)?;
     let root = scan(&xml, None)?;
-    let source_tree = tree(&root)?;
-    let picked: Vec<&Element> = source_tree
+    let picked: Vec<&Element> = tree(&root)?
         .children
         .iter()
         .filter(|n| {
             !(n.uri == NS_PML && matches!(n.name.as_str(), "nvGrpSpPr" | "grpSpPr" | "extLst"))
         })
         .collect();
+    let added = paste(&mut t, from, &xml, &picked, &part, |_, _| false)?;
+    let notes = added.iter().map(|id| format!("shape {id}")).collect();
+    finish(target, t.w, opts, notes)
+}
+
+/// Copies of the top-level shapes `shape_ids` of `slide_id`, appended to the same slide
+/// (Ctrl+D). The copies get fresh shape IDs and share the slide's media, external links and
+/// slide jumps; charts, workbooks, SmartArt, embedded objects and other parts the copies could
+/// edit are copied with them. Connections between copied shapes follow them, others are
+/// dropped. Comments and animations stay with the originals. [EditReplay::notes] lists the new
+/// shape IDs as `shape N`. A shape kept in markup other than `sp`, `pic`, `grpSp`, `cxnSp`
+/// or `graphicFrame` is [PptxError::Unsupported]; [extract_shape_snapshot] copies it.
+pub fn duplicate_shapes(
+    deck: &PptxDeck,
+    slide_id: u32,
+    shape_ids: &[u32],
+    opts: &EditOptions,
+) -> Result<(PackagePatch, EditReplay)> {
+    let w = begin(deck, opts)?;
+    if shape_ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let part = deck.slide_part(slide_id)?.to_owned();
+    let mut t = Transfer::new(deck, w, deck.main_part())?;
+    for s in deck.slides() {
+        t.slides
+            .insert(s.part_path.to_ascii_lowercase(), s.part_path.clone());
+    }
+    t.shows = deck
+        .custom_shows()
+        .iter()
+        .map(|s| (s.id, Some(s.id)))
+        .collect();
+    let xml = t.src.read_utf8(&part)?;
+    let root = scan(&xml, None)?;
+    let (mut picked, mut found) = (vec![], vec![]);
+    for n in &tree(&root)?.children {
+        let id = nodes(n)
+            .find(|c| c.is(NS_PML, "cNvPr"))
+            .and_then(|c| c.num::<u32>("id"))
+            .filter(|id| shape_ids.contains(id));
+        let Some(id) = id.filter(|_| !matches!(n.name.as_str(), "nvGrpSpPr" | "grpSpPr")) else {
+            continue;
+        };
+        let kinds = ["sp", "pic", "grpSp", "cxnSp", "graphicFrame"];
+        if n.uri != NS_PML || !kinds.contains(&n.name.as_str()) {
+            return Err(PptxError::Unsupported(format!("duplicating <{}>", n.name)));
+        }
+        picked.push(n);
+        found.push(id);
+    }
+    if let Some(id) = shape_ids.iter().find(|id| !found.contains(id)) {
+        return Err(PptxError::NotFound(format!("shape {id}")));
+    }
+    let slides: BTreeSet<String> = t.slides.keys().cloned().collect();
+    // Media and slides are read-only from a shape, so the copies may share them.
+    let reuse = |r: &Relationship, path: Option<&str>| {
+        let Some(path) = path.map(str::to_ascii_lowercase) else {
+            return true;
+        };
+        let kind = r.rel_type.as_str();
+        let media = ["/image", "/audio", "/video", "/media"];
+        ((kind == REL_SLIDE || kind == REL_HYPERLINK) && slides.contains(&path))
+            || (media.iter().any(|m| kind.ends_with(m))
+                && !path.ends_with(".xml")
+                && !path.ends_with(".rels"))
+    };
+    let added = paste(&mut t, &part, &xml, &picked, &part, reuse)?;
+    let notes = added.iter().map(|id| format!("shape {id}")).collect();
+    finish(deck, t.w, opts, notes)
+}
+
+/// Append `picked`, top-level elements of `xml` on source part `from`, to `part` with fresh
+/// shape IDs; return the new top-level IDs. A relationship `reuse` accepts, given its resolved
+/// target (None when external), keeps its ID; the others are followed with their parts.
+fn paste(
+    t: &mut Transfer<'_, '_>,
+    from: &str,
+    xml: &str,
+    picked: &[&Element],
+    part: &str,
+    reuse: impl Fn(&Relationship, Option<&str>) -> bool,
+) -> Result<Vec<u32>> {
     let rels = t.src.read_rels(from)?;
     let mut used: BTreeSet<String> = picked
         .iter()
@@ -193,14 +275,16 @@ pub fn insert_shape_snapshot(
     }
     let mut ids = BTreeMap::new();
     for r in rels.iter().filter(|r| used.contains(&r.id)) {
-        let new = if r.is_external() {
-            Some(t.w.ensure_rel(&part, &r.rel_type, &r.target, true)?)
-        } else {
-            let path = resolve_rel_target(from, &r.target)?;
-            match t.follow(&part, r, &path)? {
-                Some(to) => Some(t.w.ensure_rel(&part, &r.rel_type, &to, false)?),
+        let path = (!r.is_external())
+            .then(|| resolve_rel_target(from, &r.target))
+            .transpose()?;
+        let new = match path {
+            _ if reuse(r, path.as_deref()) => Some(r.id.clone()),
+            None => Some(t.w.ensure_rel(part, &r.rel_type, &r.target, true)?),
+            Some(path) => match t.follow(part, r, &path)? {
+                Some(to) => Some(t.w.ensure_rel(part, &r.rel_type, &to, false)?),
                 None => None,
-            }
+            },
         };
         ids.insert(r.id.clone(), new);
     }
@@ -221,7 +305,7 @@ pub fn insert_shape_snapshot(
         t.w.stage(dest, splice(&model, edits)?);
     }
 
-    let dest_xml = t.w.read_utf8(&part)?;
+    let dest_xml = t.w.read_utf8(part)?;
     let dest_root = scan(&dest_xml, None)?;
     let dest_tree = tree(&dest_root)?;
     let mut next = shapes::next_shape_id(&dest_root);
@@ -240,12 +324,12 @@ pub fn insert_shape_snapshot(
     }
     let mut out = String::new();
     let mut added: Vec<u32> = vec![];
-    for s in &picked {
+    for s in picked {
         let mut edits: Vec<Change> = vec![];
         edit_tree(
             s,
             &mut |n| {
-                let mut open = n.open(&xml).to_owned();
+                let mut open = n.open(xml).to_owned();
                 for (key, id) in rel_attrs(n) {
                     match ids.get(id) {
                         Some(Some(new)) => open = patch_attr(&open, key, Some(new))?,
@@ -261,7 +345,7 @@ pub fn insert_shape_snapshot(
                         None => {}
                     }
                 }
-                Ok((open != n.open(&xml)).then_some(open))
+                Ok((open != n.open(xml)).then_some(open))
             },
             &mut edits,
         )?;
@@ -276,7 +360,7 @@ pub fn insert_shape_snapshot(
         if text.is_empty() {
             continue;
         }
-        out += &moved(&text, s, s.open(&xml), dest_tree);
+        out += &moved(&text, s, s.open(xml), dest_tree);
         added.extend(
             nodes(s)
                 .find(|n| n.is(NS_PML, "cNvPr"))
@@ -286,9 +370,8 @@ pub fn insert_shape_snapshot(
         );
     }
     let change = append(&dest_xml, dest_tree, out);
-    t.w.stage(&part, splice(&dest_xml, vec![change])?);
-    let notes = added.iter().map(|id| format!("shape {id}")).collect();
-    finish(t.w, main, opts, notes)
+    t.w.stage(part, splice(&dest_xml, vec![change])?);
+    Ok(added)
 }
 
 /// `p:embeddedFontLst` with the font parts it names.
@@ -379,12 +462,18 @@ fn begin<'a>(target: &'a PptxDeck, opts: &EditOptions) -> Result<WorkingParts<'a
 }
 
 fn finish(
+    deck: &PptxDeck,
     mut w: WorkingParts<'_>,
-    main: &str,
     opts: &EditOptions,
     notes: Vec<String>,
 ) -> Result<(PackagePatch, EditReplay)> {
-    crate::template::instantiate(&mut w, main, opts.strip_macros)?;
+    crate::template::instantiate_fast(
+        &mut w,
+        deck.main_part(),
+        opts.strip_macros,
+        deck.index.presentation_ct.as_deref(),
+        deck.has_vba_macros(),
+    )?;
     let (patch, mut replay) = w.into_patch_and_replay(opts.strip_signatures)?;
     replay.notes = notes;
     Ok((patch, replay))
