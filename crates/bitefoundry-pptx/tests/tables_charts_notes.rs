@@ -158,6 +158,7 @@ fn payload(kind: ChartKind, n: u8) -> ChartEditPayload {
                 "accent1".into(),
                 vec![ColorTransform::Tint(50000)],
             )),
+            ..Default::default()
         }]),
         workbook_bytes: Some(vec![n; 10]),
         ..Default::default()
@@ -345,22 +346,25 @@ fn chart_unsupported_siblings_and_direct_edit_guards() -> Result<()> {
     let other = upsert_chart(&mut w, S, None, None, &chart_kind(Col))?;
     let charts = read_charts(&w, S)?;
     let path = &charts[1].part_path;
-    for family in [
-        "pie3DChart",
-        "line3DChart",
-        "area3DChart",
-        "ofPieChart",
-        "radarChart",
-        "bubbleChart",
-        "stockChart",
-        "surfaceChart",
-        "surface3DChart",
-        "bar3DChart",
+    // Families without a ChartKind stay discoverable; the last one is staged
+    // for the edit guards below.
+    for (family, kind) in [
+        ("pie3DChart", Pie3D),
+        ("line3DChart", Line3D),
+        ("area3DChart", Area3D),
+        ("ofPieChart", OfPie),
+        ("radarChart", Radar),
+        ("bubbleChart", Bubble),
+        ("stockChart", Stock),
+        ("bar3DChart", Bar3D),
+        ("surfaceChart", Unsupported),
+        ("surface3DChart", Unsupported),
     ] {
         w.stage(path,format!(r#"<chartSpace xmlns="{CHART_NS}"><chart><plotArea><{family}/></plotArea></chart></chartSpace>"#));
         let summary = read_charts(&w, S)?.pop().unwrap();
-        assert_eq!(summary.kind, Unsupported);
-        assert_eq!(summary.raw_family.as_deref(), Some(family));
+        assert_eq!(summary.kind, kind);
+        let raw = (kind == Unsupported).then_some(family);
+        assert_eq!(summary.raw_family.as_deref(), raw);
     }
     let ex = "ppt/charts/chartEx1.xml";
     let rid = w.ensure_rel(
@@ -1073,7 +1077,7 @@ fn rich_cells_and_notes_keep_formatting_and_own_their_links() -> Result<()> {
             .replacen("<a:txBody>", r#"<a:txBody xmlns:local="urn:extra">"#, 1)
             .replacen("<p:txBody>", r#"<p:txBody xmlns:local="urn:extra">"#, 1)
             .replacen("<a:lstStyle/>", list, 1)
-            .replacen("<a:bodyPr ", r#"<a:bodyPr rot="60000" "#, 1)
+            .replacen("<a:bodyPr ", r#"<a:bodyPr forceAA="1" "#, 1)
             .replacen("<a:tcPr>", &format!("<a:tcPr {attrs}>"), 1);
         w.stage(path, src);
     }
@@ -1098,7 +1102,7 @@ fn rich_cells_and_notes_keep_formatting_and_own_their_links() -> Result<()> {
         for expected in [
             list,
             r#"xmlns:local="urn:extra""#,
-            r#"rot="60000""#,
+            r#"forceAA="1""#,
             r#"xml:space="preserve""#,
             "<a:br/>",
             "<a:fld ",

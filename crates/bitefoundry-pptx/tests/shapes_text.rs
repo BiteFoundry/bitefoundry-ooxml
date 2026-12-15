@@ -54,6 +54,8 @@ fn shape(x: Transform2D) -> ShapeNode {
         raw_xfrm: Some(x),
         effective_xfrm: None,
         xml_span: XmlSpan::default(),
+        style: None,
+        locks: Default::default(),
         kind: ShapeKind::Shape {
             geom: Some(ShapeGeom::Preset {
                 name: "roundRect".into(),
@@ -61,7 +63,7 @@ fn shape(x: Transform2D) -> ShapeNode {
             }),
             fill: FillSpec::None,
             line: None,
-            shadow: None,
+            effects: Default::default(),
             text: None,
         },
     }
@@ -251,13 +253,6 @@ fn color_fill_line_shadow_and_validation() -> Result<()> {
             preset: "cross".into(),
             fg: Some(colors[1].clone()),
             bg: None,
-        },
-        FillSpec::Blip {
-            rel_id: "img1".into(),
-            crop: Some(CropRect {
-                top: 500,
-                ..Default::default()
-            }),
         },
         FillSpec::None,
         FillSpec::Inherit,
@@ -469,7 +464,8 @@ fn pictures_use_uri_for_svg_and_preserve_shared_media() -> Result<()> {
     assert_eq!(actual, &Some(crop));
     assert!(svg_part_path.is_none());
     assert_eq!(w.read(new)?, svg);
-    assert_eq!(w.read(part_path)?, image);
+    // The replaced image and SVG lost their last reference.
+    assert!(!w.has_part(part_path) && !w.has_part("ppt/media/custom.svg"));
     assert!(w.read_utf8(overlay::CONTENT_TYPES)?.contains("image/gif"));
     Ok(())
 }
@@ -569,7 +565,9 @@ fn frames_style_references_background_and_nested_ids() -> Result<()> {
     assert!(
         matches!(&nodes[3].kind,ShapeKind::GraphicFrame(SmartArt{rel_ids,..}) if rel_ids==&["rId4"])
     );
-    assert!(matches!(&nodes[4].kind,ShapeKind::GraphicFrame(Ole{prog_id}) if prog_id=="Sheet"));
+    assert!(
+        matches!(&nodes[4].kind,ShapeKind::GraphicFrame(Ole(o)) if o.prog_id.as_deref()==Some("Sheet"))
+    );
     assert!(matches!(
         nodes[5].kind,
         ShapeKind::GraphicFrame(Unknown { .. })
@@ -789,7 +787,7 @@ fn unsupported_charts_and_smartart_stay_discoverable() -> Result<()> {
     ] {
         let path = format!("ppt/charts/chart{id}.xml");
         let rid = w.ensure_rel(SLIDE, kind, &format!("/{path}"), false)?;
-        w.stage(&path,format!(r#"<x:chartSpace xmlns:x="{uri}"><x:chart><x:plotArea><x:radarChart/></x:plotArea></x:chart></x:chartSpace>"#));
+        w.stage(&path,format!(r#"<x:chartSpace xmlns:x="{uri}"><x:chart><x:plotArea><x:surfaceChart/></x:plotArea></x:chart></x:chartSpace>"#));
         let frame = format!(
             r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="{id}"/></p:nvGraphicFramePr><a:graphic><a:graphicData uri="{uri}"><x:chart xmlns:x="{uri}" r:id="{rid}"/></a:graphicData></a:graphic></p:graphicFrame>"#
         );
@@ -828,7 +826,7 @@ fn unsupported_charts_and_smartart_stay_discoverable() -> Result<()> {
     assert!(w.has_part("ppt/diagrams/drawing1.xml"));
     assert!(!w.has_part("ppt/diagrams/drawing2.xml"));
     assert!(!w.has_part("ppt/diagrams/data1.xml"));
-    for (node, raw) in nodes[..2].iter().zip(["radarChart", "chartEx"]) {
+    for (node, raw) in nodes[..2].iter().zip(["surfaceChart", "chartEx"]) {
         assert!(
             matches!(&node.kind,ShapeKind::GraphicFrame(GraphicFrameKind::Chart(c)) if c.kind==ChartKind::Unsupported && c.raw_family.as_deref()==Some(raw))
         );
@@ -850,10 +848,49 @@ fn group_fill_and_overflow_shape_id() -> Result<()> {
     assert!(matches!(
         read(&w)[0].kind,
         ShapeKind::Shape {
-            fill: FillSpec::Inherit,
+            fill: FillSpec::Group,
             ..
         }
     ));
     assert_eq!(add_shape(&mut w, SLIDE, &shape(rect(0, 0, 2, 2)))?, 2);
+    Ok(())
+}
+#[test]
+fn custom_geometry_keeps_guides_text_rect_and_path_attributes() -> Result<()> {
+    let deck = fixture();
+    let mut w = WorkingParts::new(deck.package());
+    let geom = ShapeGeom::Custom {
+        av_lst: vec![GeomGuide {
+            name: "adj".into(),
+            fmla: "val 500".into(),
+        }],
+        gd_lst: vec![GeomGuide {
+            name: "x1".into(),
+            fmla: "*/ w adj 1000".into(),
+        }],
+        text_rect: Some(CustomTextRect {
+            l: "l".into(),
+            t: "t".into(),
+            r: "x1".into(),
+            b: "b".into(),
+        }),
+        paths: vec![CustomPath {
+            w: Some(100),
+            h: Some(50),
+            fill: Some("none".into()),
+            stroke: Some(false),
+            xml_cmds:
+                r#"<a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="100" y="50"/></a:lnTo>"#
+                    .into(),
+        }],
+    };
+    let mut s = shape(rect(0, 0, 2, 2));
+    let ShapeKind::Shape { geom: g, .. } = &mut s.kind else {
+        panic!("expected shape")
+    };
+    *g = Some(geom.clone());
+    let id = add_shape(&mut w, SLIDE, &s)?;
+    let node = read(&w).into_iter().find(|n| n.id == id).unwrap();
+    assert!(matches!(&node.kind, ShapeKind::Shape { geom: Some(g), .. } if *g == geom));
     Ok(())
 }

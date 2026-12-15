@@ -36,6 +36,8 @@ fn shape(name: &str, y: i64) -> Box<ShapeNode> {
         raw_xfrm: Some(bounds(y)),
         effective_xfrm: None,
         xml_span: XmlSpan::default(),
+        style: None,
+        locks: Default::default(),
         kind: ShapeKind::Shape {
             geom: Some(ShapeGeom::Preset {
                 name: "rect".into(),
@@ -43,7 +45,7 @@ fn shape(name: &str, y: i64) -> Box<ShapeNode> {
             }),
             fill: FillSpec::None,
             line: None,
-            shadow: None,
+            effects: Default::default(),
             text: Some(Box::new(body(name))),
         },
     })
@@ -87,6 +89,7 @@ fn batch_uses_live_slide_ids_and_replays_every_part() -> Result<()> {
                 text: body("Net sales"),
                 fill: FillSpec::None,
                 borders: Default::default(),
+                ..Default::default()
             }],
         }],
         ..Default::default()
@@ -384,7 +387,7 @@ fn real_workbook_and_owned_parts_follow_chart_and_slide_deletion() -> Result<()>
                 slide_id: 256,
                 shape_id: None,
                 xfrm: None,
-                payload: ChartEditPayload {
+                payload: Box::new(ChartEditPayload {
                     kind: Some(ChartKind::Line),
                     title: Some("Sales".into()),
                     series: Some(vec![ChartSeriesData {
@@ -395,7 +398,7 @@ fn real_workbook_and_owned_parts_follow_chart_and_slide_deletion() -> Result<()>
                     }]),
                     workbook_bytes: Some(book.to_vec()),
                     ..Default::default()
-                },
+                }),
             },
             SetNotes {
                 slide_id: 256,
@@ -422,7 +425,7 @@ fn real_workbook_and_owned_parts_follow_chart_and_slide_deletion() -> Result<()>
     assert_eq!(chart.series[0].values, [Some(10.)]);
     assert_eq!(
         source.shapes(256)?[0].kind,
-        ShapeKind::GraphicFrame(GraphicFrameKind::Chart(chart.clone()))
+        ShapeKind::GraphicFrame(GraphicFrameKind::Chart(Box::new(chart.clone())))
     );
     let workbook = chart.workbook_part.as_ref().unwrap();
     assert_eq!(source.package().read_part(workbook)?, book.as_slice());
@@ -650,14 +653,22 @@ fn drawing_order_picture_crop_and_related_styles() -> Result<()> {
             AddPicture {
                 slide_id: 256,
                 bytes: png,
+                svg_bytes: None,
                 xfrm: bounds(2_000_000),
+                alt_title: None,
                 alt_desc: Some("Logo".into()),
+                crop: None,
+                effects: Default::default(),
             },
             UpdatePicture {
                 slide_id: 256,
                 shape_id: 3,
                 bytes: None,
+                svg_bytes: None,
                 crop: Some(crop),
+                alt_title: None,
+                alt_desc: None,
+                effects: None,
             },
             ReorderShapeZ {
                 slide_id: 256,

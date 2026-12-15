@@ -1,4 +1,5 @@
 //! Header metadata only. No raster decoding or SVG rendering.
+use crate::MediaKind;
 use quick_xml::{events::Event, Reader};
 pub const EMU_PER_INCH: i64 = 914_400;
 pub const EMU_PER_PT: i64 = 12_700;
@@ -26,6 +27,7 @@ pub fn sniff_image(b: &[u8]) -> Option<ImageInfo> {
     };
     let be32 = |i: usize| Some(u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?));
     let le32 = |i: usize| Some(i32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
+    let le16i = |i: usize| Some(i16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?));
     let le24 = |i: usize| {
         Some(u32::from_le_bytes([
             *b.get(i)?,
@@ -84,6 +86,30 @@ pub fn sniff_image(b: &[u8]) -> Option<ImageInfo> {
             _ => return None,
         };
         (w, h, "image/webp")
+    } else if b.starts_with(b"II*\0") || b.starts_with(b"MM\0*") {
+        let (w, h) = tiff_size(b)?;
+        (w, h, "image/tiff")
+    } else if le32(0)? == 1 && b.get(40..44)? == b" EMF" {
+        // rclFrame, in 0.01 mm, at 96 DPI.
+        let px = |lo: usize, hi: usize| {
+            let v = (i64::from(le32(hi)?) - i64::from(le32(lo)?)) * 96 / 2540;
+            u32::try_from(v).ok()
+        };
+        (px(24, 32)?, px(28, 36)?, "image/x-emf")
+    } else if b.starts_with(&[0xd7, 0xcd, 0xc6, 0x9a]) {
+        // Aldus placeable header: bounding box in units per inch.
+        let inch = i32::from(le16i(14)?.max(1));
+        let px = |lo: usize, hi: usize| {
+            u32::try_from((i32::from(le16i(hi)?) - i32::from(le16i(lo)?)) * 96 / inch).ok()
+        };
+        (px(6, 10)?, px(8, 12)?, "image/x-wmf")
+    } else if matches!(le16(0)?, 1 | 2) && le16(2)? == 9 && matches!(le16(4)?, 0x100 | 0x300) {
+        // A standard metafile header has no size.
+        return Some(ImageInfo {
+            width: 0,
+            height: 0,
+            mime: "image/x-wmf",
+        });
     } else {
         let [_, _, w, h] = svg_view_box(b)?;
         (w.ceil() as u32, h.ceil() as u32, "image/svg+xml")
@@ -94,6 +120,117 @@ pub fn sniff_image(b: &[u8]) -> Option<ImageInfo> {
         mime,
     })
 }
+fn tiff_size(b: &[u8]) -> Option<(u32, u32)> {
+    let le = b[0] == b'I';
+    let u16_at = |i: usize| {
+        let s = b.get(i..i + 2)?.try_into().ok()?;
+        Some(u32::from(if le {
+            u16::from_le_bytes(s)
+        } else {
+            u16::from_be_bytes(s)
+        }))
+    };
+    let u32_at = |i: usize| {
+        let s = b.get(i..i + 4)?.try_into().ok()?;
+        Some(if le {
+            u32::from_le_bytes(s)
+        } else {
+            u32::from_be_bytes(s)
+        })
+    };
+    let ifd = u32_at(4)? as usize;
+    let (mut width, mut height) = (None, None);
+    for n in 0..u16_at(ifd)? as usize {
+        let entry = ifd + 2 + n * 12;
+        let value = match u16_at(entry + 2)? {
+            3 => u16_at(entry + 8)?,
+            4 => u32_at(entry + 8)?,
+            _ => continue,
+        };
+        match u16_at(entry)? {
+            256 => width = Some(value),
+            257 => height = Some(value),
+            _ => {}
+        }
+    }
+    Some((width?, height?))
+}
+
+/// File extensions and content types for parts under ppt/media.
+pub const FORMATS: &[(&str, &str)] = &[
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("jpeg", "image/jpeg"),
+    ("gif", "image/gif"),
+    ("bmp", "image/bmp"),
+    ("webp", "image/webp"),
+    ("tif", "image/tiff"),
+    ("tiff", "image/tiff"),
+    ("emf", "image/x-emf"),
+    ("wmf", "image/x-wmf"),
+    ("svg", "image/svg+xml"),
+    ("mp4", "video/mp4"),
+    ("m4a", "audio/mp4"),
+    ("mp3", "audio/mpeg"),
+    ("wav", "audio/wav"),
+    ("ogg", "audio/ogg"),
+    ("webm", "video/webm"),
+    ("wmv", "video/x-ms-wmv"),
+    ("wma", "audio/x-ms-wma"),
+    ("mov", "video/quicktime"),
+];
+pub fn extension_for(mime: &str) -> Option<&'static str> {
+    FORMATS
+        .iter()
+        .find(|(_, m)| m.eq_ignore_ascii_case(mime))
+        .map(|(e, _)| *e)
+}
+pub fn mime_for(ext: &str) -> Option<&'static str> {
+    let ext = ext.trim_start_matches('.');
+    FORMATS
+        .iter()
+        .find(|(e, _)| e.eq_ignore_ascii_case(ext))
+        .map(|(_, m)| *m)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MediaFormat {
+    pub kind: MediaKind,
+    pub mime: &'static str,
+}
+
+const ASF: [u8; 16] = [
+    0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c,
+];
+
+/// Audio or video container from its signature.
+pub fn sniff_media(b: &[u8]) -> Option<MediaFormat> {
+    use MediaKind::*;
+    let at = |i: usize, s: &[u8]| b.get(i..i + s.len()) == Some(s);
+    let (kind, mime) = if at(4, b"ftyp") {
+        match b.get(8..12)? {
+            b"M4A " | b"M4B " => (Audio, "audio/mp4"),
+            b"qt  " => (Video, "video/quicktime"),
+            _ => (Video, "video/mp4"),
+        }
+    } else if at(4, b"moov") || at(4, b"mdat") || at(4, b"wide") {
+        (Video, "video/quicktime")
+    } else if b.starts_with(b"ID3") || (b.first() == Some(&0xff) && b.get(1)? & 0xe6 == 0xe2) {
+        (Audio, "audio/mpeg")
+    } else if b.starts_with(b"RIFF") && at(8, b"WAVE") {
+        (Audio, "audio/wav")
+    } else if b.starts_with(b"OggS") {
+        (Audio, "audio/ogg")
+    } else if b.starts_with(b"\x1a\x45\xdf\xa3") && b.windows(4).take(64).any(|w| w == b"webm") {
+        (Video, "video/webm")
+    } else if b.starts_with(&ASF) {
+        (Video, "video/x-ms-wmv")
+    } else {
+        return None;
+    };
+    Some(MediaFormat { kind, mime })
+}
+
 pub fn svg_view_box(b: &[u8]) -> Option<[f64; 4]> {
     let mut rd = Reader::from_str(std::str::from_utf8(b).ok()?);
     loop {

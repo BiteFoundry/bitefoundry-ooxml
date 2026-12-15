@@ -264,8 +264,23 @@ pub fn blank_presentation_bytes() -> Result<Vec<u8>> {
     let styles = ["titleStyle", "bodyStyle", "otherStyle"]
         .map(text_style)
         .concat();
+    // Layout titles and slide footers inherit these anchors and positions.
+    let master_title = title.replace("<a:bodyPr/>", r#"<a:bodyPr anchor="ctr"/>"#);
+    let footers = [
+        ("dt", 10, 600000, "l"),
+        ("ftr", 11, 4038600, "ctr"),
+        ("sldNum", 12, 8848800, "r"),
+    ]
+    .map(|(kind, idx, x, align)| {
+        let width = if kind == "ftr" { 4114800 } else { 2743200 };
+        placeholder(kind, idx, [x, 6356350, width, 365125], false).replace(
+            "<a:bodyPr/><a:lstStyle/>",
+            &format!(r#"<a:bodyPr anchor="ctr"/><a:lstStyle><a:lvl1pPr algn="{align}"><a:defRPr sz="1200"/></a:lvl1pPr></a:lstStyle>"#),
+        )
+    })
+    .concat();
     w.stage(master,format!(r#"<p:sldMaster {ns}><p:cSld><p:bg><p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef></p:bg>
- <p:spTree>{TREE}{title}{body}</p:spTree></p:cSld>{MAP}<p:sldLayoutIdLst>{ids}</p:sldLayoutIdLst>
+ <p:spTree>{TREE}{master_title}{body}{footers}</p:spTree></p:cSld>{MAP}<p:sldLayoutIdLst>{ids}</p:sldLayoutIdLst>
  <p:txStyles>{styles}</p:txStyles></p:sldMaster>"#));
     let img = placeholder("sldImg", 2, [1143000, 685800, 4572000, 2571750], false);
     let text = placeholder("body", 3, [685800, 3429000, 5486400, 4114800], false);
