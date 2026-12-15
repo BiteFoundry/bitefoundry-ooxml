@@ -1074,7 +1074,7 @@ fn rich_cells_and_notes_keep_formatting_and_own_their_links() -> Result<()> {
             .replacen("<a:txBody>", r#"<a:txBody xmlns:local="urn:extra">"#, 1)
             .replacen("<p:txBody>", r#"<p:txBody xmlns:local="urn:extra">"#, 1)
             .replacen("<a:lstStyle/>", list, 1)
-            .replacen("<a:bodyPr ", r#"<a:bodyPr rot="60000" "#, 1)
+            .replacen("<a:bodyPr ", r#"<a:bodyPr forceAA="1" "#, 1)
             .replacen("<a:tcPr>", &format!("<a:tcPr {attrs}>"), 1);
         w.stage(path, src);
     }
@@ -1099,7 +1099,7 @@ fn rich_cells_and_notes_keep_formatting_and_own_their_links() -> Result<()> {
         for expected in [
             list,
             r#"xmlns:local="urn:extra""#,
-            r#"rot="60000""#,
+            r#"forceAA="1""#,
             r#"xml:space="preserve""#,
             "<a:br/>",
             "<a:fld ",

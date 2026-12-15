@@ -247,6 +247,7 @@ pub fn parse(xml: &str) -> Result<Element> {
             NS_P15,
             NS_P159,
             NS_P188,
+            NS_A14,
             NS_SVG_BLIP,
             NS_CHART_EX,
         ]),
