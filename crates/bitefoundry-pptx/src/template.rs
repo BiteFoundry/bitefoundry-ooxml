@@ -11,7 +11,7 @@ pub fn has_vba_macros(pkg: &OpcPackage, main: &str) -> Result<bool> {
     has_project(&WorkingParts::new(pkg), main)
 }
 
-fn has_project(w: &WorkingParts<'_>, main: &str) -> Result<bool> {
+pub(crate) fn has_project(w: &WorkingParts<'_>, main: &str) -> Result<bool> {
     for r in w.read_rels(main)? {
         if !r.is_external()
             && r.rel_type.ends_with("/vbaProject")
@@ -75,6 +75,26 @@ pub fn presentation_content_type(w: &WorkingParts<'_>, main: &str) -> Result<Opt
         })
         .and_then(|n| n.attr("ContentType"))
         .map(Into::into))
+}
+
+/// [instantiate], skipped for a .pptx without macros whose content types and main
+/// relationships this batch leaves alone. `base_ct` and `base_has_vba` describe the package.
+pub(crate) fn instantiate_fast(
+    w: &mut WorkingParts<'_>,
+    main: &str,
+    strip_macros: bool,
+    base_ct: Option<&str>,
+    base_has_vba: bool,
+) -> Result<()> {
+    if !strip_macros
+        && !base_has_vba
+        && base_ct == Some(PPTX_CT)
+        && w.stamp(CONTENT_TYPES) == 0
+        && w.stamp(&rels_path_for(main)) == 0
+    {
+        return Ok(());
+    }
+    instantiate(w, main, strip_macros)
 }
 
 /// Instantiate .potx/.potm/.ppsx/.ppsm as a presentation.

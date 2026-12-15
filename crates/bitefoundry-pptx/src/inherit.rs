@@ -9,7 +9,7 @@ use crate::{
     xml_util::*,
     PptxDeck,
 };
-use bitefoundry_opc::{related_part, resolve_rel_target, OpcPackage};
+use bitefoundry_opc::{resolve_rel_target, Relationship};
 
 #[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -420,11 +420,26 @@ fn resolve_placeholders(
         })
         .collect()
 }
-fn related(pkg: &OpcPackage, source: &str, kind: &str) -> Result<Option<String>> {
-    Ok(related_part(pkg, source, kind)?.map(|p| pkg.find_part_ci(&p).unwrap_or(&p).to_owned()))
+fn related(w: &WorkingParts<'_>, source: &str, kind: &str) -> Result<Option<String>> {
+    rel_part(w, source, &w.read_rels(source)?, kind)
 }
-fn read(pkg: &OpcPackage, part: &str) -> Result<Element> {
-    parse(&pkg.read_part_xml_utf8(part)?)
+/// The first internal target of `kind` among `source`'s `rels`, spelled as stored.
+fn rel_part(
+    w: &WorkingParts<'_>,
+    source: &str,
+    rels: &[Relationship],
+    kind: &str,
+) -> Result<Option<String>> {
+    let Some(r) = rels.iter().find(|r| !r.is_external() && r.rel_type == kind) else {
+        return Ok(None);
+    };
+    let part = resolve_rel_target(source, &r.target)?;
+    Ok(Some(
+        w.pkg().find_part_ci(&part).unwrap_or(&part).to_owned(),
+    ))
+}
+fn read(w: &WorkingParts<'_>, part: &str) -> Result<Element> {
+    parse(&w.read_utf8(part)?)
 }
 fn size(n: Option<&Element>, (cx, cy): (i64, i64)) -> SlideSize {
     SlideSize {
@@ -436,7 +451,7 @@ fn size(n: Option<&Element>, (cx, cy): (i64, i64)) -> SlideSize {
 fn name(root: &Element) -> Option<String> {
     root.p("cSld")?.attr("name").map(Into::into)
 }
-fn title(root: &Element) -> Option<String> {
+pub(crate) fn title(root: &Element) -> Option<String> {
     let shapes = placeholders(root);
     let ph = shapes.iter().find(|p| role(&p.key.kind) == "title")?;
     let lines = ph
@@ -468,13 +483,13 @@ fn list<'a>(root: &'a Element, container: &str, tag: &'a str) -> impl Iterator<I
         .filter(move |n| n.is(NS_PML, tag))
 }
 fn ids(
-    pkg: &OpcPackage,
+    w: &WorkingParts<'_>,
     path: &str,
     node: &Element,
     tag: &str,
     kind: &str,
 ) -> Result<Vec<(u32, String, String)>> {
-    let rels = WorkingParts::new(pkg).read_rels(path)?;
+    let rels = w.read_rels(path)?;
     list(node, &format!("{tag}Lst"), tag)
         .map(|n| {
             let id = n.attr_ns(NS_REL, "id").unwrap_or_default();
@@ -483,7 +498,8 @@ fn ids(
                 .find(|r| r.id == id && r.rel_type == kind && !r.is_external())
                 .ok_or_else(|| PptxError::NotFound(format!("{path} relationship {id}")))?;
             let target = resolve_rel_target(path, &rel.target)?;
-            let part = pkg
+            let part = w
+                .pkg()
                 .find_part_ci(&target)
                 .ok_or(PptxError::NotFound(target))?;
             Ok((n.num("id").unwrap_or_default(), id.into(), part.into()))
@@ -491,7 +507,7 @@ fn ids(
         .collect()
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Index {
     pub summary: PresentationSummary,
     pub sections: Vec<SectionInfo>,
@@ -500,9 +516,11 @@ pub(crate) struct Index {
     pub layouts: Vec<LayoutInfo>,
     pub slides: Vec<SlideInfo>,
     pub defaults: TextStyleCascade,
+    /// The main part's content type, for [crate::template::instantiate_fast].
+    pub presentation_ct: Option<String>,
 }
-pub(crate) fn index(pkg: &OpcPackage, path: &str) -> Result<Index> {
-    let root = read(pkg, path)?;
+pub(crate) fn index(w: &WorkingParts<'_>, path: &str) -> Result<Index> {
+    let root = read(w, path)?;
     if !root.is(NS_PML, "presentation") {
         return Err(PptxError::InvalidPptx("expected presentation root".into()));
     }
@@ -537,12 +555,11 @@ pub(crate) fn index(pkg: &OpcPackage, path: &str) -> Result<Index> {
                 .collect(),
         });
     }
-    for (id, rel_id, part_path) in ids(pkg, path, &root, "sldMasterId", REL_SLIDE_MASTER)? {
-        let master = read(pkg, &part_path)?;
+    for (id, rel_id, part_path) in ids(w, path, &root, "sldMasterId", REL_SLIDE_MASTER)? {
+        let master = read(w, &part_path)?;
         let mut layout_parts = Vec::new();
-        for (id, rel_id, layout) in ids(pkg, &part_path, &master, "sldLayoutId", REL_SLIDE_LAYOUT)?
-        {
-            let tree = read(pkg, &layout)?;
+        for (id, rel_id, layout) in ids(w, &part_path, &master, "sldLayoutId", REL_SLIDE_LAYOUT)? {
+            let tree = read(w, &layout)?;
             let placeholders = resolve_placeholders(
                 &layout,
                 &tree,
@@ -569,14 +586,16 @@ pub(crate) fn index(pkg: &OpcPackage, path: &str) -> Result<Index> {
             id,
             rel_id,
             name: name(&master),
-            theme_part: related(pkg, &part_path, REL_THEME)?,
+            theme_part: related(w, &part_path, REL_THEME)?,
             part_path,
             layout_parts,
         });
     }
-    for (slide_id, rel_id, part_path) in ids(pkg, path, &root, "sldId", REL_SLIDE)? {
-        let slide = read(pkg, &part_path)?;
-        let layout_part = related(pkg, &part_path, REL_SLIDE_LAYOUT)?;
+    for (slide_id, rel_id, part_path) in ids(w, path, &root, "sldId", REL_SLIDE)? {
+        let slide = read(w, &part_path)?;
+        let rels = w.read_rels(&part_path)?;
+        let layout_part = rel_part(w, &part_path, &rels, REL_SLIDE_LAYOUT)?;
+        let notes_part = rel_part(w, &part_path, &rels, REL_NOTES_SLIDE)?;
         let layout_name = ix
             .layouts
             .iter()
@@ -589,7 +608,7 @@ pub(crate) fn index(pkg: &OpcPackage, path: &str) -> Result<Index> {
             hidden: !slide.flag("show").unwrap_or(true),
             layout_part,
             layout_name,
-            notes_part: related(pkg, &part_path, REL_NOTES_SLIDE)?,
+            notes_part,
             section: ix
                 .sections
                 .iter()
@@ -606,7 +625,7 @@ pub(crate) fn index(pkg: &OpcPackage, path: &str) -> Result<Index> {
         slide_count: ix.slides.len(),
         master_count: ix.masters.len(),
         layout_count: ix.layouts.len(),
-        notes_master_parts: ids(pkg, path, &root, "notesMasterId", REL_NOTES_MASTER)?
+        notes_master_parts: ids(w, path, &root, "notesMasterId", REL_NOTES_MASTER)?
             .into_iter()
             .map(|(_, _, p)| p)
             .collect(),
@@ -614,32 +633,54 @@ pub(crate) fn index(pkg: &OpcPackage, path: &str) -> Result<Index> {
             attributes: n.attrs.clone(),
             xml_span: n.span,
         }),
-        digitally_signed: pkg.is_digitally_signed()?.is_some(),
-        has_vba_macros: crate::template::has_vba_macros(pkg, path)?,
+        digitally_signed: w.pkg().is_digitally_signed()?.is_some(),
+        has_vba_macros: crate::template::has_project(w, path)?,
     };
+    // Only a shortcut: without it, instantiate_fast reads the content types itself.
+    ix.presentation_ct = crate::template::presentation_content_type(w, path)
+        .ok()
+        .flatten();
     Ok(ix)
 }
 impl PptxDeck {
-    pub fn resolve_slide_inheritance(&self, slide_id: u32) -> Result<SlideInheritance> {
-        let slide = self
-            .slides()
+    fn slide_info(&self, slide_id: u32) -> Result<&SlideInfo> {
+        self.slides()
             .iter()
             .find(|s| s.slide_id == slide_id)
-            .ok_or_else(|| PptxError::NotFound(format!("slide {slide_id}")))?;
-        let pkg = self.package();
-        let master = match &slide.layout_part {
-            Some(l) => related(pkg, l, REL_SLIDE_MASTER)?,
-            None => None,
-        };
+            .ok_or_else(|| PptxError::NotFound(format!("slide {slide_id}")))
+    }
+    pub fn resolve_slide_inheritance(&self, slide_id: u32) -> Result<SlideInheritance> {
+        let w = self.working_parts();
         let notes = |p: &str| {
-            let master = related(pkg, p, REL_NOTES_MASTER)?
+            let master = related(&w, p, REL_NOTES_MASTER)?
                 .or_else(|| self.summary().notes_master_parts.first().cloned());
-            self.resolve_part(p, None, master, true)
+            self.resolve_part(&w, p, None, master, true)
         };
         Ok(SlideInheritance {
-            slide: self.resolve_part(&slide.part_path, slide.layout_part.clone(), master, false)?,
-            notes: slide.notes_part.as_deref().map(notes).transpose()?,
+            slide: self.resolve_slide_only_inheritance(slide_id)?,
+            notes: self
+                .slide_info(slide_id)?
+                .notes_part
+                .as_deref()
+                .map(notes)
+                .transpose()?,
         })
+    }
+    /// The slide half of [PptxDeck::resolve_slide_inheritance].
+    pub(crate) fn resolve_slide_only_inheritance(&self, slide_id: u32) -> Result<Inheritance> {
+        let slide = self.slide_info(slide_id)?;
+        let w = self.working_parts();
+        let master = match &slide.layout_part {
+            Some(l) => related(&w, l, REL_SLIDE_MASTER)?,
+            None => None,
+        };
+        self.resolve_part(
+            &w,
+            &slide.part_path,
+            slide.layout_part.clone(),
+            master,
+            false,
+        )
     }
     /// The notes pages' header and footer flags, from the first notes master.
     pub fn notes_header_footer(&self) -> Result<Option<HeaderFooterSpec>> {
@@ -650,48 +691,52 @@ impl PptxDeck {
     }
     /// A slide master or layout part against its own chain, for reading its shapes.
     pub(crate) fn resolve_owner(&self, part: &str) -> Result<Inheritance> {
-        let master =
-            related(self.package(), part, REL_SLIDE_MASTER)?.unwrap_or_else(|| part.into());
-        self.resolve_part(part, None, Some(master), false)
+        let w = self.working_parts();
+        let master = related(&w, part, REL_SLIDE_MASTER)?.unwrap_or_else(|| part.into());
+        self.resolve_part(&w, part, None, Some(master), false)
     }
     fn resolve_part(
         &self,
+        w: &WorkingParts<'_>,
         path: &str,
         layout_part: Option<String>,
         master_part: Option<String>,
         notes: bool,
     ) -> Result<Inheritance> {
-        let pkg = self.package();
         let theme_part = if let Some(m) = &master_part {
-            related(pkg, m, REL_THEME)?
+            related(w, m, REL_THEME)?
         } else {
             None
         };
         let mut theme = match &theme_part {
-            Some(t) => Theme::parse(&pkg.read_part_xml_utf8(t)?)?,
+            Some(t) => Theme::parse(&w.read_utf8(t)?)?,
             None => Theme::default(),
         };
         for part in [layout_part.as_deref(), Some(path)].into_iter().flatten() {
-            if let Some(o) = related(pkg, part, REL_THEME_OVERRIDE)? {
-                theme.apply_override(&pkg.read_part_xml_utf8(&o)?)?;
+            if let Some(o) = related(w, part, REL_THEME_OVERRIDE)? {
+                theme.apply_override(&w.read_utf8(&o)?)?;
             }
         }
-        let load = |p: Option<&str>| {
-            p.map(|p| read(pkg, p))
-                .transpose()
-                .map(Option::unwrap_or_default)
+        // Keep the text so a background is sliced from it, not read again.
+        let load = |p: Option<&str>| -> Result<(String, Element)> {
+            let Some(p) = p else {
+                return Ok(Default::default());
+            };
+            let xml = w.read_utf8(p)?;
+            let root = parse(&xml)?;
+            Ok((xml, root))
         };
-        let master = load(master_part.as_deref())?;
-        let layout = load(layout_part.as_deref())?;
-        let root = read(pkg, path)?;
+        let (master_xml, master) = load(master_part.as_deref())?;
+        let (layout_xml, layout) = load(layout_part.as_deref())?;
+        let (root_xml, root) = load(Some(path))?;
         let master_map = theme::color_map(&master, &ColorMap::new(), &ColorMap::new());
         let layout_map = theme::color_map(&layout, &master_map, &master_map);
         let color_map = theme::color_map(&root, &master_map, &layout_map);
         let mut background = None;
-        for (node, part) in [
-            (&root, Some(path)),
-            (&layout, layout_part.as_deref()),
-            (&master, master_part.as_deref()),
+        for (node, xml, part) in [
+            (&root, &root_xml, Some(path)),
+            (&layout, &layout_xml, layout_part.as_deref()),
+            (&master, &master_xml, master_part.as_deref()),
         ] {
             if let (Some(bg), Some(part)) = (node.p("cSld").and_then(|s| s.p("bg")), part) {
                 let fill = bg.p("bgRef").or_else(|| bg.p("bgPr")?.a("solidFill"));
@@ -701,7 +746,7 @@ impl PptxDeck {
                     style_index: bg.p("bgRef").and_then(|r| r.num("idx")),
                     color: fill.and_then(|f| f.children.iter().find_map(theme::parse_color)),
                     effective_color: None,
-                    xml: pkg.read_part_xml_utf8(part)?[bg.range()].into(),
+                    xml: xml[bg.range()].into(),
                 });
                 break;
             }
