@@ -146,6 +146,7 @@ fn series(n: &Element, kind: ChartKind) -> ChartSeriesData {
             .child(C, "spPr")
             .and_then(|sp| color_parent(sp, kind)?.a("solidFill"))
             .and_then(|f| f.children.iter().find_map(parse_color)),
+        ..Default::default()
     }
 }
 pub fn parse_chart(
@@ -172,11 +173,7 @@ pub fn parse_chart(
             } else {
                 family.name.clone()
             }),
-            grouping: None,
-            workbook_part: None,
-            external_data: false,
-            title: None,
-            series: vec![],
+            ..Default::default()
         });
     }
     check_point_budget(&root)?;
@@ -221,6 +218,7 @@ pub fn parse_chart(
             .filter(|n| n.is(C, "ser"))
             .map(|n| series(n, kind))
             .collect(),
+        ..Default::default()
     })
 }
 pub fn read_charts(w: &WorkingParts<'_>, slide: &str) -> Result<Vec<ChartSummary>> {
@@ -385,11 +383,15 @@ fn grouping(g: Option<ChartGrouping>, kind: ChartKind) -> String {
     };
     format!(r#"<c:grouping val="{val}"/>"#)
 }
+/// The chart families chart edits can write.
+fn editable(kind: ChartKind) -> bool {
+    matches!(kind, Col | Bar | Area | Pie | Doughnut | Line | Scatter)
+}
 fn family(
     kind: ChartKind,
     g: Option<ChartGrouping>,
     ids: &[u32],
-) -> (&'static str, String, String) {
+) -> Result<(&'static str, String, String)> {
     let tag = match kind {
         Col | Bar => "barChart",
         Area => "areaChart",
@@ -397,7 +399,7 @@ fn family(
         Doughnut => "doughnutChart",
         Line => "lineChart",
         Scatter => "scatterChart",
-        Unsupported => unreachable!("unsupported chart edit"),
+        _ => return Err(PptxError::Unsupported(format!("{kind:?} chart edit"))),
     };
     let mut out = String::new();
     if matches!(kind, Col | Bar) {
@@ -418,7 +420,7 @@ fn family(
     for id in ids {
         end += &format!(r#"<c:axId val="{id}"/>"#);
     }
-    (tag, out, end)
+    Ok((tag, out, end))
 }
 fn axes(kind: ChartKind, ids: &[u32]) -> String {
     let mut out = String::new();
@@ -783,7 +785,7 @@ fn update(xml: &str, p: &ChartEditPayload, summary: &ChartSummary) -> Result<Str
     }
     if kind != prev {
         let ids = convert_axes(area, old, kind, &mut edits);
-        let (tag, mut start, end) = family(kind, p.grouping.or(summary.grouping), &ids);
+        let (tag, mut start, end) = family(kind, p.grouping.or(summary.grouping), &ids)?;
         rename(xml, old, tag, &mut edits);
         if old.open(xml).ends_with("/>") {
             let prefix = tag_prefix(xml, old);
@@ -869,14 +871,14 @@ pub fn upsert_chart(
     xfrm: Option<Transform2D>,
     p: &ChartEditPayload,
 ) -> Result<u32> {
-    if p.kind == Some(Unsupported) {
+    if p.kind.is_some_and(|k| !editable(k)) {
         return Err(PptxError::Unsupported("chart family".into()));
     }
     let info = if let Some(id) = shape_id {
         let chart = charts_on_slide(w, slide, Some(id))?
             .pop()
             .ok_or_else(|| PptxError::NotFound(id.to_string()))?;
-        if chart.kind == Unsupported {
+        if !editable(chart.kind) {
             return Err(PptxError::Unsupported(chart.raw_family.unwrap_or_default()));
         }
         Some(chart)
@@ -923,7 +925,7 @@ pub fn upsert_chart(
         } else {
             &[1, 2]
         };
-        let (tag, start, end) = family(kind, p.grouping, ids);
+        let (tag, start, end) = family(kind, p.grouping, ids)?;
         xml = format!(
             r#"<c:chartSpace xmlns:c="{C}" xmlns:a="{NS_DML}" xmlns:r="{NS_REL}">{style}<c:chart>{heading}<c:plotArea><c:layout/><c:{tag}>{start}{ser}{end}</c:{tag}>{}</c:plotArea></c:chart></c:chartSpace>"#,
             axes(kind, ids)
