@@ -1,8 +1,9 @@
 //! Physical DrawingML grids, including the cells covered by each merge.
 use crate::{
     slide_ops::{append, nodes},
-    table_styles_catalog, text,
-    theme::{parse_color, ColorMap, Theme},
+    table_styles_catalog::{builtin_table_style, style_key},
+    text,
+    theme::{parse_color, ColorMap, StyleMatrix, Theme, ThemeStyle},
     types::*,
     xml_util::*,
     WorkingParts,
@@ -227,6 +228,9 @@ pub struct CellStyle {
     pub fill: FillSpec,
     pub borders: BTreeMap<String, LineSpec>,
     pub text: TextStyle,
+    /// Theme style references behind `fill` (key "fill") and `borders`, which
+    /// hold only the reference's color until a theme resolves them.
+    pub refs: BTreeMap<String, StyleMatrixRef>,
 }
 const SIDES: [(&str, &str); 4] = [
     ("lnL", "left"),
@@ -235,22 +239,22 @@ const SIDES: [(&str, &str); 4] = [
     ("lnB", "bottom"),
 ];
 fn properties(pr: &Element) -> CellStyle {
-    let reference = |n: &Element| {
-        if n.num::<u32>("idx") == Some(0) {
-            FillSpec::None
-        } else {
-            text::color(n).map(FillSpec::Solid).unwrap_or_default()
-        }
+    let reference = |n: &Element| StyleMatrixRef {
+        idx: n.num("idx").unwrap_or(0),
+        color: text::color(n),
+    };
+    let color = |r: &StyleMatrixRef| match (r.idx, &r.color) {
+        (0, _) => FillSpec::None,
+        (_, c) => c.clone().map(FillSpec::Solid).unwrap_or_default(),
     };
     let fill = pr.a("fill").unwrap_or(pr);
-    let mut style = CellStyle {
-        fill: fill
-            .a("fillRef")
-            .or_else(|| pr.a("fillRef"))
-            .map(reference)
-            .unwrap_or_else(|| text::parse_fill(fill)),
-        ..Default::default()
-    };
+    let mut style = CellStyle::default();
+    if let Some(r) = fill.a("fillRef").or_else(|| pr.a("fillRef")).map(reference) {
+        style.fill = color(&r);
+        style.refs.insert("fill".into(), r);
+    } else {
+        style.fill = text::parse_fill(fill);
+    }
     for (key, side) in SIDES
         .into_iter()
         .chain([("insideH", "insideH"), ("insideV", "insideV")])
@@ -258,14 +262,16 @@ fn properties(pr: &Element) -> CellStyle {
         let edge = pr.a("tcBdr").and_then(|b| b.a(side));
         if let Some(n) = pr.a(key).or_else(|| edge?.a("ln")) {
             style.borders.insert(key.into(), text::parse_line(n));
-        } else if let Some(n) = edge.and_then(|e| e.a("lnRef")) {
+        } else if let Some(r) = edge.and_then(|e| e.a("lnRef")).map(reference) {
+            let fill = color(&r);
             style.borders.insert(
                 key.into(),
                 LineSpec {
-                    fill: reference(n),
+                    fill,
                     ..Default::default()
                 },
             );
+            style.refs.insert(key.into(), r);
         }
     }
     style
@@ -274,6 +280,21 @@ fn properties(pr: &Element) -> CellStyle {
 pub struct TableStyleSet {
     pub default_id: Option<String>,
     pub styles: BTreeMap<String, BTreeMap<String, CellStyle>>,
+}
+impl TableStyleSet {
+    /// The style `id` names, matched case-insensitively with or without braces.
+    pub fn get(&self, id: &str) -> Option<&BTreeMap<String, CellStyle>> {
+        let key = style_key(id);
+        self.styles
+            .iter()
+            .find(|(k, _)| style_key(k) == key)
+            .map(|(_, v)| v)
+    }
+    /// The table's style, else the deck default: this set's, then Office's built-in one.
+    fn style_of(&self, t: &TableData) -> Option<&BTreeMap<String, CellStyle>> {
+        let id = t.style_id.as_deref().or(self.default_id.as_deref())?;
+        self.get(id).or_else(|| builtin_table_style(id))
+    }
 }
 pub fn parse_table_styles(xml: &str) -> Result<TableStyleSet> {
     let root = parse(xml)?;
@@ -287,7 +308,11 @@ pub fn parse_table_styles(xml: &str) -> Result<TableStyleSet> {
         };
         let map = set.styles.entry(id.to_owned()).or_default();
         for entry in &n.children {
-            let mut s = entry.a("tcStyle").map(properties).unwrap_or_default();
+            let mut s = if entry.name == "tblBg" {
+                properties(entry)
+            } else {
+                entry.a("tcStyle").map(properties).unwrap_or_default()
+            };
             if let Some(tx) = entry.a("tcTxStyle") {
                 let on_off = |k| match tx.attr(k) {
                     Some("on") => Some(true),
@@ -296,24 +321,75 @@ pub fn parse_table_styles(xml: &str) -> Result<TableStyleSet> {
                 };
                 s.text.bold = on_off("b");
                 s.text.italic = on_off("i");
+                let font_ref = tx.a("fontRef");
                 s.text.fill = tx
                     .children
                     .iter()
+                    .chain(font_ref.into_iter().flat_map(|f| &f.children))
                     .find_map(parse_color)
                     .map(FillSpec::Solid);
+                // Theme font tokens, which a theme resolves to faces.
+                let set = match font_ref.and_then(|f| f.attr("idx")) {
+                    Some("major") => "+mj",
+                    Some("minor") => "+mn",
+                    _ => "",
+                };
+                let font = tx.a("font");
+                for (face, name, kind) in [
+                    (&mut s.text.latin, "latin", "lt"),
+                    (&mut s.text.ea, "ea", "ea"),
+                    (&mut s.text.cs, "cs", "cs"),
+                ] {
+                    *face = match font.and_then(|f| f.a(name)?.attr("typeface")) {
+                        Some(typeface) => Some(typeface.into()),
+                        None if !set.is_empty() => Some(format!("{set}-{kind}")),
+                        None => None,
+                    };
+                }
             }
             map.insert(entry.name.clone(), s);
         }
     }
     Ok(set)
 }
+/// `s` with its theme style references and font tokens resolved by `theme`.
+fn themed(s: &CellStyle, theme: Option<&Theme>) -> CellStyle {
+    let mut s = s.clone();
+    let Some(theme) = theme else {
+        return s;
+    };
+    for (key, r) in std::mem::take(&mut s.refs) {
+        let kind = if key == "fill" {
+            StyleMatrix::Fill
+        } else {
+            StyleMatrix::Line
+        };
+        match theme.resolve_style_matrix(kind, &r) {
+            Some(ThemeStyle::Fill(f)) => s.fill = f,
+            Some(ThemeStyle::Line(l)) => {
+                s.borders.insert(key, l);
+            }
+            _ => {}
+        }
+    }
+    for face in [&mut s.text.latin, &mut s.text.ea, &mut s.text.cs]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(f) = theme.font(face, "").filter(|f| !f.is_empty()) {
+            *face = f.into()
+        }
+    }
+    s
+}
 pub fn resolve_cell_style(set: &TableStyleSet, t: &TableData, r: usize, c: usize) -> CellStyle {
     resolve_cell_style_with_theme(set, None, None, t, r, c)
 }
-/// Resolve a cell with the slide's theme, for built-in styles and scheme colors.
+/// Resolve a cell with the slide's theme, which resolves the style's theme
+/// style and font references. Colors stay scheme colors for the color map.
 pub fn resolve_cell_style_with_theme(
     set: &TableStyleSet,
-    _theme: Option<&Theme>,
+    theme: Option<&Theme>,
     _clr_map: Option<&ColorMap>,
     t: &TableData,
     r: usize,
@@ -323,67 +399,63 @@ pub fn resolve_cell_style_with_theme(
     let Some(cell) = t.rows.get(r).and_then(|r| r.cells.get(c)) else {
         return out;
     };
+    let (last_r, last_c) = (t.rows.len() - 1, t.cols_emu.len().saturating_sub(1));
+    // The last row and column the cell covers.
+    let r1 = r + cell.row_span.max(1) as usize - 1;
+    let c1 = c + cell.grid_span.max(1) as usize - 1;
     let fr = t.first_row && r == 0;
     let fc = t.first_col && c == 0;
-    let lr = t.last_row && r + 1 == t.rows.len();
-    let lc = t.last_col && c + 1 == t.cols_emu.len();
-    let id = t.style_id.as_ref().or(set.default_id.as_ref());
-    let builtin = id
-        .filter(|id| !set.styles.contains_key(*id))
-        .and_then(|id| table_styles_catalog::builtin_table_style(id));
-    if let Some(map) = id.and_then(|id| set.styles.get(id)).or(builtin.as_ref()) {
-        for (use_it, key) in [
-            (true, "wholeTbl"),
-            (
-                t.band_row,
-                if r % 2 == usize::from(t.first_row) {
-                    "band1H"
-                } else {
-                    "band2H"
-                },
-            ),
-            (
-                t.band_col,
-                if c % 2 == usize::from(t.first_col) {
-                    "band1V"
-                } else {
-                    "band2V"
-                },
-            ),
-            (lc, "lastCol"),
-            (fc, "firstCol"),
-            (lr, "lastRow"),
-            (lr && lc, "seCell"),
-            (lr && fc, "swCell"),
-            (fr, "firstRow"),
-            (fr && lc, "neCell"),
-            (fr && fc, "nwCell"),
-        ] {
-            if let Some(s) = map.get(key).filter(|_| use_it) {
-                if s.fill != FillSpec::Inherit {
-                    out.fill = s.fill.clone()
-                }
-                for (key, inside, applies) in [
-                    ("lnT", "insideH", r > 0),
-                    ("lnB", "insideH", r + 1 < t.rows.len()),
-                    ("lnL", "insideV", c > 0),
-                    ("lnR", "insideV", c + 1 < t.cols_emu.len()),
-                ] {
-                    if let Some(line) = s.borders.get(inside).filter(|_| applies) {
-                        out.borders.insert(key.into(), line.clone());
-                    }
-                }
-                for (key, _) in SIDES {
-                    if let Some(line) = s.borders.get(key) {
-                        out.borders.insert(key.into(), line.clone());
-                    }
-                }
-                out.text.bold = s.text.bold.or(out.text.bold);
-                out.text.italic = s.text.italic.or(out.text.italic);
-                if s.text.fill.is_some() {
-                    out.text.fill = s.text.fill.clone()
+    let lr = t.last_row && r == last_r;
+    let lc = t.last_col && c == last_c;
+    // Bands count body rows and columns only, from the first one.
+    let band_h = (t.band_row && !fr && !lr)
+        .then(|| ["band1H", "band2H"][(r - usize::from(t.first_row)) % 2]);
+    let band_v = (t.band_col && !fc && !lc)
+        .then(|| ["band1V", "band2V"][(c - usize::from(t.first_col)) % 2]);
+    // Each part with the rows and columns it covers: top, bottom, left, right.
+    let row = (r, r, 0, last_c);
+    let col = (0, last_r, c, c);
+    let one = (r, r, c, c);
+    let parts = [
+        (Some("wholeTbl"), (0, last_r, 0, last_c)),
+        (band_h, row),
+        (band_v, col),
+        (lc.then_some("lastCol"), col),
+        (fc.then_some("firstCol"), col),
+        (lr.then_some("lastRow"), row),
+        ((lr && lc).then_some("seCell"), one),
+        ((lr && fc).then_some("swCell"), one),
+        (fr.then_some("firstRow"), row),
+        ((fr && lc).then_some("neCell"), one),
+        ((fr && fc).then_some("nwCell"), one),
+    ];
+    if let Some(map) = set.style_of(t) {
+        for (key, (top, bottom, left, right)) in parts {
+            let Some(s) = key.and_then(|k| map.get(k)) else {
+                continue;
+            };
+            let s = themed(s, theme);
+            if s.fill != FillSpec::Inherit {
+                out.fill = s.fill
+            }
+            // A part's outer borders draw only on its own edges, and its inside
+            // borders between its cells.
+            for (key, inside, edge) in [
+                ("lnL", "insideV", c <= left),
+                ("lnR", "insideV", c1 >= right),
+                ("lnT", "insideH", r <= top),
+                ("lnB", "insideH", r1 >= bottom),
+            ] {
+                if let Some(line) = s.borders.get(if edge { key } else { inside }) {
+                    out.borders.insert(key.into(), line.clone());
                 }
             }
+            out.text.bold = s.text.bold.or(out.text.bold);
+            out.text.italic = s.text.italic.or(out.text.italic);
+            out.text.fill = s.text.fill.or(out.text.fill.take());
+            out.text.latin = s.text.latin.or(out.text.latin.take());
+            out.text.ea = s.text.ea.or(out.text.ea.take());
+            out.text.cs = s.text.cs.or(out.text.cs.take());
         }
     }
     if cell.fill != FillSpec::Inherit {
@@ -392,6 +464,24 @@ pub fn resolve_cell_style_with_theme(
     out.borders.extend(cell.borders.clone());
     out
 }
+/// The table's background: its own fill, else its style's `tblBg`.
+pub fn resolve_table_background(
+    set: &TableStyleSet,
+    theme: Option<&Theme>,
+    t: &TableData,
+) -> Option<FillSpec> {
+    t.tbl_bg.clone().or_else(|| {
+        let bg = set.style_of(t)?.get("tblBg")?;
+        Some(themed(bg, theme).fill)
+    })
+}
+const ANCHORS: [(TextAnchor, &str); 5] = [
+    (TextAnchor::Top, "t"),
+    (TextAnchor::Center, "ctr"),
+    (TextAnchor::Bottom, "b"),
+    (TextAnchor::Justified, "just"),
+    (TextAnchor::Distributed, "dist"),
+];
 /// Parse a standalone DrawingML table. Package reads also resolve its links.
 pub fn parse_table(tbl: &Element) -> TableData {
     parse_table_with_rels(tbl, "", &[], &BTreeMap::new())
@@ -414,15 +504,20 @@ pub(crate) fn parse_table_with_rels(
             .filter(|c| c.is(NS_DML, "gridCol"))
             .map(|n| n.num("w").unwrap_or_default())
             .collect(),
-        style_id: pr.and_then(|n| n.a("tableStyleId")).map(|n| n.text.clone()),
+        style_id: pr.and_then(|n| {
+            n.a("tableStyleId").map(|n| n.text.clone()).or_else(|| {
+                // An inline style is kept as written; its id names it.
+                n.a("tableStyle")?.attr("styleId").map(Into::into)
+            })
+        }),
         band_row: flag("bandRow"),
         band_col: flag("bandCol"),
         first_row: flag("firstRow"),
         first_col: flag("firstCol"),
         last_row: flag("lastRow"),
         last_col: flag("lastCol"),
-        tbl_bg: None,
-        rtl: false,
+        tbl_bg: pr.map(text::parse_fill).filter(|f| *f != FillSpec::Inherit),
+        rtl: flag("rtl"),
         rows: tbl
             .children
             .iter()
@@ -435,7 +530,11 @@ pub(crate) fn parse_table_with_rels(
                         .iter()
                         .filter(|n| n.is(NS_DML, "tc"))
                         .map(|c| {
-                            let s = c.a("tcPr").map(properties).unwrap_or_default();
+                            let pr = c.a("tcPr");
+                            let s = pr.map(properties).unwrap_or_default();
+                            let num = |key| pr.and_then(|n| n.num(key));
+                            let diagonal = |key| pr.and_then(|n| n.a(key)).map(text::parse_line);
+                            let anchor = pr.and_then(|n| n.attr("anchor"));
                             Ok(TableCell {
                                 grid_span: c.num("gridSpan").unwrap_or(1),
                                 row_span: c.num("rowSpan").unwrap_or(1),
@@ -448,7 +547,18 @@ pub(crate) fn parse_table_with_rels(
                                     .unwrap_or_default(),
                                 fill: s.fill,
                                 borders: s.borders,
-                                ..Default::default()
+                                mar_l_emu: num("marL"),
+                                mar_r_emu: num("marR"),
+                                mar_t_emu: num("marT"),
+                                mar_b_emu: num("marB"),
+                                anchor: ANCHORS
+                                    .iter()
+                                    .find(|(_, k)| Some(*k) == anchor)
+                                    .map(|(a, _)| a.clone()),
+                                anchor_ctr: pr.and_then(|n| n.flag("anchorCtr")),
+                                vert: pr.and_then(|n| n.attr("vert")).map(Into::into),
+                                diag_tl_br: diagonal("lnTlToBr"),
+                                diag_bl_tr: diagonal("lnBlToTr"),
                             })
                         })
                         .collect::<Result<_>>()?,
@@ -506,6 +616,46 @@ pub(crate) fn frame(
     w.stage(slide, splice(&xml, vec![append(&xml, tree, value)])?);
     Ok(id)
 }
+const CELL_ATTRS: [&str; 7] = [
+    "marL",
+    "marR",
+    "marT",
+    "marB",
+    "vert",
+    "anchor",
+    "anchorCtr",
+];
+const CELL_LINES: [&str; 6] = ["lnL", "lnR", "lnT", "lnB", "lnTlToBr", "lnBlToTr"];
+const CELL_FILLS: [&str; 6] = [
+    "noFill",
+    "solidFill",
+    "gradFill",
+    "blipFill",
+    "pattFill",
+    "grpFill",
+];
+/// A cell border, which takes `a:ln`'s content, so no group or picture fill.
+fn border_xml(key: &str, line: &LineSpec) -> Result<String> {
+    let ln = text::render_line_xml(line)?;
+    let inner = &ln["<a:ln".len()..ln.len() - "</a:ln>".len()];
+    Ok(format!("<a:{key}{inner}</a:{key}>"))
+}
+/// Declarations for prefixes in scope at `old` but not at the slide root, for
+/// content copied from it. The new table declares a and r itself.
+fn scoped(old: Option<&Element>, root: &Element) -> String {
+    let mut out = String::new();
+    for (prefix, uri) in old.into_iter().flat_map(|n| n.namespaces.iter()) {
+        if !matches!(prefix.as_str(), "a" | "r") && root.namespaces.get(prefix) != Some(uri) {
+            let key = if prefix.is_empty() {
+                "xmlns".into()
+            } else {
+                format!("xmlns:{prefix}")
+            };
+            out += &text::attr(&key, Some(uri));
+        }
+    }
+    out
+}
 pub fn set_table(
     w: &mut WorkingParts<'_>,
     slide: &str,
@@ -538,13 +688,40 @@ pub fn set_table(
         .into_iter()
         .flat_map(|t| &t.children)
         .filter(|n| n.is(NS_DML, "tr"));
+    let raw = |n: &Element| &xml[n.range()];
+    // Children of an old tcPr or tblPr this model does not edit, copied as written.
+    let kept = |pr: Option<&Element>, keep: &dyn Fn(&Element) -> bool| -> String {
+        pr.into_iter()
+            .flat_map(|p| &p.children)
+            .filter(|n| keep(n))
+            .map(raw)
+            .collect()
+    };
+    let old_pr = old.and_then(|t| t.a("tblPr"));
     let mut out = format!(
-        r#"<a:tbl xmlns:a="{NS_DML}" xmlns:r="{NS_REL}"><a:tblPr bandRow="{}" bandCol="{}" firstRow="{}" firstCol="{}" lastRow="{}" lastCol="{}">"#,
-        t.band_row, t.band_col, t.first_row, t.first_col, t.last_row, t.last_col
+        r#"<a:tbl xmlns:a="{NS_DML}" xmlns:r="{NS_REL}"><a:tblPr{}{} bandRow="{}" bandCol="{}" firstRow="{}" firstCol="{}" lastRow="{}" lastCol="{}">"#,
+        scoped(old_pr, &root),
+        if t.rtl { r#" rtl="1""# } else { "" },
+        t.band_row,
+        t.band_col,
+        t.first_row,
+        t.first_col,
+        t.last_row,
+        t.last_col
     );
-    if let Some(id) = &t.style_id {
+    out += &text::render_fill_xml(t.tbl_bg.as_ref().unwrap_or(&FillSpec::Inherit))?;
+    out += &kept(old_pr, &|n| {
+        matches!(n.name.as_str(), "effectLst" | "effectDag")
+    });
+    let inline = old_pr
+        .and_then(|p| p.a("tableStyle"))
+        .filter(|s| s.attr("styleId").map(style_key) == t.style_id.as_deref().map(style_key));
+    if let Some(style) = inline {
+        out += raw(style)
+    } else if let Some(id) = &t.style_id {
         out += &format!("<a:tableStyleId>{}</a:tableStyleId>", xml_escape_text(id))
     }
+    out += &kept(old_pr, &|n| n.name == "extLst");
     out += "</a:tblPr><a:tblGrid>";
     for width in &t.cols_emu {
         out += &format!(r#"<a:gridCol w="{width}"/>"#)
@@ -571,45 +748,61 @@ pub fn set_table(
             let tx = previous.and_then(|tc| tc.a("txBody"));
             let mut body = text::edited_body(w, slide, "a:txBody", &cell.text, tx, &xml, &ids)?;
             // Copied bodyPr/lstStyle can use prefixes scoped to the old table or cell.
-            if let Some(tx) = tx {
-                let mut open = String::from("<a:txBody");
-                for (prefix, uri) in tx.namespaces.iter() {
-                    if !matches!(prefix.as_str(), "a" | "r")
-                        && root.namespaces.get(prefix) != Some(uri)
-                    {
-                        let key = if prefix.is_empty() {
-                            "xmlns".into()
-                        } else {
-                            format!("xmlns:{prefix}")
-                        };
-                        open += &text::attr(&key, Some(uri));
-                    }
-                }
-                body.replace_range(.."<a:txBody".len(), &open);
+            if tx.is_some() {
+                body.replace_range(
+                    .."<a:txBody".len(),
+                    &format!("<a:txBody{}", scoped(tx, &root)),
+                );
             }
             out += &body;
             let pr = previous.and_then(|tc| tc.a("tcPr"));
-            out += "<a:tcPr";
-            for key in ["marL", "marR", "marT", "marB", "anchor"] {
-                out += &text::attr(key, pr.and_then(|n| n.attr(key)));
+            out += &format!("<a:tcPr{}", scoped(pr, &root));
+            let num = |v: Option<i64>| v.map(|v| v.to_string());
+            let anchor = ANCHORS
+                .iter()
+                .find(|(a, _)| Some(a) == cell.anchor.as_ref());
+            for (key, value) in [
+                ("marL", num(cell.mar_l_emu)),
+                ("marR", num(cell.mar_r_emu)),
+                ("marT", num(cell.mar_t_emu)),
+                ("marB", num(cell.mar_b_emu)),
+                ("vert", cell.vert.clone()),
+                ("anchor", anchor.map(|(_, k)| k.to_string())),
+                (
+                    "anchorCtr",
+                    cell.anchor_ctr.map(|v| u8::from(v).to_string()),
+                ),
+            ] {
+                out += &text::attr(key, value.as_deref());
             }
-            out += ">";
-            for (key, _) in SIDES {
-                if let Some(line) = cell.borders.get(key) {
-                    let tag = patch_attr(
-                        &format!("<a:{key}>"),
-                        "w",
-                        line.width_emu.map(|v| v.to_string()).as_deref(),
-                    )?;
-                    out += &patch_attr(&tag, "cap", line.cap.as_deref())?;
-                    out += &text::render_fill_xml(&line.fill)?;
-                    if let Some(d) = &line.dash {
-                        out += &format!(r#"<a:prstDash val="{}"/>"#, xml_escape_attr(d))
-                    }
-                    out += &format!("</a:{key}>");
+            for (key, value) in pr.into_iter().flat_map(|n| &n.attrs) {
+                if !CELL_ATTRS.contains(&key.as_str()) {
+                    out += &text::attr(key, Some(value));
                 }
             }
+            out += ">";
+            let diagonals = [
+                ("lnTlToBr", cell.diag_tl_br.as_ref()),
+                ("lnBlToTr", cell.diag_bl_tr.as_ref()),
+            ];
+            for (key, line) in SIDES
+                .into_iter()
+                .map(|(key, _)| (key, cell.borders.get(key)))
+                .chain(diagonals)
+            {
+                if let Some(line) = line {
+                    out += &border_xml(key, line)?;
+                }
+            }
+            // Schema order: borders, cell3D, fill, then headers and extLst.
+            let unmodeled = |n: &Element| {
+                !(n.uri == NS_DML
+                    && (CELL_LINES.contains(&n.name.as_str())
+                        || CELL_FILLS.contains(&n.name.as_str())))
+            };
+            out += &kept(pr, &|n| unmodeled(n) && n.name == "cell3D");
             out += &text::render_fill_xml(&cell.fill)?;
+            out += &kept(pr, &|n| unmodeled(n) && n.name != "cell3D");
             out += "</a:tcPr></a:tc>";
         }
         out += "</a:tr>";
