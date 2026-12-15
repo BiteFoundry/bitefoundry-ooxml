@@ -35,7 +35,7 @@ use std::io::{self, Cursor, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
@@ -168,11 +168,44 @@ impl From<ZipError> for OpcError {
     }
 }
 
-/// A checked OPC package, held in memory as its original (compressed) bytes.
-pub struct OpcPackage {
+/// Source of [`OpcPackage::revision`]: every distinct package view gets the next number.
+static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+
+/// The original archive a package was read from, shared by every view derived from it.
+#[derive(Clone)]
+struct BaseArchive {
     bytes: Arc<[u8]>,
     zip: ZipArchive<Cursor<Arc<[u8]>>>,
+    /// Inflated size of each entry, by physical index.
+    inflated_sizes: Arc<[u64]>,
+}
+
+/// Where the current bytes of one logical part live.
+#[derive(Clone)]
+enum PartSource {
+    /// The untouched entry at this physical index of the base archive.
+    Base(usize),
+    /// New bytes for a base entry; saving keeps the entry's compression method and timestamp.
+    ReplacedBase { base_index: usize, bytes: Arc<[u8]> },
+    /// A part added after the base entries; saved with default options.
+    Added(Arc<[u8]>),
+}
+
+/// A checked OPC package: its original (compressed) bytes plus any edits applied in memory
+/// with [`OpcPackage::apply_patch_in_memory`]. Cloning shares the original archive.
+#[derive(Clone)]
+pub struct OpcPackage {
+    base: BaseArchive,
+    cfg: OpcConfig,
+    /// Logical part order, aligned with `sources`.
     names: Vec<String>,
+    sources: Vec<PartSource>,
+    /// Total inflated size of the parts in this view.
+    unpacked_bytes: u64,
+    has_overlay: bool,
+    /// Cached `Ok` answer of [`OpcPackage::is_digitally_signed`] for this view.
+    signed_reason: Arc<OnceLock<Option<String>>>,
+    revision: u64,
 }
 
 impl OpcPackage {
@@ -222,6 +255,7 @@ impl OpcPackage {
             ));
         }
         let mut names = Vec::with_capacity(zip.len());
+        let mut inflated_sizes = Vec::with_capacity(zip.len());
         let mut seen = HashSet::new();
         let mut left = cfg.max_unpacked_bytes;
         for index in 0..zip.len() {
@@ -241,8 +275,22 @@ impl OpcPackage {
             }
             left -= inflated;
             names.push(name);
+            inflated_sizes.push(inflated);
         }
-        Ok(Self { bytes, zip, names })
+        Ok(Self {
+            sources: (0..names.len()).map(PartSource::Base).collect(),
+            names,
+            unpacked_bytes: cfg.max_unpacked_bytes - left,
+            base: BaseArchive {
+                bytes,
+                zip,
+                inflated_sizes: inflated_sizes.into(),
+            },
+            cfg,
+            has_overlay: false,
+            signed_reason: Arc::default(),
+            revision: NEXT_REVISION.fetch_add(1, Ordering::Relaxed),
+        })
     }
 
     /// Creates a new checked OPC package in memory from `(part_name, bytes)` entries.
@@ -264,12 +312,29 @@ impl OpcPackage {
         Self::from_bytes(zip_bytes, OpcConfig::default())
     }
 
-    /// The original compressed package bytes.
+    /// The original compressed package bytes (unchanged by in-memory edits).
     pub fn source_bytes(&self) -> &[u8] {
-        &self.bytes
+        &self.base.bytes
     }
 
-    /// Entry names in archive order.
+    /// The limits this package was opened with.
+    pub fn config(&self) -> OpcConfig {
+        self.cfg
+    }
+
+    /// Identifies this view: new for every opened package and every non-empty in-memory edit,
+    /// kept by `clone()` and by an in-memory edit that changes nothing.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Whether edits were applied in memory since the package was opened.
+    pub fn has_overlay(&self) -> bool {
+        self.has_overlay
+    }
+
+    /// Entry names in logical order: kept entries in archive order, then added parts in the
+    /// order they were added.
     pub fn entry_names(&self) -> &[String] {
         &self.names
     }
@@ -281,14 +346,18 @@ impl OpcPackage {
 
     /// The inflated bytes of part `name`.
     pub fn read_part(&self, name: &str) -> Result<Vec<u8>, OpcError> {
-        let index = self.index_of(name)?;
-        let mut zip = self.zip.clone();
-        let mut bytes = Vec::new();
-        let mut entry = zip.by_index(index)?;
-        entry
-            .read_to_end(&mut bytes)
-            .map_err(|e| io_error(name, e))?;
-        Ok(bytes)
+        match &self.sources[self.index_of(name)?] {
+            PartSource::Base(index) => {
+                let mut zip = self.base.zip.clone();
+                let mut bytes = Vec::new();
+                let mut entry = zip.by_index(*index)?;
+                entry
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| io_error(name, e))?;
+                Ok(bytes)
+            }
+            PartSource::ReplacedBase { bytes, .. } | PartSource::Added(bytes) => Ok(bytes.to_vec()),
+        }
     }
 
     /// Part `name` as UTF-8 XML text; refuses a part that declares `<!DOCTYPE>`.
@@ -303,7 +372,16 @@ impl OpcPackage {
 
     /// `Some(reason)` when the package has an `_xmlsignatures/` entry or a package relationship
     /// of type `.../digital-signature/origin` (which finds signatures stored under any path).
+    /// An `Ok` answer is cached for this view.
     pub fn is_digitally_signed(&self) -> Result<Option<String>, OpcError> {
+        if let Some(reason) = self.signed_reason.get() {
+            return Ok(reason.clone());
+        }
+        let reason = self.detect_signature()?;
+        Ok(self.signed_reason.get_or_init(|| reason).clone())
+    }
+
+    fn detect_signature(&self) -> Result<Option<String>, OpcError> {
         if let Some(name) = self.names.iter().find(|n| n.starts_with(SIGNATURE_PREFIX)) {
             return Ok(Some(format!("entry {name}")));
         }
@@ -325,34 +403,151 @@ impl OpcPackage {
     /// in written XML parts, patches naming missing parts, and added parts that are unsafe or
     /// already present.
     pub fn save_patched_to_bytes(&self, patch: &PackagePatch) -> Result<Vec<u8>, OpcError> {
-        let effective = self.effective_patch(patch)?;
-        let patch = effective.as_ref();
-        self.check_patch(patch)?;
-        let mut zip = self.zip.clone();
-        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-        for (index, name) in self.names.iter().enumerate() {
-            if patch.removed.contains(name) {
-                continue;
-            }
-            let entry = zip.by_index_raw(index)?;
-            let Some(bytes) = patch.modified.get(name) else {
-                writer.raw_copy_file(entry)?;
-                continue;
-            };
-            let options = SimpleFileOptions::default()
-                .compression_method(entry.compression())
-                .last_modified_time(entry.last_modified().unwrap_or_default());
-            writer.start_file(name.as_str(), options)?;
-            writer.write_all(bytes)?;
-        }
-        for (name, bytes) in &patch.added {
-            writer.start_file(name.as_str(), SimpleFileOptions::default())?;
-            writer.write_all(bytes)?;
-        }
-        Ok(writer.finish()?.into_inner())
+        self.apply_patch_in_memory(patch)?.serialize_view()
     }
 
-    fn effective_patch<'a>(
+    /// Applies `patch` to a new in-memory view of this package without building a ZIP; the view
+    /// reads and saves like the package [`OpcPackage::save_patched_to_bytes`] would produce.
+    /// Refuses what that refuses, and a view inflating past `max_unpacked_bytes`. A patch that
+    /// changes nothing returns a clone with the same [`OpcPackage::revision`].
+    pub fn apply_patch_in_memory(&self, patch: &PackagePatch) -> Result<Self, OpcError> {
+        let effective = self.resolve_effective_patch(patch)?;
+        let patch = effective.as_ref();
+        self.check_patch(patch)?;
+        if patch.modified.is_empty() && patch.removed.is_empty() && patch.added.is_empty() {
+            return Ok(self.clone());
+        }
+        self.compose_view(patch)
+    }
+
+    /// This view as package bytes: the original bytes when nothing was applied in memory,
+    /// otherwise the edited package, which is refused while the view is digitally signed.
+    pub fn to_zip_bytes(&self) -> Result<Vec<u8>, OpcError> {
+        if !self.has_overlay {
+            return self.within_compressed_budget(self.base.bytes.to_vec());
+        }
+        if let Some(why) = self.is_digitally_signed()? {
+            return Err(OpcError::DigitallySigned(why));
+        }
+        self.serialize_view()
+    }
+
+    /// `patch` (already resolved and checked) applied to a new view. Removed and replaced sizes
+    /// leave the unpacked budget before new sizes enter it.
+    fn compose_view(&self, patch: &PackagePatch) -> Result<Self, OpcError> {
+        let limit = self.cfg.max_unpacked_bytes;
+        let mut unpacked = self.unpacked_bytes;
+        let mut names = Vec::with_capacity(self.names.len() + patch.added.len());
+        let mut sources = Vec::with_capacity(names.capacity());
+        for (name, source) in self.names.iter().zip(&self.sources) {
+            let removed = patch.removed.contains(name);
+            let replaced = patch.modified.get(name);
+            if removed || replaced.is_some() {
+                unpacked -= self.part_size(source);
+            }
+            if removed {
+                continue;
+            }
+            names.push(name.clone());
+            sources.push(match (source, replaced) {
+                (_, None) => source.clone(),
+                (
+                    PartSource::Base(base_index) | PartSource::ReplacedBase { base_index, .. },
+                    Some(bytes),
+                ) => PartSource::ReplacedBase {
+                    base_index: *base_index,
+                    bytes: bytes.as_slice().into(),
+                },
+                (PartSource::Added(_), Some(bytes)) => PartSource::Added(bytes.as_slice().into()),
+            });
+        }
+        let replaced = patch
+            .modified
+            .iter()
+            .filter(|(n, _)| !patch.removed.contains(*n));
+        for (name, bytes) in replaced.chain(&patch.added) {
+            unpacked = unpacked
+                .checked_add(bytes.len() as u64)
+                .filter(|&total| total <= limit)
+                .ok_or_else(|| OpcError::UnpackedBudgetExceeded {
+                    entry: name.clone(),
+                    limit,
+                })?;
+        }
+        for (name, bytes) in &patch.added {
+            names.push(name.clone());
+            sources.push(PartSource::Added(bytes.as_slice().into()));
+        }
+        // Only `_rels/.rels` and `_xmlsignatures/` parts decide whether a view is signed.
+        let touches_signature = (patch.modified.keys().chain(&patch.removed))
+            .chain(patch.added.keys())
+            .any(|n| {
+                n.eq_ignore_ascii_case("_rels/.rels")
+                    || (n.as_bytes().get(..SIGNATURE_PREFIX.len()))
+                        .is_some_and(|p| p.eq_ignore_ascii_case(SIGNATURE_PREFIX.as_bytes()))
+            });
+        Ok(Self {
+            base: self.base.clone(),
+            cfg: self.cfg,
+            names,
+            sources,
+            unpacked_bytes: unpacked,
+            has_overlay: true,
+            signed_reason: if touches_signature {
+                Arc::default()
+            } else {
+                Arc::clone(&self.signed_reason)
+            },
+            revision: NEXT_REVISION.fetch_add(1, Ordering::Relaxed),
+        })
+    }
+
+    /// Writes this view: base entries are raw-copied, replaced ones keep their compression method
+    /// and timestamp, added ones use default options.
+    fn serialize_view(&self) -> Result<Vec<u8>, OpcError> {
+        let mut zip = self.base.zip.clone();
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, source) in self.names.iter().zip(&self.sources) {
+            match source {
+                PartSource::Base(index) => writer.raw_copy_file(zip.by_index_raw(*index)?)?,
+                PartSource::ReplacedBase { base_index, bytes } => {
+                    let entry = zip.by_index_raw(*base_index)?;
+                    let options = SimpleFileOptions::default()
+                        .compression_method(entry.compression())
+                        .last_modified_time(entry.last_modified().unwrap_or_default());
+                    writer.start_file(name.as_str(), options)?;
+                    writer.write_all(bytes)?;
+                }
+                PartSource::Added(bytes) => {
+                    writer.start_file(name.as_str(), SimpleFileOptions::default())?;
+                    writer.write_all(bytes)?;
+                }
+            }
+        }
+        self.within_compressed_budget(writer.finish()?.into_inner())
+    }
+
+    fn within_compressed_budget(&self, zip_bytes: Vec<u8>) -> Result<Vec<u8>, OpcError> {
+        if zip_bytes.len() as u64 > self.cfg.max_compressed_bytes {
+            return Err(OpcError::CompressedBudgetExceeded {
+                path: None,
+                limit: self.cfg.max_compressed_bytes,
+            });
+        }
+        Ok(zip_bytes)
+    }
+
+    fn part_size(&self, source: &PartSource) -> u64 {
+        match source {
+            PartSource::Base(index) => self.base.inflated_sizes[*index],
+            PartSource::ReplacedBase { bytes, .. } | PartSource::Added(bytes) => bytes.len() as u64,
+        }
+    }
+
+    /// The patch [`OpcPackage::save_patched_to_bytes`] applies: `patch` itself or, when
+    /// [`PackagePatch::strip_signatures`] is set and this view is signed, `patch` plus removing
+    /// every signature part and its origin relationship and content-type overrides.
+    pub fn resolve_effective_patch<'a>(
         &self,
         patch: &'a PackagePatch,
     ) -> Result<Cow<'a, PackagePatch>, OpcError> {
@@ -1437,5 +1632,365 @@ fn create_sibling_temp(dst: &Path) -> io::Result<(PathBuf, File)> {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             opened => return opened.map(|file| (tmp, file)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zip::{CompressionMethod, DateTime};
+
+    const _: fn() = || {
+        fn shareable<T: Clone + Send + Sync>() {}
+        shareable::<OpcPackage>();
+    };
+
+    const STORED: CompressionMethod = CompressionMethod::Stored;
+    const DEFLATED: CompressionMethod = CompressionMethod::Deflated;
+
+    fn stamp() -> DateTime {
+        DateTime::from_date_and_time(2020, 5, 6, 7, 8, 10).unwrap()
+    }
+
+    fn zip_of(entries: &[(&str, &[u8], CompressionMethod)]) -> Vec<u8> {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for &(name, bytes, method) in entries {
+            let options = SimpleFileOptions::default()
+                .compression_method(method)
+                .last_modified_time(stamp());
+            writer.start_file(name, options).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn open(bytes: Vec<u8>) -> OpcPackage {
+        OpcPackage::from_bytes(bytes, OpcConfig::default()).unwrap()
+    }
+
+    /// `A` (stored), `B` (deflated), `M` (stored), all stamped with [`stamp`].
+    fn abm() -> OpcPackage {
+        open(zip_of(&[
+            ("A", b"a0", STORED),
+            ("B", b"b0", DEFLATED),
+            ("M", b"m0", STORED),
+        ]))
+    }
+
+    fn patch(build: impl FnOnce(&mut PackagePatch) -> &mut PackagePatch) -> PackagePatch {
+        let mut patch = PackagePatch::default();
+        build(&mut patch);
+        patch
+    }
+
+    type Entry = (String, CompressionMethod, Option<DateTime>, Vec<u8>);
+
+    /// Name, compression method, timestamp and inflated bytes of every entry, in archive order.
+    fn entries(zip_bytes: &[u8]) -> Vec<Entry> {
+        let mut zip = ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
+        (0..zip.len())
+            .map(|i| {
+                let mut entry = zip.by_index(i).unwrap();
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).unwrap();
+                let name = entry.name().unwrap().into_owned();
+                (name, entry.compression(), entry.last_modified(), bytes)
+            })
+            .collect()
+    }
+
+    /// Entries without timestamps: added parts are stamped when written.
+    fn untimed(zip_bytes: &[u8]) -> Vec<(String, CompressionMethod, Vec<u8>)> {
+        let all = entries(zip_bytes).into_iter();
+        all.map(|(name, method, _, bytes)| (name, method, bytes))
+            .collect()
+    }
+
+    fn apply_all(pkg: &OpcPackage, patches: &[PackagePatch]) -> OpcPackage {
+        let mut view = pkg.clone();
+        for patch in patches {
+            view = view.apply_patch_in_memory(patch).unwrap();
+        }
+        view
+    }
+
+    fn save_all(pkg: &OpcPackage, patches: &[PackagePatch]) -> Vec<u8> {
+        let mut bytes = pkg.source_bytes().to_vec();
+        for patch in patches {
+            bytes = open(bytes).save_patched_to_bytes(patch).unwrap();
+        }
+        bytes
+    }
+
+    #[test]
+    fn modify_then_modify_keeps_slot_method_and_timestamp() {
+        let base = abm();
+        let patches = [
+            patch(|p| p.replace("A", "a1").replace("B", "b1")),
+            patch(|p| p.replace("A", "a2")),
+        ];
+        let view = apply_all(&base, &patches);
+        assert_eq!(view.entry_names(), ["A", "B", "M"]);
+        assert_eq!(view.read_part("A").unwrap(), b"a2");
+        let overlay = entries(&view.to_zip_bytes().unwrap());
+        assert_eq!(overlay, entries(&save_all(&base, &patches)));
+        let methods: Vec<_> = overlay.iter().map(|e| (e.1, e.2)).collect();
+        let when = Some(stamp());
+        assert_eq!(methods, [(STORED, when), (DEFLATED, when), (STORED, when)]);
+    }
+
+    #[test]
+    fn added_part_keeps_its_slot_until_removed() {
+        let base = abm();
+        let added = apply_all(
+            &base,
+            &[patch(|p| p.add("Z", "z0")), patch(|p| p.add("C", "c0"))],
+        );
+        assert_eq!(added.entry_names(), ["A", "B", "M", "Z", "C"]);
+        let modified = added
+            .apply_patch_in_memory(&patch(|p| p.replace("Z", "z1")))
+            .unwrap();
+        assert_eq!(modified.entry_names(), ["A", "B", "M", "Z", "C"]);
+        assert_eq!(modified.read_part("Z").unwrap(), b"z1");
+        let saved = untimed(&modified.to_zip_bytes().unwrap());
+        assert_eq!(saved[3], ("Z".into(), DEFLATED, b"z1".to_vec()));
+        let removed = modified
+            .apply_patch_in_memory(&patch(|p| p.remove("Z")))
+            .unwrap();
+        assert_eq!(removed.entry_names(), ["A", "B", "M", "C"]);
+        assert!(!removed.has_part("Z"));
+        assert!(matches!(
+            removed.read_part("Z"),
+            Err(OpcError::PartNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn removed_base_part_comes_back_at_the_end_with_default_options() {
+        let base = open(zip_of(&[("A", b"a0", STORED), ("B", b"b0", STORED)]));
+        let removed = base
+            .apply_patch_in_memory(&patch(|p| p.remove("A")))
+            .unwrap();
+        assert_eq!(removed.entry_names(), ["B"]);
+        // `B` is logical entry 0 but physical entry 1.
+        assert_eq!(removed.read_part("B").unwrap(), b"b0");
+        for name in ["A", "a"] {
+            let readded = removed
+                .apply_patch_in_memory(&patch(|p| p.add(name, "new")))
+                .unwrap();
+            assert_eq!(readded.entry_names(), ["B", name]);
+            let saved = entries(&readded.to_zip_bytes().unwrap());
+            assert_eq!((saved[0].1, saved[0].2), (STORED, Some(stamp())));
+            assert_eq!((saved[1].0.as_str(), saved[1].1), (name, DEFLATED));
+            assert_ne!(saved[1].2, Some(stamp()));
+            assert_eq!(saved[1].3, b"new");
+        }
+        let live = base.apply_patch_in_memory(&patch(|p| p.add("a", "dup")));
+        assert!(matches!(live, Err(OpcError::DuplicatePart(n)) if n == "a"));
+    }
+
+    #[test]
+    fn one_patch_may_remove_and_re_add_a_part() {
+        let base = open(zip_of(&[("A", b"a0", STORED), ("B", b"b0", STORED)]));
+        let swap = patch(|p| p.remove("A").add("a", "x"));
+        let view = base.apply_patch_in_memory(&swap).unwrap();
+        assert_eq!(view.entry_names(), ["B", "a"]);
+        assert_eq!(
+            untimed(&view.to_zip_bytes().unwrap()),
+            untimed(&base.save_patched_to_bytes(&swap).unwrap())
+        );
+        let missing = base.apply_patch_in_memory(&patch(|p| p.remove("missing")));
+        assert!(matches!(missing, Err(OpcError::PartNotFound(n)) if n == "missing"));
+    }
+
+    #[test]
+    fn overlay_sequence_matches_sequential_saves() {
+        let base = abm();
+        let patches = [
+            patch(|p| p.replace("A", "a1").add("Z", "z0")),
+            patch(|p| p.replace("Z", "z1").remove("B")),
+            patch(|p| p.remove("A").add("C", "c0")),
+            patch(|p| p.add("a", "a-new").replace("M", "m1")),
+        ];
+        let view = apply_all(&base, &patches);
+        let sequential = save_all(&base, &patches);
+        assert_eq!(view.entry_names(), open(sequential.clone()).entry_names());
+        assert_eq!(untimed(&view.to_zip_bytes().unwrap()), untimed(&sequential));
+        assert_eq!(view.source_bytes(), base.source_bytes());
+    }
+
+    #[test]
+    fn unpacked_budget_subtracts_before_adding() {
+        let bytes = zip_of(&[("A", &[0; 100], STORED), ("B", &[1; 50], STORED)]);
+        let cfg = OpcConfig {
+            max_unpacked_bytes: 150,
+            ..OpcConfig::default()
+        };
+        let full = OpcPackage::from_bytes(bytes, cfg).unwrap();
+        for size in [100, 99] {
+            let p = patch(|p| p.replace("A", vec![2; size]));
+            full.apply_patch_in_memory(&p).unwrap();
+        }
+        let swap = patch(|p| p.remove("B").add("C", vec![3; 50]));
+        let swapped = full.apply_patch_in_memory(&swap).unwrap();
+        assert_eq!(swapped.unpacked_bytes, 150);
+        let over = |p: &PackagePatch| match full.apply_patch_in_memory(p) {
+            Err(OpcError::UnpackedBudgetExceeded { entry, limit: 150 }) => entry,
+            other => panic!(
+                "expected the unpacked budget to run out, got {:?}",
+                other.err()
+            ),
+        };
+        assert_eq!(over(&patch(|p| p.replace("A", vec![2; 101]))), "A");
+        assert_eq!(over(&patch(|p| p.add("C", "c"))), "C");
+        let saved = full.save_patched_to_bytes(&patch(|p| p.add("C", "c")));
+        assert!(matches!(
+            saved,
+            Err(OpcError::UnpackedBudgetExceeded { .. })
+        ));
+
+        let mut huge = full.clone();
+        huge.cfg.max_unpacked_bytes = u64::MAX;
+        huge.unpacked_bytes = u64::MAX - 1;
+        let overflow = huge.apply_patch_in_memory(&patch(|p| p.add("C", "cc")));
+        assert!(
+            matches!(overflow, Err(OpcError::UnpackedBudgetExceeded { entry, .. }) if entry == "C")
+        );
+    }
+
+    #[test]
+    fn compressed_budget_refuses_oversized_output_and_leaves_destination() {
+        let bytes = zip_of(&[("A", b"a0", STORED)]);
+        let limit = bytes.len() as u64;
+        let cfg = OpcConfig {
+            max_compressed_bytes: limit,
+            ..OpcConfig::default()
+        };
+        let pkg = OpcPackage::from_bytes(bytes.clone(), cfg).unwrap();
+        assert_eq!(pkg.to_zip_bytes().unwrap(), bytes);
+        let grow = patch(|p| p.add("big.bin", "payload"));
+        let is_over = |r: Result<Vec<u8>, OpcError>| matches!(r, Err(OpcError::CompressedBudgetExceeded { path: None, limit: l }) if l == limit);
+        assert!(is_over(pkg.save_patched_to_bytes(&grow)));
+        assert!(is_over(
+            pkg.apply_patch_in_memory(&grow).unwrap().to_zip_bytes()
+        ));
+
+        let dir = std::env::temp_dir().join(format!("bitefoundry-opc-unit-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let dst = dir.join("budget.zip");
+        fs::write(&dst, &bytes).unwrap();
+        assert!(matches!(
+            pkg.save_patched(&dst, &grow),
+            Err(OpcError::CompressedBudgetExceeded { .. })
+        ));
+        assert_eq!(fs::read(&dst).unwrap(), bytes);
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temp file is left"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const ORIGIN_REL: &str =
+        "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin";
+    const SIGNATURE_REL: &str =
+        "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/signature";
+
+    /// A package whose signature origin, its relationships and one signature live under `dir`.
+    fn signed_package(dir: &str) -> (OpcPackage, [String; 3]) {
+        let sig_parts = [
+            format!("{dir}/origin.sigs"),
+            format!("{dir}/_rels/origin.sigs.rels"),
+            format!("{dir}/sig1.xml"),
+        ];
+        let ct = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/{dir}/sig1.xml" ContentType="application/vnd.openxmlformats-package.digital-signature-xmlsignature+xml"/></Types>"#
+        );
+        let rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="doc.xml"/><Relationship Id="rId2" Type="{ORIGIN_REL}" Target="{dir}/origin.sigs"/></Relationships>"#
+        );
+        let origin_rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{SIGNATURE_REL}" Target="sig1.xml"/></Relationships>"#
+        );
+        let parts: [(&str, &[u8]); 6] = [
+            ("[Content_Types].xml", ct.as_bytes()),
+            ("_rels/.rels", rels.as_bytes()),
+            ("doc.xml", b"<doc/>"),
+            (&sig_parts[0], b""),
+            (&sig_parts[1], origin_rels.as_bytes()),
+            (&sig_parts[2], b"<Signature/>"),
+        ];
+        (OpcPackage::create(&parts).unwrap(), sig_parts)
+    }
+
+    #[test]
+    fn signatures_block_edits_until_stripped_and_return_on_undo() {
+        for dir in ["_xmlsignatures", "custom"] {
+            let (signed, sig_parts) = signed_package(dir);
+            assert!(signed.is_digitally_signed().unwrap().is_some(), "{dir}");
+            assert_eq!(signed.to_zip_bytes().unwrap(), signed.source_bytes());
+            let signed_err =
+                |r: Result<(), OpcError>| matches!(r, Err(OpcError::DigitallySigned(_)));
+            let edit = patch(|p| p.replace("doc.xml", "<doc>1</doc>"));
+            assert!(signed_err(signed.apply_patch_in_memory(&edit).map(drop)));
+            assert!(signed_err(signed.save_patched_to_bytes(&edit).map(drop)));
+
+            let mut strip = edit.clone();
+            strip.strip_signatures();
+            let effective = signed.resolve_effective_patch(&strip).unwrap();
+            assert!(
+                sig_parts.iter().all(|p| effective.removed.contains(p)),
+                "{dir}"
+            );
+            assert!(effective.modified.contains_key("_rels/.rels"));
+            assert!(effective.modified.contains_key("[Content_Types].xml"));
+            let unsigned = signed.apply_patch_in_memory(&strip).unwrap();
+            assert_eq!(unsigned.is_digitally_signed().unwrap(), None);
+            let saved = open(unsigned.to_zip_bytes().unwrap());
+            assert_eq!(saved.is_digitally_signed().unwrap(), None);
+
+            let mut undo = PackagePatch::default();
+            for name in ["doc.xml", "_rels/.rels", "[Content_Types].xml"] {
+                undo.replace(name, signed.read_part(name).unwrap());
+            }
+            for name in &sig_parts {
+                undo.add(name.clone(), signed.read_part(name).unwrap());
+            }
+            let restored = unsigned.apply_patch_in_memory(&undo).unwrap();
+            assert!(restored.is_digitally_signed().unwrap().is_some(), "{dir}");
+            assert!(signed_err(restored.to_zip_bytes().map(drop)));
+            let empty = PackagePatch::default();
+            assert!(signed_err(restored.save_patched_to_bytes(&empty).map(drop)));
+            assert!(signed_err(restored.apply_patch_in_memory(&edit).map(drop)));
+        }
+    }
+
+    #[test]
+    fn revision_tracks_distinct_views() {
+        let bytes = zip_of(&[("A", b"a0", STORED)]);
+        let first = open(bytes.clone());
+        let second = open(bytes.clone());
+        assert_ne!(first.revision(), second.revision());
+        assert_eq!(first.clone().revision(), first.revision());
+        let unchanged = first
+            .apply_patch_in_memory(&PackagePatch::default())
+            .unwrap();
+        assert_eq!(unchanged.revision(), first.revision());
+        assert!(!unchanged.has_overlay());
+
+        let edited = first
+            .apply_patch_in_memory(&patch(|p| p.replace("A", "a1")))
+            .unwrap();
+        let again = edited
+            .apply_patch_in_memory(&patch(|p| p.replace("A", "a2")))
+            .unwrap();
+        assert!(edited.has_overlay() && again.has_overlay());
+        let revisions = [first.revision(), edited.revision(), again.revision()];
+        assert!(revisions[0] != revisions[1] && revisions[1] != revisions[2]);
+        assert_ne!(revisions[0], revisions[2]);
+        assert_eq!(again.source_bytes(), bytes);
+        assert_eq!(first.to_zip_bytes().unwrap(), bytes);
+        assert_eq!(again.config(), OpcConfig::default());
     }
 }
