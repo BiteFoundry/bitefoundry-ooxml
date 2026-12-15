@@ -177,6 +177,28 @@ impl<'a> WorkingParts<'a> {
         }
         Ok(())
     }
+    /// The part's content type, and whether an Override rather than its extension's Default
+    /// gives it.
+    pub fn content_type(&self, part: &str) -> Result<Option<(String, bool)>> {
+        let types = crate::xml_util::parse(&self.read_utf8(CONTENT_TYPES)?)?;
+        let part = part.trim_start_matches('/');
+        let find = |kind: &str, key: &str, value: &str| {
+            types
+                .children
+                .iter()
+                .find(|n| {
+                    n.name == kind
+                        && n.attr(key)
+                            .is_some_and(|v| v.trim_start_matches('/').eq_ignore_ascii_case(value))
+                })
+                .and_then(|n| n.attr("ContentType"))
+                .map(str::to_owned)
+        };
+        let ext = part.rsplit('/').next().and_then(|f| f.rsplit_once('.'));
+        Ok(find("Override", "PartName", part)
+            .map(|ct| (ct, true))
+            .or_else(|| Some((find("Default", "Extension", ext?.1)?, false))))
+    }
     pub fn remove_ct_override(&mut self, part: &str) -> Result<()> {
         if let Some(xml) = opc::remove_content_type_override(&self.read(CONTENT_TYPES)?, part)? {
             self.stage(CONTENT_TYPES, xml);
