@@ -136,6 +136,20 @@ fn section_edits(
     }
     edits
 }
+/// One past the highest slide ID, as PowerPoint allocates, so a new slide never takes a
+/// deleted slide's ID; the lowest free ID once that would pass ST_SlideId's 2147483647.
+pub(crate) fn next_slide_id(used: &BTreeSet<u32>) -> Result<u32> {
+    const MAX: u32 = 2_147_483_647;
+    match used
+        .last()
+        .map_or(256, |&max| max.max(255).saturating_add(1))
+    {
+        next if next <= MAX => Ok(next),
+        _ => (256..=MAX)
+            .find(|n| !used.contains(n))
+            .ok_or_else(|| PptxError::InvalidPptx("no free slide ID".into())),
+    }
+}
 fn register(w: &mut WorkingParts<'_>, main: &str, index: usize, part: &str) -> Result<u32> {
     let xml = w.read_utf8(main)?;
     let root = parse(&xml)?;
@@ -149,9 +163,7 @@ fn register(w: &mut WorkingParts<'_>, main: &str, index: usize, part: &str) -> R
         return Err(PptxError::NotFound(format!("slide index {index}")));
     }
     let ids: BTreeSet<u32> = items.iter().filter_map(|n| n.num("id")).collect();
-    let id = (256..=2_147_483_647)
-        .find(|n| !ids.contains(n))
-        .ok_or_else(|| PptxError::InvalidPptx("no free slide ID".into()))?;
+    let id = next_slide_id(&ids)?;
     let rel = link(w, main, REL_SLIDE, part)?;
     let item =
         format!(r#"<p:sldId xmlns:p="{NS_PML}" xmlns:r="{NS_REL}" id="{id}" r:id="{rel}"/>"#);
@@ -1133,7 +1145,7 @@ fn sequence_xml(effects: &[Effect<'_>], seq_id: u32, ids: &mut Ids, pd: &str) ->
 }
 /// A fade for entrance and exit, a pulse for emphasis, or the motion path;
 /// the preset id and subtype are recorded as given.
-fn effect_xml(a: &AnimationNode, id: u32, ids: &mut Ids, text: bool) -> String {
+fn effect_xml(a: &AnimationNode, id: u32, ids: &mut Ids, grp: Option<u32>) -> String {
     let tgt = format!(
         r#"<p:tgtEl><p:spTgt spid="{}"/></p:tgtEl>"#,
         a.target_shape_id
@@ -1177,7 +1189,7 @@ fn effect_xml(a: &AnimationNode, id: u32, ids: &mut Ids, text: bool) -> String {
             ),
         ),
     };
-    let grp = if text { r#" grpId="0""# } else { "" };
+    let grp = grp.map(|g| format!(r#" grpId="{g}""#)).unwrap_or_default();
     format!(
         r#"<p:par><p:cTn id="{id}" presetID="{}" presetClass="{class}" presetSubtype="{}" fill="hold"{grp} nodeType="{}"><p:stCondLst><p:cond delay="{}"/></p:stCondLst><p:childTnLst>{body}</p:childTnLst></p:cTn></p:par>"#,
         a.preset_id,
@@ -1227,9 +1239,30 @@ fn replace_body(xml: &str, el: &Element, content: String) -> Change {
         (el.body..el.close, content)
     }
 }
+/// The `grpId` of an effect on shape `spid`: the one effect `ctn_id` already has,
+/// else the lowest no other effect on the shape holds. PowerPoint drops the later
+/// effects of a shape whose effects share one group.
+fn build_group(timing: Option<&Element>, spid: u32, ctn_id: u32) -> u32 {
+    let mut used = BTreeSet::new();
+    let effects = timing
+        .into_iter()
+        .flat_map(nodes)
+        .filter(|n| n.is(NS_PML, "cTn") && n.attr("presetClass").is_some());
+    for c in effects {
+        if !nodes(c).any(|n| n.is(NS_PML, "spTgt") && n.num("spid") == Some(spid)) {
+            continue;
+        }
+        let g = c.num("grpId").unwrap_or(0);
+        if ctn_id != 0 && c.num("id") == Some(ctn_id) {
+            return g;
+        }
+        used.insert(g);
+    }
+    (0..).find(|g| !used.contains(g)).unwrap_or(0)
+}
 /// Give a newly animated text shape its `p:bldP`, drop those of shapes no longer
 /// animated, and drop the timing itself once nothing is left in it.
-fn sync_builds(xml: String, build: Option<u32>, gone: &[u32], pd: &str) -> Result<String> {
+fn sync_builds(xml: String, build: Option<(u32, u32)>, gone: &[u32], pd: &str) -> Result<String> {
     let root = scan(&xml, None)?;
     let Some(t) = nodes(&root).find(|n| n.is(NS_PML, "timing")) else {
         return Ok(xml);
@@ -1254,8 +1287,12 @@ fn sync_builds(xml: String, build: Option<u32>, gone: &[u32], pd: &str) -> Resul
         }
     }
     let add = build
-        .filter(|s| !builds.iter().any(|b| b.num("spid") == Some(*s)))
-        .map(|s| format!(r#"<p:bldP spid="{s}" grpId="0"/>"#));
+        .filter(|&(s, g)| {
+            !builds
+                .iter()
+                .any(|b| b.num("spid") == Some(s) && b.num("grpId").unwrap_or(0) == g)
+        })
+        .map(|(s, g)| format!(r#"<p:bldP spid="{s}" grpId="{g}"/>"#));
     let kept = add.is_some() || left > 0;
     match (list, add) {
         (Some(l), Some(b)) => edits.push(append(&xml, l, b)),
@@ -1342,10 +1379,11 @@ fn edit_animations(w: &mut WorkingParts<'_>, slide: &str, edit: AnimationEdit<'_
                     .and_then(|c| c.num("id"))
                     == Some(spid)
             });
+            let grp = text.then(|| build_group(timing, spid, a.ctn_id));
             let (id, xml) = match a.ctn_id {
                 0 => {
                     let id = ids.fresh();
-                    (id, effect_xml(a, id, &mut ids, text))
+                    (id, effect_xml(a, id, &mut ids, grp))
                 }
                 id => {
                     let old = effects.remove(find(&effects, id)?);
@@ -1365,11 +1403,11 @@ fn edit_animations(w: &mut WorkingParts<'_>, slide: &str, edit: AnimationEdit<'_
                         (Some((e, parent)), Some(ctx)) if same => {
                             (id, detach(&xml, e, parent, ctx, retime(&xml, e, a)?)?)
                         }
-                        _ => (id, effect_xml(a, id, &mut ids, text)),
+                        _ => (id, effect_xml(a, id, &mut ids, grp)),
                     }
                 }
             };
-            build = text.then_some(spid);
+            build = grp.map(|g| (spid, g));
             let effect = Effect {
                 src: None,
                 xml,
