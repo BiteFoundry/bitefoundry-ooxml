@@ -77,6 +77,50 @@ fn clean_workbooks(w: &mut WorkingParts<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Custom shows the removed hidden slides left empty, and the slide show
+/// setting that plays one of them.
+fn drop_empty_shows(w: &mut WorkingParts<'_>, main: &str) -> Result<()> {
+    let xml = w.read_utf8(main)?;
+    let root = parse(&xml)?;
+    let Some(list) = root.p("custShowLst") else {
+        return Ok(());
+    };
+    let empty: Vec<_> = list
+        .children
+        .iter()
+        .filter(|s| {
+            !s.p("sldLst")
+                .is_some_and(|l| l.children.iter().any(|n| n.is(NS_PML, "sld")))
+        })
+        .collect();
+    if empty.is_empty() {
+        return Ok(());
+    }
+    let edits = if empty.len() == list.children.len() {
+        vec![(list.range(), String::new())]
+    } else {
+        empty.iter().map(|s| (s.range(), String::new())).collect()
+    };
+    w.stage(main, splice(&xml, edits)?);
+    let ids: Vec<_> = empty.iter().filter_map(|s| s.attr("id")).collect();
+    for r in w.read_rels(main)? {
+        if r.is_external() || !r.rel_type.ends_with("/presProps") {
+            continue;
+        }
+        let path = resolve_rel_target(main, &r.target)?;
+        let props = w.read_utf8(&path)?;
+        let root = parse(&props)?;
+        if let Some(n) = root
+            .p("showPr")
+            .and_then(|s| s.p("custShow"))
+            .filter(|n| n.attr("id").is_some_and(|id| ids.contains(&id)))
+        {
+            w.stage(&path, splice(&props, vec![(n.range(), String::new())])?);
+        }
+    }
+    Ok(())
+}
+
 pub fn sanitize(
     w: &mut WorkingParts<'_>,
     main: &str,
@@ -105,9 +149,11 @@ pub fn sanitize(
             }
         }
     }
+    let mut removed = false;
     for (id, _, slide) in slides(w, main)? {
         if hidden_slides && parse(&w.read_utf8(&slide)?)?.flag("show") == Some(false) {
             delete_slide(w, main, id)?;
+            removed = true;
             continue;
         }
         for r in w.read_rels(&slide)? {
@@ -142,6 +188,9 @@ pub fn sanitize(
                 }
             }
         }
+    }
+    if removed {
+        drop_empty_shows(w, main)?;
     }
     if comments {
         for r in w.read_rels(main)?.iter().filter(|r| {
