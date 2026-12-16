@@ -53,9 +53,38 @@ impl XlsxWorkbook {
         reader::load_workbook(reader::create_blank_package()?)
     }
 
-    /// Original ZIP bytes, including any protected content.
+    /// Original ZIP bytes, including any protected content, unchanged by
+    /// [`Self::apply_in_memory`] and [`Self::apply_part_delta`]; use [`Self::to_zip_bytes`] for
+    /// the edited working copy.
     pub fn source_bytes(&self) -> &[u8] {
         self.package.source_bytes()
+    }
+
+    /// Whether edits were applied in memory since the package was opened.
+    pub fn has_overlay(&self) -> bool {
+        self.package.has_overlay()
+    }
+
+    /// The working copy as package bytes: [`Self::source_bytes`] when nothing was applied in
+    /// memory, otherwise the edited package, which is refused while it is digitally signed.
+    pub fn to_zip_bytes(&self) -> Result<Vec<u8>, XlsxError> {
+        Ok(self.package.to_zip_bytes()?)
+    }
+
+    /// An independent working copy of the same package view, keeping manually hidden rows.
+    pub fn duplicate(&self) -> Result<Self, XlsxError> {
+        let mut copy = reader::load_workbook(self.package.as_ref().clone())?;
+        copy.manual_rows.clone_from(&self.manual_rows);
+        Ok(copy)
+    }
+
+    /// The workbook `saved_bytes` (this working copy as written) opens to, with this workbook's
+    /// OPC limits and manually hidden rows. Prepare it before writing so the swap after a
+    /// successful write cannot fail.
+    pub fn reopen_saved(&self, saved_bytes: Vec<u8>) -> Result<Self, XlsxError> {
+        let mut fresh = Self::from_bytes(saved_bytes, self.package.config())?;
+        fresh.manual_rows.clone_from(&self.manual_rows);
+        Ok(fresh)
     }
 
     pub fn conditional_formats(
