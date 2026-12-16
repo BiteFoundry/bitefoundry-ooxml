@@ -2,15 +2,12 @@
 //! header and footer, footnotes and endnotes, with tracked changes as accepted. Pictures are left
 //! out and a nested table is flattened into the cell that holds it.
 
-use crate::markdown_io::paragraphs;
+use crate::markdown_io::{capped_row, paragraphs};
 use crate::types::{
     BodyBlock, BorderSpec, DocxError, HeaderFooterSlot, InlineSegment, NoteKind, PageFieldKind,
-    ParagraphAlign, ParagraphData, TableData, TableRowData, VMerge, VertAlign,
+    ParagraphAlign, ParagraphData, TableData, VMerge, VertAlign,
 };
 use crate::DocxDocument;
-use bitefoundry_opc::OpcError;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::Path;
 
 /// RGB of the `ST_HighlightColor` names.
@@ -94,7 +91,7 @@ impl Rtf<'_> {
             _ => "\\brdrs",
         };
         // eighths of a point to twips
-        let width = spec.size_eighths_pt.unwrap_or(4) * 5 / 2;
+        let width = spec.size_eighths_pt.unwrap_or(4).saturating_mul(5) / 2;
         out.push_str(&format!("{side}{line}\\brdrw{width}"));
         if let Some(c) = spec.color.as_deref().and_then(|c| self.color(c)) {
             out.push_str(&format!("\\brdrcf{c}"));
@@ -279,21 +276,32 @@ impl Rtf<'_> {
     }
 
     fn table(&mut self, t: &TableData, out: &mut String) {
-        let span = |n: u16| usize::from(n.max(1));
-        let cols = |row: &TableRowData| {
-            let spans = row.cells.iter().map(|c| span(c.grid_span));
-            usize::from(row.grid_before) + spans.sum::<usize>()
+        // deleted rows are gone once the revisions are accepted; each row is cut at
+        // `MAX_TABLE_COLS` columns, the same cells in its \cellx and its \cell lists
+        let live = t.rows.iter().filter(|r| !r.deleted);
+        let rows: Vec<_> = live.map(|r| (r, capped_row(r))).collect();
+        let width = |(_, (before, cells)): &(_, (usize, Vec<(_, usize)>))| {
+            before + cells.iter().map(|c| c.1).sum::<usize>()
         };
-        let cols = t.rows.iter().map(cols).max().unwrap_or(0).max(1);
+        let Some(cols) = rows.iter().map(width).max() else {
+            return;
+        };
+        let cols = cols.max(1);
         let page = &self.doc.sections()[0];
-        let margins = page.margins.left_twips + page.margins.right_twips;
+        let margins = page
+            .margins
+            .left_twips
+            .saturating_add(page.margins.right_twips);
         let text_width = page.width_twips.saturating_sub(margins);
         let grid = match t.grid_cols_dxa.len() >= cols && t.grid_cols_dxa.iter().all(|w| *w > 0) {
-            true => t.grid_cols_dxa.clone(),
+            true => t.grid_cols_dxa[..cols].to_vec(),
             false => vec![(text_width / cols as u32).max(1); cols],
         };
-        let across = |from: usize, n: usize| grid.iter().skip(from).take(n).sum::<u32>();
-        for row in &t.rows {
+        let across = |from: usize, n: usize| {
+            let widths = grid.iter().skip(from).take(n);
+            widths.fold(0u32, |sum, w| sum.saturating_add(*w))
+        };
+        for (row, (before, cells)) in &rows {
             out.push_str("\\trowd\\trgaph108");
             if row.tbl_header {
                 out.push_str("\\trhdr");
@@ -301,11 +309,11 @@ impl Rtf<'_> {
             if row.cant_split {
                 out.push_str("\\trkeep");
             }
-            let mut col = usize::from(row.grid_before);
+            let mut col = *before;
             let mut right = across(0, col);
-            for cell in &row.cells {
-                right += across(col, span(cell.grid_span));
-                col += span(cell.grid_span);
+            for &(cell, span) in cells {
+                right = right.saturating_add(across(col, span));
+                col += span;
                 match cell.v_merge {
                     Some(VMerge::Restart) => out.push_str("\\clvmgf"),
                     Some(VMerge::Continue) => out.push_str("\\clvmrg"),
@@ -333,7 +341,7 @@ impl Rtf<'_> {
                 out.push_str(&format!("\\cellx{right}"));
             }
             out.push('\n');
-            for cell in &row.cells {
+            for (cell, _) in cells {
                 let paras = paragraphs(&cell.blocks);
                 if paras.is_empty() {
                     out.push_str("\\pard\\plain\\intbl ");
@@ -410,26 +418,8 @@ pub(crate) fn export_rtf_save(doc: &DocxDocument, dst: &Path) -> Result<(), Docx
     if source.is_some_and(|src| crate::fill::same_file(src, dst)) {
         return Err(DocxError::SameSourceAndOutput(dst.to_path_buf()));
     }
-    let rtf = to_rtf(doc);
-    let io_error = |source| {
-        DocxError::Opc(OpcError::Io {
-            path: Some(dst.to_path_buf()),
-            source,
-        })
-    };
-    let name = dst.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = dst.with_file_name(format!("{name}.{}.tmp", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(io_error)?;
-    let written = file
-        .write_all(rtf.as_bytes())
-        .and_then(|()| file.sync_all());
-    drop(file);
-    written.and_then(|()| fs::rename(&tmp, dst)).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        io_error(e)
-    })
+    Ok(bitefoundry_opc::write_sibling_temp_atomic(
+        dst,
+        to_rtf(doc).as_bytes(),
+    )?)
 }

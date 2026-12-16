@@ -19,6 +19,7 @@ use quick_xml::XmlVersion;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 pub(crate) const WML_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 pub(crate) const MC_NS: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
@@ -33,7 +34,7 @@ pub(crate) fn load_document(
             "no internal officeDocument relationship",
         )
     })?;
-    let styles = load_styles(&package, &main_part)?;
+    let styles = Arc::new(load_styles(&package, &main_part)?);
     let main_xml = package.read_part_xml_utf8(&main_part)?;
     let mut body = parse_body(
         &main_part,
@@ -137,7 +138,38 @@ pub(crate) fn load_document(
         equations,
         symbols: body.symbols,
         charts,
+        parsed_styles: styles,
+        base_max_ids: OnceLock::new(),
     })
+}
+
+/// Reads the headers and footers of `doc` again once only the header and footer parts `changed`
+/// picks were rewritten: their blocks and table formats, the watermark, and the fields and
+/// bookmarks of those parts. Everything else stays as `doc` has it.
+pub(crate) fn reload_headers_footers(
+    doc: &mut DocxDocument,
+    changed: impl Fn(&str) -> bool,
+) -> Result<(), DocxError> {
+    for section in &mut doc.sections {
+        for hf in section
+            .header_refs
+            .iter_mut()
+            .chain(&mut section.footer_refs)
+        {
+            hf.blocks.clear();
+            hf.table_formats.clear();
+        }
+    }
+    let (package, main_part) = (&doc.package, doc.main_part.as_str());
+    crate::headers_footers::load_headers_footers(
+        package,
+        main_part,
+        &doc.parsed_styles,
+        &mut doc.sections,
+    )?;
+    doc.watermark = crate::watermark::read(&doc.package, &doc.sections)?;
+    (doc.fields, doc.bookmarks) = crate::fields::reparse_stories(doc, changed)?;
+    Ok(())
 }
 
 /// The styles part related to `main_part` (no styles when there is none), read against the

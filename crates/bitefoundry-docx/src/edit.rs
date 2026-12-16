@@ -9,8 +9,8 @@
 
 use crate::fill::{illegal_xml_char, track_fld};
 use crate::reader::{
-    attr, decode_ref, hex_color, is_opaque, load_styles, next, xml_err, xml_reader, Mark, Ns,
-    RunProps, Styles, Tracker, HIGHLIGHTS,
+    attr, decode_ref, hex_color, is_opaque, next, xml_err, xml_reader, Mark, Ns, RunProps, Styles,
+    Tracker, HIGHLIGHTS,
 };
 use crate::types::{
     DocEdit, DocTarget, DocxError, EditOptions, EditOutcome, HeaderFooterAction, ListSpec,
@@ -28,6 +28,7 @@ use quick_xml::events::{BytesStart, Event};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) fn apply_edits_bytes(
@@ -78,7 +79,17 @@ pub(super) fn build_patch(
     let source = doc.package.read_part_xml_utf8(part)?;
     // quick-xml drops a leading BOM silently: edit the text after it and put it back at the end.
     let (_, bom) = strip_utf8_bom(source.as_bytes());
-    let mut xml = source[bom..].to_string();
+    let has_bom = bom > 0;
+    let mut xml = if has_bom {
+        source[bom..].to_string()
+    } else {
+        source
+    };
+    let ids = match doc.base_max_ids.get() {
+        Some(ids) => *ids,
+        None => max_ids(&xml, part)?,
+    };
+    let (last_id, max_docpr) = *doc.base_max_ids.get_or_init(|| ids);
     let mut batch = Batch {
         main: part,
         part: part.to_owned(),
@@ -88,17 +99,18 @@ pub(super) fn build_patch(
             .filter(|_| protected)
             .map(|p| p.kind),
         bom,
-        styles: load_styles(&doc.package, part)?,
+        styles: Arc::clone(&doc.parsed_styles),
         author: opts.author.clone(),
         date: opts.timestamp_utc.clone().unwrap_or_else(now_utc),
         stamped: opts.timestamp_utc.is_some(),
         track_all,
-        next_id: max_id(&xml, part)? + 1,
+        last_id,
+        synced: HashSet::new(),
         outcome: EditOutcome::default(),
         package: &doc.package,
         patch: PackagePatch::default(),
         main_dirty: false,
-        next_docpr: max_docpr(&xml, part)?.saturating_add(1),
+        next_docpr: max_docpr.saturating_add(1),
         list_groups: HashMap::new(),
         detached: Vec::new(),
     };
@@ -113,7 +125,12 @@ pub(super) fn build_patch(
     crate::orphan_gc::reclaim_detached(&mut batch, &xml)?;
     let (mut patch, mut outcome) = (batch.patch, batch.outcome);
     if batch.main_dirty {
-        patch.replace(part, [&source.as_bytes()[..bom], xml.as_bytes()].concat());
+        let xml = if has_bom {
+            format!("\u{feff}{xml}")
+        } else {
+            xml
+        };
+        patch.replace(part, xml);
     }
     if opts.strip_signatures && doc.outline.digitally_signed {
         patch.strip_signatures();
@@ -688,8 +705,9 @@ pub(crate) fn now_utc() -> String {
     format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
-/// Largest numeric `w:id` on revision and bookmark elements (they share one id space in Word).
-fn max_id(xml: &str, part: &str) -> Result<u64, DocxError> {
+/// Largest numeric `w:id` on revision and bookmark elements (they share one id space in Word),
+/// and largest `id` of any `<wp:docPr>` in the part, in or outside the body.
+pub(crate) fn max_ids(xml: &str, part: &str) -> Result<(u64, u64), DocxError> {
     const OWNERS: [&str; 21] = [
         "ins",
         "del",
@@ -713,13 +731,17 @@ fn max_id(xml: &str, part: &str) -> Result<u64, DocxError> {
         "bookmarkStart",
         "bookmarkEnd",
     ];
-    let (mut reader, mut max) = (xml_reader(xml), 0);
+    let id = |e: &BytesStart| attr(e, "id").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let (mut reader, mut max) = (xml_reader(xml), (0, 0));
     loop {
         match next(&mut reader, part)? {
             (Ns::W, Event::Start(e) | Event::Empty(e))
                 if OWNERS.contains(&e.local_name().as_ref()) =>
             {
-                max = max.max(attr(&e, "id").and_then(|v| v.parse().ok()).unwrap_or(0));
+                max.0 = max.0.max(id(&e));
+            }
+            (_, Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == "docPr" => {
+                max.1 = max.1.max(id(&e));
             }
             (_, Event::Eof) => return Ok(max),
             _ => {}
@@ -1394,14 +1416,18 @@ pub(crate) struct Batch<'a> {
     pub(crate) base_offset: usize,
     pub(crate) protection: Option<crate::ProtectionKind>,
     pub(crate) bom: usize,
-    pub(crate) styles: Styles,
+    pub(crate) styles: Arc<Styles>,
     pub(crate) author: String,
     pub(crate) date: String,
     /// `date` is the caller's [`EditOptions::timestamp_utc`], not the clock
     pub(crate) stamped: bool,
     /// record every paragraph edit as a tracked change
     pub(crate) track_all: bool,
-    pub(crate) next_id: u64,
+    /// largest revision and bookmark `w:id` in use: in the main part, the synced stories, and
+    /// what [`Batch::take_id`] gave out
+    last_id: u64,
+    /// story parts [`Batch::sync_ids`] has scanned
+    synced: HashSet<String>,
     pub(crate) outcome: EditOutcome,
     pub(crate) package: &'a OpcPackage,
     /// single staging authority for all non-main parts (rels, content types, media, comments, numbering)
@@ -1545,8 +1571,13 @@ pub(crate) fn splice_ppr_tracked(
     para: &Para,
     span: Range<usize>,
     sets: &[(&str, String)],
-) -> String {
-    put_ppr(xml, para, span, batch.ppr_tracked(xml, para, sets))
+) -> Result<String, DocxError> {
+    Ok(put_ppr(
+        xml,
+        para,
+        span,
+        batch.ppr_tracked(xml, para, sets)?,
+    ))
 }
 
 fn put_ppr(xml: &str, para: &Para, span: Range<usize>, ppr: String) -> String {
@@ -2056,24 +2087,27 @@ struct Emit<'a, 'b> {
 impl Emit<'_, '_> {
     /// `rpr` as one more run may carry it: a `<w:rPrChange>` id an earlier piece of the split run
     /// already has is replaced by a new one, with the author, date and recorded properties kept.
-    fn unique(&mut self, rpr: &str) -> String {
+    fn unique(&mut self, rpr: &str) -> Result<String, DocxError> {
         let id = rpr.find("<w:rPrChange ").and_then(|at| {
             let from = at + rpr[at..].find(r#" w:id=""#)? + 7;
             Some(from..from + rpr[from..].find('"')?)
         });
         match id {
             Some(id) if !self.seen.insert(rpr[id.clone()].to_string()) => {
-                let fresh = self.batch.next_id;
-                self.batch.next_id += 1;
+                let fresh = self.batch.take_id()?;
                 self.batch.outcome.tracked_revisions_added += 1;
-                splice(rpr, vec![(id, fresh.to_string())])
+                Ok(splice(rpr, vec![(id, fresh.to_string())]))
             }
-            _ => rpr.to_string(),
+            _ => Ok(rpr.to_string()),
         }
     }
 
     /// A fresh `<w:ins>` / `<w:del>` start tag; `by` is `(author, date)` when it is not ours.
-    fn revision(&mut self, name: &str, by: Option<(Option<&str>, Option<&str>)>) -> String {
+    fn revision(
+        &mut self,
+        name: &str,
+        by: Option<(Option<&str>, Option<&str>)>,
+    ) -> Result<String, DocxError> {
         self.batch.revision(name, by)
     }
 
@@ -2082,7 +2116,7 @@ impl Emit<'_, '_> {
             return Ok(());
         }
         // Always close inner `<w:ins>` before closing `<w:hyperlink>`.
-        self.wrapper(None);
+        self.wrapper(None)?;
         if self.open_link.is_some() {
             self.out.push_str("</w:hyperlink>");
         }
@@ -2099,9 +2133,9 @@ impl Emit<'_, '_> {
 
     /// Makes wrapper `want` the open one. A wrapper that was interrupted by a new insertion
     /// continues as a sibling with its own id and the original author and date.
-    fn wrapper(&mut self, want: Option<usize>) {
+    fn wrapper(&mut self, want: Option<usize>) -> Result<(), DocxError> {
         if self.open == want {
-            return;
+            return Ok(());
         }
         if self.open.is_some() {
             self.out.push_str("</w:ins>");
@@ -2110,13 +2144,14 @@ impl Emit<'_, '_> {
             let para = self.para;
             let (tag, author, date) = &para.wraps[k];
             let tag = if std::mem::replace(&mut self.used[k], true) {
-                self.revision("ins", Some((author.as_deref(), date.as_deref())))
+                self.revision("ins", Some((author.as_deref(), date.as_deref())))?
             } else {
                 self.xml[tag.clone()].to_string()
             };
             self.out.push_str(&tag);
         }
         self.open = want;
+        Ok(())
     }
 
     fn raw(
@@ -2127,7 +2162,7 @@ impl Emit<'_, '_> {
     ) -> Result<(), DocxError> {
         self.flush()?;
         self.link_wrapper(link)?;
-        self.wrapper(wrap);
+        self.wrapper(wrap)?;
         self.out.push_str(text);
         Ok(())
     }
@@ -2165,7 +2200,7 @@ impl Emit<'_, '_> {
             return Ok(());
         };
         self.link_wrapper(p.link)?;
-        self.wrapper(p.wrap);
+        self.wrapper(p.wrap)?;
         let mut rpr = p.rpr;
         // a pending record goes when the run looks as recorded again
         let change = match p.prev {
@@ -2177,7 +2212,7 @@ impl Emit<'_, '_> {
             }
             Some(PrevRpr::Fresh(old)) => {
                 let old = if old.is_empty() { "<w:rPr/>" } else { &old };
-                let open = self.revision("rPrChange", None);
+                let open = self.revision("rPrChange", None)?;
                 Some(format!("{open}{old}</w:rPrChange>"))
             }
             None => None,
@@ -2186,12 +2221,12 @@ impl Emit<'_, '_> {
             let open = rpr.strip_suffix("</w:rPr>").unwrap_or("<w:rPr>");
             rpr = format!("{open}{change}</w:rPr>");
         }
-        let rpr = self.unique(&rpr);
+        let rpr = self.unique(&rpr)?;
         let run = match p.mode {
             Mode::Text => run_xml(&rpr, &p.text, "t"),
-            Mode::Ins => self.revision("ins", None) + &run_xml(&rpr, &p.text, "t") + "</w:ins>",
+            Mode::Ins => self.revision("ins", None)? + &run_xml(&rpr, &p.text, "t") + "</w:ins>",
             Mode::Del => {
-                self.revision("del", None) + &run_xml(&rpr, &p.text, "delText") + "</w:del>"
+                self.revision("del", None)? + &run_xml(&rpr, &p.text, "delText") + "</w:del>"
             }
         };
         self.out.push_str(&run);
@@ -2442,33 +2477,46 @@ impl Batch<'_> {
         &mut self,
         name: &str,
         by: Option<(Option<&str>, Option<&str>)>,
-    ) -> String {
+    ) -> Result<String, DocxError> {
+        let id = self.take_id()?;
         let (author, date) = by.unwrap_or((Some(&self.author), Some(&self.date)));
         let field = |name: &str, v: Option<&str>| {
             v.map_or(String::new(), |v| format!(r#" w:{name}="{}""#, escape(v)))
         };
         let tag = format!(
-            r#"<w:{name} w:id="{}"{}{}>"#,
-            self.next_id,
+            r#"<w:{name} w:id="{id}"{}{}>"#,
             field("author", author),
             field("date", date)
         );
-        self.next_id += 1;
         self.outcome.tracked_revisions_added += 1;
-        tag
+        Ok(tag)
+    }
+
+    /// A fresh revision or bookmark `w:id`; refused once the ids run out.
+    pub(crate) fn take_id(&mut self) -> Result<u64, DocxError> {
+        let Some(id) = self.last_id.checked_add(1) else {
+            return invalid(format!("{}: no w:id is left", self.part));
+        };
+        self.last_id = id;
+        Ok(id)
     }
 
     /// [`Para::ppr_xml`] that, when the batch tracks every edit, records how the properties were
     /// in a `<w:pPrChange>`. A paragraph whose mark is a pending insertion records nothing; a
     /// pending record stays as it is, and goes when the properties are back to what it holds.
-    fn ppr_tracked(&mut self, xml: &str, p: &Para, sets: &[(&str, String)]) -> String {
+    fn ppr_tracked(
+        &mut self,
+        xml: &str,
+        p: &Para,
+        sets: &[(&str, String)],
+    ) -> Result<String, DocxError> {
         let new = p.ppr_xml(xml, sets);
         let kid = |name: &str| {
             let old = p.kids.iter().find(|k| k.0 == name);
             old.map_or("", |k| &xml[k.1.clone()])
         };
         if !self.track_all || kid("rPr").contains("<w:ins ") {
-            return new;
+            return Ok(new);
         }
         // what a record holds: every child but the mark's `<w:rPr>`, `<w:sectPr>`, `<w:pPrChange>`
         let base = |ppr: &str, now: bool| {
@@ -2485,14 +2533,14 @@ impl Batch<'_> {
         let old = base(p.ppr.as_ref().map_or("", |r| &xml[r.clone()]), false);
         let now = base(&new, true);
         let (change, open) = (kid("pPrChange"), new.strip_suffix("</w:pPr>"));
-        match (change, open) {
+        Ok(match (change, open) {
             _ if old == now => new,
             ("", Some(open)) => {
                 let old = match old.as_str() {
                     "" => "<w:pPr/>".to_string(),
                     old => format!("<w:pPr>{old}</w:pPr>"),
                 };
-                let tag = self.revision("pPrChange", None);
+                let tag = self.revision("pPrChange", None)?;
                 format!("{open}{tag}{old}</w:pPrChange></w:pPr>")
             }
             _ => {
@@ -2506,13 +2554,13 @@ impl Batch<'_> {
                     new
                 }
             }
-        }
+        })
     }
 
     /// A fresh `<w:ins/>` / `<w:del/>` for a paragraph mark or a table row.
-    pub(crate) fn mark(&mut self, name: &str) -> String {
-        let tag = self.revision(name, None);
-        format!("{}/>", tag.trim_end_matches('>'))
+    pub(crate) fn mark(&mut self, name: &str) -> Result<String, DocxError> {
+        let tag = self.revision(name, None)?;
+        Ok(format!("{}/>", tag.trim_end_matches('>')))
     }
 
     pub(crate) fn byte_offset(&self, at: usize) -> usize {
@@ -2537,10 +2585,14 @@ impl Batch<'_> {
         Ok(id)
     }
 
-    /// Scan the complete part, including sibling notes outside the editing window.
+    /// Scan the complete part, including sibling notes outside the editing window, the first time
+    /// the batch meets it: what it writes there later takes its ids from the batch.
     pub(crate) fn sync_ids(&mut self, xml: &str, part: &str) -> Result<(), DocxError> {
-        self.next_id = self.next_id.max(max_id(xml, part)? + 1);
-        self.next_docpr = self.next_docpr.max(max_docpr(xml, part)?.saturating_add(1));
+        if self.synced.insert(part.to_string()) {
+            let (id, docpr) = max_ids(xml, part)?;
+            self.last_id = self.last_id.max(id);
+            self.next_docpr = self.next_docpr.max(docpr.saturating_add(1));
+        }
         Ok(())
     }
 
@@ -2669,7 +2721,7 @@ impl Batch<'_> {
                 if sets.is_empty() {
                     return Ok(xml.to_string());
                 }
-                Ok(splice_ppr_tracked(self, xml, &para, span, &sets))
+                splice_ppr_tracked(self, xml, &para, span, &sets)
             }
             DocEdit::SetParagraphStyle { path, style_id } => {
                 crate::styles_edit::set_paragraph_style(self, xml, path, style_id)
@@ -2713,7 +2765,7 @@ impl Batch<'_> {
                     ppr.push_str(&format!(r#"<w:outlineLvl w:val="{}"/>"#, n - 1));
                 }
                 if self.track_all {
-                    ppr.push_str(&format!("<w:rPr>{}</w:rPr>", self.mark("ins")));
+                    ppr.push_str(&format!("<w:rPr>{}</w:rPr>", self.mark("ins")?));
                 }
                 if !ppr.is_empty() {
                     ppr = format!("<w:pPr>{ppr}</w:pPr>");
@@ -2727,7 +2779,7 @@ impl Batch<'_> {
                     }
                     let mut piece = run_xml(&new_rpr(&self.styles, r, &plain), &text, "t");
                     if self.track_all {
-                        piece = format!("{}{piece}</w:ins>", self.revision("ins", None));
+                        piece = format!("{}{piece}</w:ins>", self.revision("ins", None)?);
                     }
                     if let Some(url) = r.hyperlink.as_deref() {
                         let open = self.hyperlink_open_tag(url)?;
@@ -2769,7 +2821,7 @@ impl Batch<'_> {
                     let rpr = rpr.map_or("", |k| &xml[k.1.clone()]);
                     let mut sets = Vec::new();
                     if !rpr.contains("<w:del ") {
-                        let del = self.mark("del");
+                        let del = self.mark("del")?;
                         let inner = match rpr.strip_suffix("</w:rPr>") {
                             Some(open) => &open[open.find('>').map_or(0, |i| i + 1)..],
                             None => "",
@@ -2928,7 +2980,7 @@ impl Batch<'_> {
                 let merged = below.map_or(Vec::new(), Row::continued);
                 let mut trpr: String = template.skips.iter().map(|s| &xml[s.clone()]).collect();
                 if self.track_all {
-                    trpr.push_str(&self.mark("ins"));
+                    trpr.push_str(&self.mark("ins")?);
                 }
                 let mut row = String::from("<w:tr>");
                 if !trpr.is_empty() {
@@ -2945,8 +2997,9 @@ impl Batch<'_> {
                         tcpr = splice_props_container(old, "w:tcPr", order, &merge);
                     }
                     col += cell.grid_span;
-                    let ins =
-                        (self.track_all && !text.is_empty()).then(|| self.revision("ins", None));
+                    let ins = (self.track_all && !text.is_empty())
+                        .then(|| self.revision("ins", None))
+                        .transpose()?;
                     row.push_str(&cell_xml(&tcpr, text, ins.as_deref()));
                 }
                 let at = match table.rows.get(at_row - 1) {
@@ -3677,7 +3730,7 @@ impl Batch<'_> {
             true => format!("{}>", open.trim_end_matches("/>")),
             false => open.to_string(),
         };
-        head.push_str(&self.ppr_tracked(xml, p, ppr));
+        head.push_str(&self.ppr_tracked(xml, p, ppr)?);
 
         let tracked = p.revised || self.track_all;
         // how each run looks now: direct formatting, its character style, then the paragraph
@@ -3793,7 +3846,7 @@ impl Batch<'_> {
             for piece in &run.pieces {
                 let (k, raw) = match piece {
                     Piece::Raw(raw) => {
-                        let rpr = emit.unique(raw_rpr);
+                        let rpr = emit.unique(raw_rpr)?;
                         let raw = format!("<w:r>{rpr}{}</w:r>", &xml[raw.clone()]);
                         emit.raw(orig_link.clone(), unit.ins, &raw)?;
                         continue;
@@ -3821,7 +3874,7 @@ impl Batch<'_> {
                         emit.put(Mode::Text, link, unit.ins, &rpr, prev, old[k])?;
                     }
                     Some(_) if !raw.is_empty() => {
-                        let rpr = emit.unique(raw_rpr);
+                        let rpr = emit.unique(raw_rpr)?;
                         let raw = format!("<w:r>{rpr}{}</w:r>", &xml[raw.clone()]);
                         emit.raw(orig_link.clone(), unit.ins, &raw)?;
                     }
@@ -3842,7 +3895,7 @@ impl Batch<'_> {
             insert(&mut emit, &before[0], None)?;
         }
         emit.flush()?;
-        emit.wrapper(None);
+        emit.wrapper(None)?;
         emit.link_wrapper(None)?;
         Ok(emit.out + "</w:p>")
     }
@@ -4208,20 +4261,6 @@ pub(crate) fn replace_xml_attr(tag: &str, name: &str, val: &str) -> String {
 const EMU_PER_PX: u64 = 9525;
 /// Widest picture placed at its natural size (6.25 in).
 const MAX_NATURAL_EMU: u64 = 5_715_000;
-
-/// Largest `id` of any `<wp:docPr>` in the part, in or outside the body.
-fn max_docpr(xml: &str, part: &str) -> Result<u64, DocxError> {
-    let (mut reader, mut max) = (xml_reader(xml), 0);
-    loop {
-        match next(&mut reader, part)?.1 {
-            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "docPr" => {
-                max = max.max(attr(&e, "id").and_then(|v| v.parse().ok()).unwrap_or(0));
-            }
-            Event::Eof => return Ok(max),
-            _ => {}
-        }
-    }
-}
 
 /// The size in EMU a picture of `w_px` x `h_px` is shown at: as asked, with a missing side
 /// following the aspect ratio, or the 96 dpi natural size scaled down to fit the page width.

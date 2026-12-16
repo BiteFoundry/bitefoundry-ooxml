@@ -18,7 +18,7 @@ use crate::types::{
     TableCellData, TableData,
 };
 use crate::DocxDocument;
-use bitefoundry_opc::{strip_utf8_bom, xml_escape_text, OpcConfig, OpcPackage, PackagePatch};
+use bitefoundry_opc::{strip_utf8_bom, xml_escape_text, OpcPackage, PackagePatch};
 use quick_xml::escape::escape;
 use quick_xml::events::Event;
 use std::collections::HashMap;
@@ -36,13 +36,27 @@ enum Op {
     Ins(usize),
 }
 
-/// Matched `(a, b)` index pairs of a longest common subsequence.
+/// Most cells of the `u32` table [`lcs`] fills (16,000,000 bytes).
+const MAX_LCS_CELLS: usize = 4_000_000;
+
+/// Most paragraph pairs one [`align`] compares with [`similar`].
+const MAX_SIMILAR_PAIRS: usize = 4_096;
+
+/// Matched `(a, b)` index pairs of a longest common subsequence. When what lies between the
+/// common prefix and suffix needs a table over [`MAX_LCS_CELLS`], only those two are matched.
 fn lcs<T>(a: &[T], b: &[T], eq: impl Fn(&T, &T) -> bool) -> Vec<(usize, usize)> {
     let pre = a.iter().zip(b).take_while(|(x, y)| eq(x, y)).count();
     let tails = a[pre..].iter().rev().zip(b[pre..].iter().rev());
     let suf = tails.take_while(|(x, y)| eq(x, y)).count();
     let (x, y) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
     let w = y.len() + 1;
+    let ends = (0..suf).map(|k| (a.len() - suf + k, b.len() - suf + k));
+    if !(x.len() + 1)
+        .checked_mul(w)
+        .is_some_and(|n| n <= MAX_LCS_CELLS)
+    {
+        return (0..pre).map(|k| (k, k)).chain(ends).collect();
+    }
     let mut best = vec![0u32; (x.len() + 1) * w];
     for i in (0..x.len()).rev() {
         for j in (0..y.len()).rev() {
@@ -66,7 +80,7 @@ fn lcs<T>(a: &[T], b: &[T], eq: impl Fn(&T, &T) -> bool) -> Vec<(usize, usize)> 
             j += 1;
         }
     }
-    pairs.extend((0..suf).map(|k| (a.len() - suf + k, b.len() - suf + k)));
+    pairs.extend(ends);
     pairs
 }
 
@@ -98,14 +112,22 @@ fn tokens(s: &str) -> Vec<&str> {
     out
 }
 
-/// Whether two paragraphs share at least half of their non-blank tokens.
-fn similar(a: &str, b: &str) -> bool {
-    let words = |s| -> Vec<&str> {
-        let all = tokens(s).into_iter();
-        all.filter(|t| !t.trim().is_empty()).collect()
+/// The non-blank tokens of a paragraph, or nothing for a table.
+fn para_tokens(block: &BodyBlock) -> Vec<&str> {
+    let BodyBlock::Paragraph(p) = block else {
+        return Vec::new();
     };
-    let (a, b) = (words(a), words(b));
-    let common = lcs(&a, &b, |x, y| x == y).len();
+    let all = tokens(&p.text).into_iter();
+    all.filter(|t| !t.trim().is_empty()).collect()
+}
+
+/// Whether two paragraphs' [`para_tokens`] share at least half of their tokens.
+fn similar(a: &[&str], b: &[&str]) -> bool {
+    // the common tokens are at most the shorter side
+    if 4 * a.len().min(b.len()) < a.len() + b.len() {
+        return false;
+    }
+    let common = lcs(a, b, |x, y| x == y).len();
     common > 0 && 4 * common >= a.len() + b.len()
 }
 
@@ -125,6 +147,7 @@ fn align(old: &[BodyBlock], new: &[BodyBlock]) -> Vec<Op> {
     };
     let is_para = |b: &&BodyBlock| matches!(b, BodyBlock::Paragraph(_));
     let (mut ops, mut i, mut j) = (Vec::new(), 0, 0);
+    let mut budget = MAX_SIMILAR_PAIRS;
     for (ai, aj) in lcs(old, new, same)
         .into_iter()
         .chain([(old.len(), new.len())])
@@ -132,10 +155,15 @@ fn align(old: &[BodyBlock], new: &[BodyBlock]) -> Vec<Op> {
         // a lone deleted and a lone inserted paragraph are one modified paragraph
         let lone = old[i..ai].iter().filter(is_para).count() == 1
             && new[j..aj].iter().filter(is_para).count() == 1;
+        let gap = j;
+        let new_words: Vec<Vec<&str>> = new[j..aj].iter().map(para_tokens).collect();
         for (i, block) in old.iter().enumerate().take(ai).skip(i) {
+            let old_words = para_tokens(block);
             let pairs = |n: &usize| match (block, &new[*n]) {
-                (BodyBlock::Paragraph(a), BodyBlock::Paragraph(b)) => {
-                    lone || similar(&a.text, &b.text)
+                (BodyBlock::Paragraph(_), BodyBlock::Paragraph(_)) if lone => true,
+                (BodyBlock::Paragraph(_), BodyBlock::Paragraph(_)) if budget > 0 => {
+                    budget -= 1;
+                    similar(&old_words, &new_words[*n - gap])
                 }
                 (BodyBlock::Table(_), BodyBlock::Table(_)) => true,
                 _ => false,
@@ -143,7 +171,13 @@ fn align(old: &[BodyBlock], new: &[BodyBlock]) -> Vec<Op> {
             match (j..aj).find(pairs) {
                 Some(n) => {
                     ops.extend((j..n).map(Op::Ins));
-                    ops.push(Op::Changed(i, n));
+                    // a table the alignment above could not match keeps its cell-level diff
+                    ops.push(match (block, &new[n]) {
+                        (BodyBlock::Table(a), BodyBlock::Table(b)) if shape(a) == shape(b) => {
+                            Op::Same(i, n)
+                        }
+                        _ => Op::Changed(i, n),
+                    });
                     j = n + 1;
                 }
                 None => ops.push(Op::Del(i)),
@@ -164,7 +198,7 @@ fn accepted(doc: &DocxDocument, opts: &EditOptions) -> Result<Option<DocxDocumen
         return Ok(None);
     }
     let bytes = crate::edit::apply_edits_unprotected(doc, &[DocEdit::AcceptAllRevisions], opts)?;
-    DocxDocument::from_bytes(bytes, OpcConfig::default()).map(Some)
+    DocxDocument::from_bytes(bytes, doc.package.config()).map(Some)
 }
 
 // ---- structural diff ----
@@ -774,7 +808,87 @@ pub fn compare_save(
         return Err(DocxError::SameSourceAndOutput(dst.to_path_buf()));
     }
     let (bytes, outcome) = compare_bytes(orig, revised, opts)?;
-    OpcPackage::from_bytes(bytes, OpcConfig::default())?
+    OpcPackage::from_bytes(bytes, revised.package.config())?
         .save_patched(dst, &PackagePatch::default())?;
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The blocks of `body` as the reader gives them.
+    fn blocks(body: &str) -> Vec<BodyBlock> {
+        let ns = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        let mut patch = PackagePatch::default();
+        let xml = format!("<w:document {ns}><w:body>{body}</w:body></w:document>");
+        patch.replace("word/document.xml", xml);
+        let blank = DocxDocument::create_blank().unwrap();
+        let package = blank.package.apply_patch_in_memory(&patch).unwrap();
+        crate::reader::load_document(package, None).unwrap().blocks
+    }
+
+    /// `n` copies of paragraph `p`, the `i`th reading `text(i)`.
+    fn paras(p: &BodyBlock, n: usize, text: impl Fn(usize) -> String) -> Vec<BodyBlock> {
+        let mut out = vec![p.clone(); n];
+        for (i, block) in out.iter_mut().enumerate() {
+            if let BodyBlock::Paragraph(d) = block {
+                d.text = text(i);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn lcs_past_the_cell_cap_matches_only_the_common_ends() {
+        let a: Vec<u32> = [7].into_iter().chain(0..3000).chain([8]).collect();
+        let b: Vec<u32> = [7].into_iter().chain(5000..8000).chain([8]).collect();
+        assert_eq!(lcs(&a, &b, |x, y| x == y), [(0, 0), (3001, 3001)]);
+        let huge = vec![(); usize::MAX / 2];
+        assert!(lcs(&huge, &[(), ()], |_, _| false).is_empty());
+    }
+
+    #[test]
+    fn a_gap_past_the_cap_still_pairs_tables_by_shape() {
+        let tbl = |cells| {
+            format!(
+                "<w:tbl><w:tr>{}</w:tr></w:tbl>",
+                "<w:tc><w:p/></w:tc>".repeat(cells)
+            )
+        };
+        let base = blocks(&format!("<w:p/>{}<w:p/>{}<w:p/>", tbl(2), tbl(1)));
+        let (p, two, one) = (&base[0], &base[1], &base[3]);
+        // 2,101 blocks a side, no paragraph alike: one gap of over MAX_LCS_CELLS
+        let side = |tag: &str, table: &BodyBlock| {
+            let mut out = paras(p, 1000, |i| format!("{tag}{i}"));
+            out.push(table.clone());
+            out.extend(paras(p, 1100, |i| format!("{tag}{}", 1000 + i)));
+            out
+        };
+        let old = side("o", two);
+        for (table, same) in [(two, true), (one, false)] {
+            let pair = |op: &Op| match op {
+                Op::Same(1000, 1000) => Some(true),
+                Op::Changed(1000, 1000) => Some(false),
+                _ => None,
+            };
+            assert_eq!(
+                align(&old, &side("n", table)).iter().find_map(pair),
+                Some(same)
+            );
+        }
+    }
+
+    #[test]
+    fn one_alignment_compares_at_most_max_similar_pairs_paragraphs() {
+        let p = &blocks("<w:p/>")[0];
+        let old = paras(p, 5000, |i| format!("alpha beta gamma {i}"));
+        let new = paras(p, 5000, |i| format!("alpha beta gamma x{i}"));
+        let ops = align(&old, &new);
+        let changed = ops
+            .iter()
+            .filter(|op| matches!(op, Op::Changed(..)))
+            .count();
+        assert_eq!(changed, MAX_SIMILAR_PAIRS);
+    }
 }

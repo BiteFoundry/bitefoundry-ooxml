@@ -787,24 +787,69 @@ pub(crate) fn parse_document_fields(
     let mut items = Vec::new();
     let mut bookmarks = Vec::new();
     for (part, root, prefix) in stories(package, main_part, sections) {
-        let scan = if part == main_part {
-            scan_story(&part, main_xml, root, prefix)?
+        let (fields, marks) = if part == main_part {
+            story_fields(&part, main_xml, root, prefix)?
         } else {
-            scan_story(&part, &package.read_part_xml_utf8(&part)?, root, prefix)?
+            story_fields(&part, &package.read_part_xml_utf8(&part)?, root, prefix)?
         };
-        let path = |p: Option<usize>| p.map_or(prefix.to_string(), |i| scan.paras[i].path.clone());
-        items.extend(scan.fields.iter().map(|f| FieldItem {
-            story: part.clone(),
-            start_path: path(f.start_para),
-            end_path: path(f.end_para),
-            kind: f.kind.clone(),
-            raw_instr: f.instr.clone(),
-            cached_result: f.result.clone(),
-            is_simple: f.simple.is_some(),
-        }));
-        bookmarks.extend(scan.bookmarks);
+        items.extend(fields);
+        bookmarks.extend(marks);
     }
     Ok((items, bookmarks))
+}
+
+/// [`parse_document_fields`] once only the stories `changed` picks were rewritten: the other
+/// stories, and the notes after them, keep the fields and bookmarks `doc` has.
+pub(crate) fn reparse_stories(
+    doc: &DocxDocument,
+    changed: impl Fn(&str) -> bool,
+) -> Result<(Vec<FieldItem>, Vec<BookmarkItem>), DocxError> {
+    let mut items = Vec::new();
+    let mut bookmarks = Vec::new();
+    for (part, root, prefix) in stories(&doc.package, &doc.main_part, &doc.sections) {
+        if changed(&part) {
+            let xml = doc.package.read_part_xml_utf8(&part)?;
+            let (fields, marks) = story_fields(&part, &xml, root, prefix)?;
+            items.extend(fields);
+            bookmarks.extend(marks);
+        } else {
+            items.extend(doc.fields.iter().filter(|f| f.story == part).cloned());
+            let marks = doc.bookmarks.iter();
+            bookmarks.extend(
+                marks
+                    .filter(|b| b.story == part && b.note_kind.is_none())
+                    .cloned(),
+            );
+        }
+    }
+    let notes = doc.bookmarks.iter().filter(|b| b.note_kind.is_some());
+    bookmarks.extend(notes.cloned());
+    Ok((items, bookmarks))
+}
+
+/// The fields and bookmarks of one story; one without field or bookmark markup is not scanned.
+fn story_fields(
+    part: &str,
+    xml: &str,
+    root: &'static str,
+    prefix: &'static str,
+) -> Result<(Vec<FieldItem>, Vec<BookmarkItem>), DocxError> {
+    let tags = ["fldSimple", "fldChar", "bookmarkStart", "bookmarkEnd"];
+    if !tags.iter().any(|t| xml.contains(t)) {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let scan = scan_story(part, xml, root, prefix)?;
+    let path = |p: Option<usize>| p.map_or(prefix.to_string(), |i| scan.paras[i].path.clone());
+    let items = scan.fields.iter().map(|f| FieldItem {
+        story: part.to_string(),
+        start_path: path(f.start_para),
+        end_path: path(f.end_para),
+        kind: f.kind.clone(),
+        raw_instr: f.instr.clone(),
+        cached_result: f.result.clone(),
+        is_simple: f.simple.is_some(),
+    });
+    Ok((items.collect(), scan.bookmarks))
 }
 
 pub(crate) type Edit = (Range<usize>, String);
@@ -1022,8 +1067,7 @@ pub(crate) fn add_bookmark(
         Some(path) => paragraph(batch, xml, &scan, path)?,
         None => start,
     };
-    let id = batch.next_id;
-    batch.next_id += 1;
+    let id = batch.take_id()?;
     let from = format!(
         r#"<w:bookmarkStart w:id="{id}" w:name="{}"/>"#,
         esc_attr(name)

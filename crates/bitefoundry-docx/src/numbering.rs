@@ -466,5 +466,5 @@ pub(crate) fn apply_set_list(
         None => String::new(),
     };
     let sets = [("numPr", num_pr)];
-    Ok(splice_ppr_tracked(batch, xml, &para, span, &sets))
+    splice_ppr_tracked(batch, xml, &para, span, &sets)
 }

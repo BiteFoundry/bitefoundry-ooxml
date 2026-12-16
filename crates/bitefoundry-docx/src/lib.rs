@@ -71,11 +71,16 @@ pub use types::{
     TextboxItem, VMerge, VertAlign, WatermarkAction, WatermarkSpec, WrapSide,
 };
 
-use bitefoundry_opc::OpcPackage;
-use std::collections::BTreeMap;
+/// Most grid columns of a table row the Markdown and RTF exports write; cells past it are left out.
+pub const MAX_TABLE_COLS: usize = 1024;
+
+use bitefoundry_opc::{OpcPackage, PackagePatch};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 /// An opened `.docx` / `.docm` document backed by a lossless [`OpcPackage`].
+#[derive(Clone)]
 pub struct DocxDocument {
     pub(crate) package: OpcPackage,
     pub(crate) source_path: Option<PathBuf>,
@@ -103,7 +108,15 @@ pub struct DocxDocument {
     pub(crate) equations: Vec<MathEquation>,
     pub(crate) symbols: Vec<SymbolItem>,
     pub(crate) charts: Vec<ChartSummary>,
+    /// the styles part as edits read it
+    pub(crate) parsed_styles: Arc<reader::Styles>,
+    /// largest revision/bookmark `w:id` and `wp:docPr` id of the main part, once an edit read them
+    pub(crate) base_max_ids: OnceLock<(u64, u64)>,
 }
+
+/// [`DocxDocument::prepare_saved_edits`]: the saved document, its bytes, the outcome, and whether
+/// the edits changed nothing.
+type SavedEdits = (DocxDocument, Arc<[u8]>, EditOutcome, bool);
 
 /// Opaque handle to a validated [`DocxDocument`] package state for in-memory undo/redo.
 #[derive(Clone)]
@@ -189,6 +202,11 @@ impl DocxDocument {
         reader::load_document(snap.package.clone(), snap.source_path.clone())
     }
 
+    /// Identifies the current bytes of part `name`; see [`OpcPackage::part_revision`].
+    pub fn part_revision(&self, name: &str) -> Option<u64> {
+        self.package.part_revision(name)
+    }
+
     /// Reads raw bytes of an internal OPC part (e.g. `"word/media/image1.png"`).
     pub fn read_part_bytes(&self, part: &str) -> Result<Vec<u8>, DocxError> {
         Ok(self.package.read_part(part)?)
@@ -231,6 +249,16 @@ impl DocxDocument {
     pub fn table_format(&self, table_path: &str) -> Result<TableFormat, DocxError> {
         let xml = self.package.read_part_xml_utf8(&self.main_part)?;
         table_ops::table_format(&xml, &self.main_part, table_path)
+    }
+
+    /// [`Self::table_format`] of every table of the body, nested ones included, by table path,
+    /// read in one pass over the main part.
+    pub fn all_table_formats(&self) -> Result<HashMap<String, TableFormat>, DocxError> {
+        if self.outline.table_count == 0 {
+            return Ok(HashMap::new());
+        }
+        let xml = self.package.read_part_xml_utf8(&self.main_part)?;
+        table_ops::all_table_formats(&xml, &self.main_part)
     }
 
     /// All tracked changes discovered in `<w:body>` (paragraphs and tables).
@@ -549,12 +577,72 @@ impl DocxDocument {
         edits: &[DocEdit],
         opts: &EditOptions,
     ) -> Result<(Self, EditOutcome), DocxError> {
+        let (doc, outcome, _) = self.apply_edits_in_memory_detail(edits, opts)?;
+        Ok((doc, outcome))
+    }
+
+    /// [`Self::apply_edits_in_memory`], also telling whether the edits changed only existing
+    /// header and footer parts, so that only those were read again: the body, its notes and
+    /// everything else the returned document holds are `self`'s.
+    pub fn apply_edits_in_memory_detail(
+        &self,
+        edits: &[DocEdit],
+        opts: &EditOptions,
+    ) -> Result<(Self, EditOutcome, bool), DocxError> {
         let (patch, outcome) = edit::build_patch(self, edits, opts, true)?;
         let package = self.package.apply_patch_in_memory(&patch)?;
-        Ok((
-            reader::load_document(package, self.source_path.clone())?,
-            outcome,
-        ))
+        let source_path = self.source_path.clone();
+        let (doc, hf_only) = self.after_patch(package, &patch, &outcome, source_path)?;
+        Ok((doc, outcome, hf_only))
+    }
+
+    /// [`Self::apply_edits_save`] without the write: the document as saved to `dst` (no overlay,
+    /// `dst` as its source path), the bytes to write there, and whether the edits changed nothing
+    /// in the package.
+    pub fn prepare_saved_edits(
+        &self,
+        dst: &Path,
+        edits: &[DocEdit],
+        opts: &EditOptions,
+    ) -> Result<SavedEdits, DocxError> {
+        let (patch, outcome) = edit::build_patch(self, edits, opts, true)?;
+        let patch_empty = patch == PackagePatch::default();
+        let package = self.package.apply_patch_in_memory(&patch)?;
+        let (package, bytes) = package.to_saved_package()?;
+        let (doc, _) = self.after_patch(package, &patch, &outcome, Some(dst.to_owned()))?;
+        Ok((doc, bytes, outcome, patch_empty))
+    }
+
+    /// This document once `patch` made `package` of it: what `self` read is kept when the patch
+    /// changed nothing, headers and footers alone are read again when it changed only existing
+    /// header and footer parts (the `true`), and the whole package is read otherwise.
+    fn after_patch(
+        &self,
+        package: OpcPackage,
+        patch: &PackagePatch,
+        outcome: &EditOutcome,
+        source_path: Option<PathBuf>,
+    ) -> Result<(Self, bool), DocxError> {
+        let refs = self.sections.iter();
+        let refs = refs.flat_map(|s| s.header_refs.iter().chain(&s.footer_refs));
+        let hf: HashSet<&str> = refs.map(|r| r.part_path.as_str()).collect();
+        let hf_only = !patch.modified.is_empty()
+            && patch.modified.keys().all(|p| hf.contains(p.as_str()))
+            && patch.added.is_empty()
+            && patch.removed.is_empty()
+            && !patch.strip_signatures;
+        if outcome.signature_stripped || !(hf_only || *patch == PackagePatch::default()) {
+            return Ok((reader::load_document(package, source_path)?, false));
+        }
+        let mut doc = Self {
+            package,
+            source_path,
+            ..self.clone()
+        };
+        if hf_only {
+            reader::reload_headers_footers(&mut doc, |part| patch.modified.contains_key(part))?;
+        }
+        Ok((doc, hf_only))
     }
 
     /// Applies an ordered batch of [`DocEdit`] operations and atomically writes the result to
