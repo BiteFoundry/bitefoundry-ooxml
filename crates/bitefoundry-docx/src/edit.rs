@@ -62,7 +62,7 @@ pub(crate) fn apply_edits_save(
     Ok(outcome)
 }
 
-fn build_patch(
+pub(super) fn build_patch(
     doc: &DocxDocument,
     edits: &[DocEdit],
     opts: &EditOptions,

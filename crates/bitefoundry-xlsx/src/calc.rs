@@ -51,8 +51,13 @@ impl CalcSession {
         if wb.info().date1904 {
             return Err(XlsxError::Date1904RecalcUnsupported);
         }
-        let imported = if wb.has_importer_incompatible_layout() {
+        let imported = if wb.has_importer_incompatible_layout()
+            || (wb.info().digitally_signed && wb.package.has_overlay())
+        {
             None
+        } else if wb.package.has_overlay() {
+            let bytes = wb.to_zip_bytes()?;
+            ironcalc::import::load_from_xlsx_bytes(&bytes, "workbook", "en", "UTC").ok()
         } else {
             ironcalc::import::load_from_xlsx_bytes(wb.source_bytes(), "workbook", "en", "UTC").ok()
         };

@@ -13,8 +13,8 @@ use crate::{
 };
 use bitefoundry_opc::{
     add_relationship, ensure_content_type_override, parse_relationships, rels_path_for,
-    remove_content_type_override, remove_relationship_by_id, resolve_rel_target, OpcConfig,
-    OpcError, PackagePatch,
+    remove_content_type_override, remove_relationship_by_id, resolve_rel_target, OpcError,
+    PackagePatch,
 };
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -1186,7 +1186,7 @@ impl XlsxWorkbook {
 
     fn bytes(&self, patch: &PackagePatch) -> Result<Vec<u8>, XlsxError> {
         if patch == &PackagePatch::default() {
-            return Ok(self.source_bytes().to_vec());
+            return self.to_zip_bytes();
         }
         Ok(self.package.save_patched_to_bytes(patch)?)
     }
@@ -1278,7 +1278,7 @@ impl XlsxWorkbook {
     }
 
     fn reload(&self, patch: &PackagePatch) -> Result<Self, XlsxError> {
-        let mut fresh = Self::from_bytes(self.bytes(patch)?, OpcConfig::default())?;
+        let mut fresh = reader::load_workbook(self.package.apply_patch_in_memory(patch)?)?;
         // XML stores the union only. Carry manual rows through overlapping filter changes.
         for s in &fresh.info.sheets {
             let view = &fresh.parsed[&s.part_path].view;
@@ -2366,5 +2366,62 @@ mod tests {
             err.to_string(),
             "edit 4 (Sheet1!C5): validation Stop: Limit: Too high"
         );
+    }
+
+    #[test]
+    fn restored_signed_overlay_reads_every_original_part() {
+        let blank = XlsxWorkbook::create_blank().unwrap();
+        let sig = "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature";
+        let rels = add_relationship(
+            &blank.package.read_part("_rels/.rels").unwrap(),
+            "rIdSig",
+            &format!("{sig}/origin"),
+            "_xmlsignatures/origin.sigs",
+        )
+        .unwrap();
+        let types = blank.package.read_part_xml_utf8(CONTENT_TYPES).unwrap();
+        let types = types.replace(
+            "</Types>",
+            r#"<Default Extension="sigs" ContentType="application/vnd.openxmlformats-package.digital-signature-origin"/><Override PartName="/_xmlsignatures/sig1.xml" ContentType="application/vnd.openxmlformats-package.digital-signature-xmlsignature+xml"/></Types>"#,
+        );
+        let mut patch = PackagePatch::default();
+        patch
+            .replace("_rels/.rels", rels)
+            .replace(CONTENT_TYPES, types)
+            .add("_xmlsignatures/origin.sigs", Vec::new())
+            .add("_xmlsignatures/sig1.xml", b"<Signature/>".to_vec());
+        let signed = blank.package.save_patched_to_bytes(&patch).unwrap();
+        let mut wb = XlsxWorkbook::from_bytes(signed, Default::default()).unwrap();
+        let original = std::sync::Arc::clone(&wb.package);
+        let strip = EditOptions {
+            strip_signatures: true,
+            ..Default::default()
+        };
+        let freeze = XlsxEdit::Freeze(PaneEdit::Freeze {
+            sheet_id: 1,
+            rows: 1,
+            cols: 0,
+        });
+        let batch = wb
+            .apply_in_memory(&[freeze], &CalcDiff::default(), strip)
+            .unwrap();
+        assert!(!wb.info().digitally_signed);
+        let BatchReplay::PartDelta { before, .. } = batch.replay else {
+            panic!("expected part delta")
+        };
+        wb.apply_part_delta(&before, false).unwrap();
+        assert!(wb.has_overlay() && wb.info().digitally_signed);
+        assert!(matches!(
+            wb.to_zip_bytes(),
+            Err(XlsxError::Opc(OpcError::DigitallySigned(_)))
+        ));
+        let names = |p: &bitefoundry_opc::OpcPackage| {
+            p.entry_names().iter().cloned().collect::<BTreeSet<_>>()
+        };
+        assert_eq!(names(&wb.package), names(&original));
+        for name in original.entry_names() {
+            let (restored, signed) = (wb.package.read_part(name), original.read_part(name));
+            assert_eq!(restored.unwrap(), signed.unwrap(), "{name}");
+        }
     }
 }

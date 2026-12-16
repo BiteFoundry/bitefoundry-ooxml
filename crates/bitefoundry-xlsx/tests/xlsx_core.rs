@@ -752,7 +752,7 @@ fn e3_shared_group_splits_on_master_middle_or_end_and_cache_only_keeps_group() {
         )
         .unwrap();
     replay(&mut working, b.replay, Default::default());
-    assert!(part(working.source_bytes(), SHEET1).contains(group));
+    assert!(part(&working.to_zip_bytes().unwrap(), SHEET1).contains(group));
 }
 
 #[test]
@@ -994,6 +994,7 @@ fn working_copy_validation_is_atomic_and_inverse_restores_formula_style_and_cach
             matches!(err, XlsxError::BatchError { index: 2, .. }),
             "{err}"
         );
+        assert!(!wb.has_overlay());
         assert_eq!(wb.source_bytes(), original);
     }
     let undo = wb.apply_in_memory(&edits, &diff, opts).unwrap();
@@ -1014,12 +1015,14 @@ fn working_copy_validation_is_atomic_and_inverse_restores_formula_style_and_cach
         panic!("expected chart part delta")
     };
     wb.apply_part_delta(&before, false).unwrap();
+    let restored = wb.to_zip_bytes().unwrap();
     for p in [SHEET1, SHEET2, "xl/sharedStrings.xml", KR_CHART] {
-        assert_eq!(part(wb.source_bytes(), p), part(&original, p), "{p}");
+        assert_eq!(part(&restored, p), part(&original, p), "{p}");
     }
     wb.apply_part_delta(&after, stripped_signatures).unwrap();
+    let redone = wb.to_zip_bytes().unwrap();
     for p in [SHEET1, SHEET2, "xl/sharedStrings.xml", KR_CHART] {
-        assert_eq!(part(wb.source_bytes(), p), part(&edited, p), "{p}");
+        assert_eq!(part(&redone, p), part(&edited, p), "{p}");
     }
 }
 
@@ -1099,15 +1102,17 @@ fn dynamic_array_appends_to_existing_metadata_without_renumbering() {
             opts,
         )
         .unwrap();
-    let meta = part(wb.source_bytes(), "xl/other.xml");
+    let edited = wb.to_zip_bytes().unwrap();
+    let meta = part(&edited, "xl/other.xml");
     assert!(meta.contains(r#"<metadataTypes count="2"><metadataType name="OTHER"/>"#));
     assert!(meta.contains(r#"<cellMetadata count="2"><bk><rc t="1" v="9"/></bk><bk><rc t="2" v="0"/></bk></cellMetadata><extLst/>"#));
-    assert!(part(wb.source_bytes(), SHEET1).contains(r#"cm="2""#));
+    assert!(part(&edited, SHEET1).contains(r#"cm="2""#));
     let redo = replay(&mut wb, undo.replay, opts);
     assert_eq!(wb.info().sheets[0].cell_count, 0);
     replay(&mut wb, redo.replay, opts);
-    assert_eq!(meta, part(wb.source_bytes(), "xl/other.xml"));
-    assert!(part(wb.source_bytes(), SHEET1).contains(r#"cm="2""#));
+    let redone = wb.to_zip_bytes().unwrap();
+    assert_eq!(meta, part(&redone, "xl/other.xml"));
+    assert!(part(&redone, SHEET1).contains(r#"cm="2""#));
 }
 
 #[test]
@@ -1208,9 +1213,9 @@ fn inline_runs_survive_overwrite_clear_undo_redo_and_save() {
             .apply_in_memory(&[edit], &CalcDiff::default(), opts)
             .unwrap();
         let after = wb.get_cell("Sheet1", c("A1")).unwrap().value;
-        assert!(!part(wb.source_bytes(), SHEET1).contains(inline));
+        assert!(!part(&wb.to_zip_bytes().unwrap(), SHEET1).contains(inline));
         let redo = replay(&mut wb, undo.replay, opts);
-        assert!(part(wb.source_bytes(), SHEET1).contains(inline));
+        assert!(part(&wb.to_zip_bytes().unwrap(), SHEET1).contains(inline));
         let undo = replay(&mut wb, redo.replay, opts);
         assert_eq!(wb.get_cell("Sheet1", c("A1")).unwrap().value, after);
         replay(&mut wb, undo.replay, opts);
@@ -1269,11 +1274,12 @@ fn format_only_undo_preserves_inline_runs_and_chain() {
         )
         .unwrap();
     assert!(!undo.outcome.calc_chain_removed);
-    assert!(part(wb.source_bytes(), SHEET1).contains("<b/>"));
+    assert!(part(&wb.to_zip_bytes().unwrap(), SHEET1).contains("<b/>"));
     let redo = replay(&mut wb, undo.replay, Default::default());
     assert!(!redo.outcome.calc_chain_removed);
-    assert_eq!(part(wb.source_bytes(), SHEET1), part(&src, SHEET1));
-    assert_raw_copied(&src, wb.source_bytes(), &[SHEET1]);
+    let restored = wb.to_zip_bytes().unwrap();
+    assert_eq!(part(&restored, SHEET1), part(&src, SHEET1));
+    assert_raw_copied(&src, &restored, &[SHEET1]);
 }
 
 #[test]
@@ -1383,7 +1389,7 @@ fn cse_clear_undo_redo_covers_unstored_followers() {
         )
         .unwrap();
     let redo = replay(&mut wb, undo.replay, opts);
-    assert_eq!(part(wb.source_bytes(), SHEET1), original);
+    assert_eq!(part(&wb.to_zip_bytes().unwrap(), SHEET1), original);
     replay(&mut wb, redo.replay, opts);
     assert_eq!(wb.info().sheets[0].cell_count, 0);
 }
@@ -1428,26 +1434,26 @@ fn part_delta_replays_against_current_package_and_rolls_back_failed_reload() {
     wb.apply_part_delta(&after, stripped_signatures).unwrap();
     assert_eq!(wb.sheet_names(), ["Data"]);
     assert_eq!(wb.get_cell("Data", c("A1")).unwrap().value, num(42.0));
-    assert_eq!(part(wb.source_bytes(), extra), "<extra/>");
+    let current = wb.to_zip_bytes().unwrap();
+    assert_eq!(part(&current, extra), "<extra/>");
     assert!(wb.has_importer_incompatible_layout());
-    assert_raw_copied(&original, wb.source_bytes(), &[BOOK, SHEET1, styles, extra]);
-    let current = wb.source_bytes().to_vec();
+    assert_raw_copied(&original, &current, &[BOOK, SHEET1, styles, extra]);
     wb.apply_part_delta(&after, false).unwrap();
-    assert_eq!(wb.source_bytes(), current);
+    assert_eq!(wb.to_zip_bytes().unwrap(), current);
     let broken = BTreeMap::from([
         (SHEET1.into(), Some(b"<worksheet>".to_vec())),
         (extra.into(), None),
     ]);
     assert!(wb.apply_part_delta(&broken, false).is_err());
-    assert_eq!(wb.source_bytes(), current);
+    assert_eq!(wb.to_zip_bytes().unwrap(), current);
+    assert_eq!(wb.source_bytes(), original);
     assert_eq!(wb.get_cell("Data", c("A1")).unwrap().value, num(42.0));
     wb.apply_part_delta(&before, false).unwrap();
     assert_eq!(wb.sheet_names(), ["Sheet1"]);
     assert!(!wb.has_importer_incompatible_layout());
-    assert_eq!(part(wb.source_bytes(), styles), part(&original, styles));
-    assert!(!raw_entries(wb.source_bytes())
-        .iter()
-        .any(|e| e.name == extra));
+    let restored = wb.to_zip_bytes().unwrap();
+    assert_eq!(part(&restored, styles), part(&original, styles));
+    assert!(!raw_entries(&restored).iter().any(|e| e.name == extra));
     wb.apply_part_delta(&after, false).unwrap();
     assert_eq!(wb.get_cell("Data", c("A1")).unwrap().value, num(42.0));
 }
@@ -1460,15 +1466,20 @@ fn part_delta_signature_strip_requires_opt_in_again_after_undo() {
     let after = [(sig, None)].into();
     for _ in 0..2 {
         wb.apply_part_delta(&before, false).unwrap();
-        assert!(wb.info().digitally_signed);
-        let signed = wb.source_bytes().to_vec();
+        assert!(wb.info().digitally_signed && wb.has_overlay());
+        let base = wb.source_bytes().to_vec();
+        // a signed view is never exported; the refusal names the signature it still holds
+        let refusal = wb.to_zip_bytes().unwrap_err().to_string();
+        assert!(refusal.contains("_xmlsignatures/sig.xml"), "{refusal}");
         assert!(matches!(
             wb.apply_part_delta(&after, false),
             Err(XlsxError::Opc(bitefoundry_opc::OpcError::DigitallySigned(
                 _
             )))
         ));
-        assert_eq!(wb.source_bytes(), signed);
+        assert!(wb.info().digitally_signed);
+        assert_eq!(wb.to_zip_bytes().unwrap_err().to_string(), refusal);
+        assert_eq!(wb.source_bytes(), base);
         wb.apply_part_delta(&after, true).unwrap();
         assert!(!wb.info().digitally_signed);
     }
@@ -1632,6 +1643,7 @@ fn error_edits_survive_replay_and_invalid_pane_edits_are_atomic() {
     assert!(wb
         .apply_edits_bytes(&[set("A1", EditValue::Error("bogus".into()))], opts)
         .is_err());
+    assert!(!wb.has_overlay());
     assert_eq!(wb.source_bytes(), before);
     #[cfg(feature = "calc")]
     {
@@ -1662,7 +1674,7 @@ fn error_edits_survive_replay_and_invalid_pane_edits_are_atomic() {
         wb.get_cell("Sheet1", c("A1")).unwrap().value,
         CellValue::Error("#DIV/0!".into())
     );
-    assert!(part(wb.source_bytes(), SHEET1).contains(r#"t="e"><v>#DIV/0!</v>"#));
+    assert!(part(&wb.to_zip_bytes().unwrap(), SHEET1).contains(r#"t="e"><v>#DIV/0!</v>"#));
 }
 
 mod wave3 {
@@ -1728,7 +1740,7 @@ mod wave3 {
             .unwrap()
     }
     fn snapshot(wb: &XlsxWorkbook) -> std::collections::BTreeMap<String, Vec<u8>> {
-        let pkg = OpcPackage::from_bytes(wb.source_bytes().to_vec(), Default::default()).unwrap();
+        let pkg = OpcPackage::from_bytes(wb.to_zip_bytes().unwrap(), Default::default()).unwrap();
         pkg.entry_names()
             .iter()
             .map(|p| (p.clone(), pkg.read_part(p).unwrap()))
@@ -1814,7 +1826,7 @@ mod wave3 {
         assert_eq!(cell(&wb, "B1").value, num(17.));
         let delete = XlsxEdit::Sheet(SheetEdit::Delete { sheet_id: id });
         let bad = [delete.clone(), edit];
-        let original = wb.source_bytes().to_vec();
+        let (base, original) = (wb.source_bytes().to_vec(), wb.to_zip_bytes().unwrap());
         let dst = scratch("wave3_atomic").join("test.xlsx");
         fs::write(&dst, &original).unwrap();
         assert!(matches!(
@@ -1823,7 +1835,8 @@ mod wave3 {
         ));
         assert!(wb.apply_edits_save(&dst, &bad, Default::default()).is_err());
         assert_eq!(fs::read(&dst).unwrap(), original);
-        assert_eq!(wb.source_bytes(), original);
+        assert_eq!(wb.to_zip_bytes().unwrap(), original);
+        assert_eq!(wb.source_bytes(), base);
         round_trip(
             &mut wb,
             &[XlsxEdit::Sheet(SheetEdit::Rename {
@@ -1936,10 +1949,11 @@ mod wave3 {
         assert_eq!(cell(&wb, "A1").style_index, cell(&wb, "J100").style_index);
         assert!(cell(&wb, "A1").style_index.is_some());
         assert_eq!(cell(&wb, "A1").value, text("Rich"));
-        let x = part(wb.source_bytes(), SHEET1);
+        let zip = wb.to_zip_bytes().unwrap();
+        let x = part(&zip, SHEET1);
         assert!(x.contains("<i/>") && x.contains("<b"));
-        assert!(part(wb.source_bytes(), RELS).contains("/styles"));
-        assert!(part(wb.source_bytes(), TYPES).contains("/xl/styles.xml"));
+        assert!(part(&zip, RELS).contains("/styles"));
+        assert!(part(&zip, TYPES).contains("/xl/styles.xml"));
     }
 
     fn linked_grid() -> XlsxWorkbook {
@@ -1967,16 +1981,18 @@ mod wave3 {
             wb.view_meta().sheets[0].auto_filters[0].range,
             range("A1:C7")
         );
-        assert!(part(wb.source_bytes(), SHEET1).contains(r#"sqref="B2:B7""#));
-        assert!(part(wb.source_bytes(), NOTES).contains(r#"ref="C6""#));
+        let zip = wb.to_zip_bytes().unwrap();
+        assert!(part(&zip, SHEET1).contains(r#"sqref="B2:B7""#));
+        assert!(part(&zip, NOTES).contains(r#"ref="C6""#));
         let mut wb = linked_grid();
         round_trip(&mut wb, &[clear("B2", ClearKind::Formats)]);
-        assert!(part(wb.source_bytes(), SHEET1).contains(r#"sqref="B3:B5""#));
+        assert!(part(&wb.to_zip_bytes().unwrap(), SHEET1).contains(r#"sqref="B3:B5""#));
         round_trip(&mut wb, &[clear("B3:C5", ClearKind::All)]);
-        let x = part(wb.source_bytes(), SHEET1);
+        let zip = wb.to_zip_bytes().unwrap();
+        let x = part(&zip, SHEET1);
         assert!(!x.contains("conditionalFormatting") && !x.contains("<hyperlink ref="));
         assert!(x.contains(r#"sqref="D4""#));
-        assert!(!part(wb.source_bytes(), NOTES).contains("note"));
+        assert!(!part(&zip, NOTES).contains("note"));
         assert_eq!(cell(&wb, "C4").value, CellValue::Empty);
     }
 
@@ -2034,6 +2050,7 @@ mod wave3 {
             wb.apply_edits_bytes(&[filter()], Default::default()),
             Err(XlsxError::UncomputableFormula { .. })
         ));
+        assert!(!wb.has_overlay());
         assert_eq!(bytes, wb.source_bytes());
         let batch = wb
             .apply_in_memory(
@@ -2046,7 +2063,7 @@ mod wave3 {
             )
             .unwrap();
         assert!(batch.outcome.deferred_recalc);
-        assert!(part(wb.source_bytes(), BOOK).contains("fullCalcOnLoad"));
+        assert!(part(&wb.to_zip_bytes().unwrap(), BOOK).contains("fullCalcOnLoad"));
     }
 
     fn query(text: &str, mode: FindMode) -> FindQuery {
@@ -2076,11 +2093,12 @@ mod wave3 {
                 },
             }],
         );
-        let sheet = part(wb.source_bytes(), SHEET1).replace(
+        let zip = wb.to_zip_bytes().unwrap();
+        let sheet = part(&zip, SHEET1).replace(
             "</worksheet>",
             r#"<sheetProtection sheet="1" formatCells="0" formatRows="0"/></worksheet>"#,
         );
-        let book = part(wb.source_bytes(), BOOK).replace(
+        let book = part(&zip, BOOK).replace(
             "<sheets>",
             r#"<workbookProtection lockStructure="1"/><sheets>"#,
         );
@@ -2153,20 +2171,19 @@ mod wave3 {
     fn signature_strip_in_delta() {
         let mut wb = XlsxWorkbook::create_blank().unwrap();
         replace(&mut wb, &[("_xmlsignatures/sig1.xml", "<Signature/>")]);
-        let original = snapshot(&wb);
+        assert!(wb.info().digitally_signed);
         assert!(wb
             .apply_edits_bytes(&[freeze()], Default::default())
             .is_err());
+        let strip = EditOptions {
+            strip_signatures: true,
+            ..Default::default()
+        };
+        let mut copy = wb.duplicate().unwrap();
         let batch = wb
-            .apply_in_memory(
-                &[freeze()],
-                &Default::default(),
-                EditOptions {
-                    strip_signatures: true,
-                    ..Default::default()
-                },
-            )
+            .apply_in_memory(&[freeze()], &Default::default(), strip)
             .unwrap();
+        let stripped = snapshot(&wb);
         let BatchReplay::PartDelta {
             before,
             after,
@@ -2176,12 +2193,35 @@ mod wave3 {
             panic!()
         };
         assert!(stripped_signatures);
+        assert_eq!(
+            before["_xmlsignatures/sig1.xml"].as_deref(),
+            Some(b"<Signature/>".as_slice())
+        );
         assert_eq!(after["_xmlsignatures/sig1.xml"], None);
+        // Undo restores the signed view, which is neither exported nor edited without consent.
         wb.apply_part_delta(&before, false).unwrap();
-        assert_eq!(snapshot(&wb), original);
+        assert!(wb.info().digitally_signed && wb.view_meta().sheets[0].freeze.is_none());
+        assert!(matches!(
+            wb.to_zip_bytes(),
+            Err(XlsxError::Opc(bitefoundry_opc::OpcError::DigitallySigned(
+                _
+            )))
+        ));
         assert!(wb.apply_part_delta(&after, false).is_err());
+        assert!(wb.info().digitally_signed);
+        // Stripping the restored view again records the same parts as the first strip did.
+        let again = wb
+            .duplicate()
+            .unwrap()
+            .apply_in_memory(&[freeze()], &Default::default(), strip)
+            .unwrap();
+        assert!(matches!(&again.replay, BatchReplay::PartDelta { before: b, .. } if *b == before));
+        copy.apply_in_memory(&[freeze()], &Default::default(), strip)
+            .unwrap();
         wb.apply_part_delta(&after, true).unwrap();
         assert!(!wb.info().digitally_signed);
+        assert_eq!(snapshot(&wb), stripped);
+        assert_eq!(snapshot(&copy), stripped);
     }
     #[test]
     fn view_and_styles_keep_chain_even_in_1904() {
@@ -2278,6 +2318,125 @@ mod wave3 {
             })],
         );
         assert_eq!(wb.view_meta().sheets[0].hidden_rows, [3, 4].into());
+    }
+
+    fn hide_row(row: u32) -> XlsxEdit {
+        XlsxEdit::Rows(AxisEdit::SetHidden {
+            sheet_id: 1,
+            start: row,
+            end: row,
+            hidden: true,
+        })
+    }
+    fn unfilter() -> XlsxEdit {
+        XlsxEdit::Filter(FilterEdit::ClearAllColumns {
+            sheet_id: 1,
+            owner: FilterOwner::Worksheet,
+        })
+    }
+
+    #[test]
+    fn duplicate_keeps_manual_rows_through_filter_edit_and_unfilter() {
+        let mut wb = subtotal(109);
+        apply_batch(&mut wb, &[hide_row(3)]);
+        apply_batch(&mut wb, &[filter()]);
+        let mut copy = wb.duplicate().unwrap();
+        assert!(copy.has_overlay());
+        apply_batch(&mut copy, &[set("D1", EditValue::Bool(true))]);
+        apply_batch(&mut copy, &[unfilter()]);
+        assert_eq!(copy.view_meta().sheets[0].hidden_rows, [3, 4].into());
+        assert_eq!(cell(&wb, "D1").value, CellValue::Empty);
+        assert_eq!(wb.view_meta().sheets[0].hidden_rows, [3, 4].into());
+    }
+
+    #[test]
+    fn reopen_saved_starts_clean_with_limits_and_manual_rows() {
+        let wb = subtotal(109);
+        let unpacked: u64 = snapshot(&wb).values().map(|p| p.len() as u64).sum();
+        let cfg = OpcConfig {
+            max_unpacked_bytes: unpacked + 4096,
+            ..OpcConfig::default()
+        };
+        let mut wb = XlsxWorkbook::from_bytes(wb.to_zip_bytes().unwrap(), cfg).unwrap();
+        apply_batch(&mut wb, &[hide_row(3)]);
+        apply_batch(&mut wb, &[filter()]);
+        let saved = wb.to_zip_bytes().unwrap();
+        let mut fresh = wb.reopen_saved(saved.clone()).unwrap();
+        assert!(wb.has_overlay() && !fresh.has_overlay());
+        assert_eq!(fresh.source_bytes(), saved);
+        assert_eq!(fresh.view_meta(), wb.view_meta());
+        let big = [set("D1", EditValue::Text("x".repeat(8192)))];
+        // the default limits take this edit, so the refusal below comes from `cfg`
+        assert!(reopen(&saved)
+            .apply_edits_bytes(&big, Default::default())
+            .is_ok());
+        assert!(matches!(
+            fresh.apply_in_memory(&big, &CalcDiff::default(), Default::default()),
+            Err(XlsxError::Opc(bitefoundry_opc::OpcError::UnpackedBudgetExceeded { limit, .. }))
+                if limit == cfg.max_unpacked_bytes
+        ));
+        apply_batch(&mut fresh, &[unfilter()]);
+        assert_eq!(fresh.view_meta().sheets[0].hidden_rows, [3, 4].into());
+    }
+
+    #[cfg(feature = "calc")]
+    #[test]
+    fn calc_session_opens_the_working_copy() {
+        use bitefoundry_xlsx::calc::CalcSession;
+        let probe = [set("C1", EditValue::Formula("=A1+1".into()))];
+        let c1 = |wb: &XlsxWorkbook| {
+            let mut session = CalcSession::open(wb).unwrap();
+            let diff = session.apply_edits_and_evaluate(wb, &probe).unwrap();
+            let c1 = diff.updates.into_iter().find(|u| u.coord == c("C1"));
+            c1.and_then(|u| u.value)
+        };
+        let row = r#"<row r="1"><c r="A1"><v>2</v></c></row>"#;
+        let mut wb = grid(row, "");
+        apply_batch(&mut wb, &[set("A1", EditValue::Number(5.))]);
+        assert!(wb.has_overlay());
+        assert_eq!(c1(&wb), Some(num(6.)));
+        // A restored signed overlay is read part by part; it is never exported.
+        replace(&mut wb, &[("_xmlsignatures/sig1.xml", "<Signature/>")]);
+        let strip = EditOptions {
+            strip_signatures: true,
+            ..Default::default()
+        };
+        let batch = wb
+            .apply_in_memory(
+                &[set("A1", EditValue::Number(9.))],
+                &CalcDiff::default(),
+                strip,
+            )
+            .unwrap();
+        let BatchReplay::PartDelta { before, .. } = batch.replay else {
+            panic!("expected part delta")
+        };
+        wb.apply_part_delta(&before, false).unwrap();
+        assert!(wb.info().digitally_signed && wb.to_zip_bytes().is_err());
+        assert_eq!(c1(&wb), Some(num(6.)));
+        // Any other failure to build the working copy is reported.
+        let src = grid(row, "").to_zip_bytes().unwrap();
+        let cfg = OpcConfig {
+            max_compressed_bytes: src.len() as u64,
+            ..OpcConfig::default()
+        };
+        let mut wb = XlsxWorkbook::from_bytes(src, cfg).unwrap();
+        let mut seed = 1u64;
+        let noise: String = (0..4096)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                char::from(b'a' + ((seed >> 33) % 26) as u8)
+            })
+            .collect();
+        apply_batch(&mut wb, &[set("B1", EditValue::Text(noise))]);
+        assert!(matches!(
+            CalcSession::open(&wb),
+            Err(XlsxError::Opc(
+                bitefoundry_opc::OpcError::CompressedBudgetExceeded { .. }
+            ))
+        ));
     }
 
     #[cfg(feature = "calc")]
@@ -2626,9 +2785,10 @@ mod wave3 {
                 .unwrap_err(),
                 1,
             );
+            assert!(!wb.has_overlay());
             assert_eq!(wb.source_bytes(), original);
             apply_batch(&mut wb, &[validation()]);
-            let original = wb.source_bytes().to_vec();
+            let (base, original) = (wb.source_bytes().to_vec(), wb.to_zip_bytes().unwrap());
             let dst = scratch("validation_stop").join("keep.xlsx");
             fs::write(&dst, &original).unwrap();
             let batch = [set("B2", EditValue::Bool(true)), bad.clone()];
@@ -2657,7 +2817,8 @@ mod wave3 {
                     .unwrap_err(),
                 2,
             );
-            assert_eq!(wb.source_bytes(), original);
+            assert_eq!(wb.to_zip_bytes().unwrap(), original);
+            assert_eq!(wb.source_bytes(), base);
             assert_eq!(fs::read(dst).unwrap(), original);
             apply_batch(&mut wb, &[bad, set("A1", EditValue::Number(3.))]);
             assert_eq!(cell(&wb, "A1").value, num(3.));
@@ -2711,7 +2872,7 @@ mod wave3 {
                     .find(|e| e.name == KR_CHART)
                     .unwrap()
             };
-            assert_eq!(chart(&before), chart(wb.source_bytes()));
+            assert_eq!(chart(&before), chart(&wb.to_zip_bytes().unwrap()));
         }
 
         #[test]
@@ -2728,7 +2889,7 @@ mod wave3 {
             assert_eq!(a.charts(1).unwrap()[0].series[0].values[0], num(42.));
             let mut wb = open("budget_kr.xlsx");
             round_trip(&mut wb, &[insert(3, 1), set("B3", EditValue::Number(800.))]);
-            let xml = part(wb.source_bytes(), KR_CHART);
+            let xml = part(&wb.to_zip_bytes().unwrap(), KR_CHART);
             assert!(xml.contains("<c:formatCode>General</c:formatCode>"));
             let chart = wb.charts(1).unwrap().remove(0);
             assert!(chart.series[0].values_formula.ends_with("$B$2:$B$4"));
@@ -2738,7 +2899,7 @@ mod wave3 {
                 part(external.source_bytes(), KR_CHART).replace("'예산'!$B$2", "'[1]예산'!$B$2");
             replace(&mut external, &[(KR_CHART, &xml)]);
             apply_batch(&mut external, &[insert(2, 1)]);
-            assert_eq!(part(external.source_bytes(), KR_CHART), xml);
+            assert_eq!(part(&external.to_zip_bytes().unwrap(), KR_CHART), xml);
             for plot in ["bar3DChart", "barChart"] {
                 let mut wb = open("budget_kr.xlsx");
                 let x = part(wb.source_bytes(), KR_CHART);
@@ -2786,7 +2947,7 @@ mod wave3 {
                 Default::default(),
             )
             .unwrap();
-            assert!(!part(wb.source_bytes(), KR_CHART).contains("<c:v>123</c:v>"));
+            assert!(!part(&wb.to_zip_bytes().unwrap(), KR_CHART).contains("<c:v>123</c:v>"));
         }
         #[cfg(feature = "calc")]
         #[test]
@@ -2880,7 +3041,7 @@ mod wave3 {
                 assert_eq!(links[0].range, range(area));
                 assert_eq!(links[0].target.as_deref(), Some(URL));
             }
-            assert!(part(wb.source_bytes(), VML)
+            assert!(part(&wb.to_zip_bytes().unwrap(), VML)
                 .contains("<x:Anchor>4, 0, 4, 0, 7, 15, 8, 10</x:Anchor>"));
             round_trip(
                 &mut wb,
@@ -2917,7 +3078,7 @@ mod wave3 {
             let note = wb.comments(2).unwrap().remove(0);
             assert_eq!(note.coord, c("C3"));
             assert!(note.visible);
-            let x = part(wb.source_bytes(), VML);
+            let x = part(&wb.to_zip_bytes().unwrap(), VML);
             assert!(x.contains(r#"id="_x0000_s1025"><x:ClientData ObjectType="Note">"#));
         }
 
@@ -2948,7 +3109,7 @@ mod wave3 {
                 ],
             );
             let old = wb.threaded_comments(1).unwrap();
-            let people = part(wb.source_bytes(), PERSON);
+            let people = part(&wb.to_zip_bytes().unwrap(), PERSON);
             round_trip(
                 &mut wb,
                 &[XlsxEdit::Sheet(SheetEdit::Duplicate {
@@ -2965,7 +3126,7 @@ mod wave3 {
                 assert_eq!(src.person_id, dst.person_id);
                 assert_eq!(dst.id.len(), 38);
             }
-            assert!(part(wb.source_bytes(), "xl/comments1_copy2.xml")
+            assert!(part(&wb.to_zip_bytes().unwrap(), "xl/comments1_copy2.xml")
                 .contains(&format!("tc={}", new[0].id)));
             assert_eq!(wb.threaded_comments(1).unwrap(), old);
             round_trip(
@@ -2973,7 +3134,7 @@ mod wave3 {
                 &[XlsxEdit::Sheet(SheetEdit::Delete { sheet_id: 1 })],
             );
             assert_eq!(wb.threaded_comments(2).unwrap(), new);
-            assert_eq!(part(wb.source_bytes(), PERSON), people);
+            assert_eq!(part(&wb.to_zip_bytes().unwrap(), PERSON), people);
             assert_eq!(
                 snapshot(&wb)
                     .keys()
@@ -2994,21 +3155,23 @@ mod wave3 {
                 .iter()
                 .all(|l| l.target.as_deref() == Some(URL) && l.rel_id == links[0].rel_id));
             assert!(!snapshot(&wb).contains_key(NOTES) && !snapshot(&wb).contains_key(VML));
-            assert!(!part(wb.source_bytes(), SHEET1).contains("legacyDrawing"));
+            assert!(!part(&wb.to_zip_bytes().unwrap(), SHEET1).contains("legacyDrawing"));
             round_trip(&mut wb, &[clear("A1:C3", ClearKind::All)]);
             assert!(wb.hyperlinks(1).unwrap().is_empty());
-            assert!(!part(wb.source_bytes(), LINKS).contains("hyperlink"));
+            let zip = wb.to_zip_bytes().unwrap();
+            assert!(!part(&zip, LINKS).contains("hyperlink"));
             assert!(!snapshot(&wb).contains_key(THREAD));
             assert!(snapshot(&wb).contains_key(PERSON));
-            assert!(!part(wb.source_bytes(), TYPES).contains("threadedComment"));
+            assert!(!part(&zip, TYPES).contains("threadedComment"));
         }
         #[test]
         fn row_delete_keeps_non_note_vml_and_correct_break_counts() {
             let mut wb = XlsxWorkbook::create_blank().unwrap();
             apply_batch(&mut wb, &[note()]);
             let control = r#"<v:shape id="check"><x:ClientData ObjectType="Checkbox"><x:Anchor>1,0,1,0,3,0,4,0</x:Anchor><x:Row>1</x:Row><x:Column>1</x:Column></x:ClientData></v:shape>"#;
-            let vml = part(wb.source_bytes(), VML).replace("</xml>", &format!("{control}</xml>"));
-            let xml=part(wb.source_bytes(),SHEET1).replace("<legacyDrawing",r#"<rowBreaks count="3" manualBreakCount="2"><brk id="2" man="1"/><brk id="3" man="0"/><brk id="7" man="1"/></rowBreaks><colBreaks count="1" manualBreakCount="1"><brk id="4" min="2" max="6" man="1"/></colBreaks><legacyDrawing"#);
+            let zip = wb.to_zip_bytes().unwrap();
+            let vml = part(&zip, VML).replace("</xml>", &format!("{control}</xml>"));
+            let xml=part(&zip,SHEET1).replace("<legacyDrawing",r#"<rowBreaks count="3" manualBreakCount="2"><brk id="2" man="1"/><brk id="3" man="0"/><brk id="7" man="1"/></rowBreaks><colBreaks count="1" manualBreakCount="1"><brk id="4" min="2" max="6" man="1"/></colBreaks><legacyDrawing"#);
             replace(&mut wb, &[(VML, &vml), (SHEET1, &xml)]);
             round_trip(
                 &mut wb,
@@ -3018,12 +3181,13 @@ mod wave3 {
                     count: 1,
                 })],
             );
-            let sheet = part(wb.source_bytes(), SHEET1);
+            let zip = wb.to_zip_bytes().unwrap();
+            let sheet = part(&zip, SHEET1);
             assert!(sheet.contains(r#"<rowBreaks count="2" manualBreakCount="1"><brk id="2" man="0"/><brk id="6" man="1"/>"#));
             assert!(sheet.contains(r#"<brk id="4" min="1" max="5" man="1"/>"#));
             assert!(sheet.contains("legacyDrawing"));
-            assert!(part(wb.source_bytes(), VML).contains(control));
-            assert!(!part(wb.source_bytes(), VML).contains(r#"ObjectType="Note""#));
+            assert!(part(&zip, VML).contains(control));
+            assert!(!part(&zip, VML).contains(r#"ObjectType="Note""#));
             assert!(wb.comments(1).unwrap().is_empty());
         }
         #[test]

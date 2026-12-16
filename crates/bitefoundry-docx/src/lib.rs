@@ -105,6 +105,32 @@ pub struct DocxDocument {
     pub(crate) charts: Vec<ChartSummary>,
 }
 
+/// Opaque handle to a validated [`DocxDocument`] package state for in-memory undo/redo.
+#[derive(Clone)]
+pub struct DocxSnapshot {
+    package: OpcPackage,
+    source_path: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for DocxSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DocxSnapshot")
+            .field("revision", &self.package.revision())
+            .field("has_overlay", &self.package.has_overlay())
+            .field("has_source_path", &self.source_path.is_some())
+            .finish()
+    }
+}
+
+/// Two snapshots are equal when they hold the same package view and source path.
+impl PartialEq for DocxSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.package.revision() == other.package.revision() && self.source_path == other.source_path
+    }
+}
+
+impl Eq for DocxSnapshot {}
+
 impl DocxDocument {
     /// Opens a document at `path` with [`OpcConfig::default`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DocxError> {
@@ -132,9 +158,35 @@ impl DocxDocument {
         blank::create_blank()
     }
 
-    /// Original compressed `.docx` package bytes held in memory.
+    /// Original compressed `.docx` package bytes held in memory, unchanged by
+    /// [`Self::apply_edits_in_memory`] and [`Self::update_fields_in_memory`]; use
+    /// [`Self::to_zip_bytes`] for the edited package.
     pub fn source_bytes(&self) -> &[u8] {
         self.package.source_bytes()
+    }
+
+    /// Whether edits were applied in memory since the package was opened.
+    pub fn has_overlay(&self) -> bool {
+        self.package.has_overlay()
+    }
+
+    /// This document as package bytes: [`Self::source_bytes`] when nothing was applied in memory,
+    /// otherwise the edited package, which is refused while it is digitally signed.
+    pub fn to_zip_bytes(&self) -> Result<Vec<u8>, DocxError> {
+        Ok(self.package.to_zip_bytes()?)
+    }
+
+    /// A cheap handle to this document's package state and source path for undo/redo.
+    pub fn snapshot(&self) -> DocxSnapshot {
+        DocxSnapshot {
+            package: self.package.clone(),
+            source_path: self.source_path.clone(),
+        }
+    }
+
+    /// Reopens the document `snap` was taken from, keeping its source path and OPC limits.
+    pub fn from_snapshot(snap: &DocxSnapshot) -> Result<Self, DocxError> {
+        reader::load_document(snap.package.clone(), snap.source_path.clone())
     }
 
     /// Reads raw bytes of an internal OPC part (e.g. `"word/media/image1.png"`).
@@ -276,6 +328,17 @@ impl DocxDocument {
     pub fn update_fields_bytes(&self, opts: &EditOptions) -> Result<(Vec<u8>, usize), DocxError> {
         let (patch, count) = fields::update_patch(self, opts)?;
         Ok((self.package.save_patched_to_bytes(&patch)?, count))
+    }
+
+    /// [`Self::update_fields_bytes`] applied in memory, returning the updated document (with the
+    /// same source path and OPC limits) and the number of fields updated.
+    pub fn update_fields_in_memory(&self, opts: &EditOptions) -> Result<(Self, usize), DocxError> {
+        let (patch, count) = fields::update_patch(self, opts)?;
+        let package = self.package.apply_patch_in_memory(&patch)?;
+        Ok((
+            reader::load_document(package, self.source_path.clone())?,
+            count,
+        ))
     }
 
     /// Write [`Self::update_fields_bytes`] atomically to `dst` and return the update count.
@@ -477,6 +540,21 @@ impl DocxDocument {
         opts: &EditOptions,
     ) -> Result<(Vec<u8>, EditOutcome), DocxError> {
         edit::apply_edits_bytes(self, edits, opts)
+    }
+
+    /// [`Self::apply_edits_bytes`] applied in memory: the returned document reads the edited
+    /// parts without building a ZIP, keeps the source path and OPC limits, and `self` is unchanged.
+    pub fn apply_edits_in_memory(
+        &self,
+        edits: &[DocEdit],
+        opts: &EditOptions,
+    ) -> Result<(Self, EditOutcome), DocxError> {
+        let (patch, outcome) = edit::build_patch(self, edits, opts, true)?;
+        let package = self.package.apply_patch_in_memory(&patch)?;
+        Ok((
+            reader::load_document(package, self.source_path.clone())?,
+            outcome,
+        ))
     }
 
     /// Applies an ordered batch of [`DocEdit`] operations and atomically writes the result to
