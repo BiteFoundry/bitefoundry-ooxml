@@ -4,10 +4,10 @@
 
 use crate::reader::load_document;
 use crate::types::{
-    BodyBlock, DocxError, InlineSegment, NoteKind, ParagraphAlign, ParagraphData, TableData,
-    VertAlign,
+    BodyBlock, DocxError, InlineSegment, NoteKind, ParagraphAlign, ParagraphData, TableCellData,
+    TableData, TableRowData, VertAlign,
 };
-use crate::DocxDocument;
+use crate::{DocxDocument, MAX_TABLE_COLS};
 use bitefoundry_opc::{OpcPackage, PackagePatch};
 use quick_xml::escape::escape as xml;
 use std::path::Path;
@@ -187,6 +187,24 @@ pub(crate) fn paragraphs(blocks: &[BodyBlock]) -> Vec<&ParagraphData> {
     out
 }
 
+/// The `w:gridBefore` columns of `row` and its cells, each with the grid columns it spans, cut
+/// off where the row reaches [`MAX_TABLE_COLS`] columns.
+pub(crate) fn capped_row(row: &TableRowData) -> (usize, Vec<(&TableCellData, usize)>) {
+    let mut rem = MAX_TABLE_COLS;
+    let before = usize::from(row.grid_before).min(rem);
+    rem -= before;
+    let mut cells = Vec::new();
+    for c in &row.cells {
+        if rem == 0 {
+            break;
+        }
+        let span = usize::from(c.grid_span.max(1)).min(rem);
+        rem -= span;
+        cells.push((c, span));
+    }
+    (before, cells)
+}
+
 fn note_label(kind: NoteKind, mark: &str) -> String {
     match kind {
         NoteKind::Footnote => mark.to_string(),
@@ -330,8 +348,9 @@ impl Export<'_> {
     fn table(&mut self, t: &TableData) -> Option<String> {
         let mut rows = Vec::new();
         for row in t.rows.iter().filter(|r| !r.deleted) {
-            let mut cells = vec![String::new(); usize::from(row.grid_before)];
-            for cell in &row.cells {
+            let (before, capped) = capped_row(row);
+            let mut cells = vec![String::new(); before];
+            for (cell, span) in capped {
                 let mut parts = Vec::new();
                 for p in paragraphs(&cell.blocks) {
                     let text = self.inline(&p.segments, Place::Cell, row.tbl_header);
@@ -345,15 +364,15 @@ impl Export<'_> {
                     }
                 }
                 cells.push(parts.join("<br>"));
-                cells.extend((1..cell.grid_span).map(|_| String::new()));
+                cells.extend((1..span).map(|_| String::new()));
             }
             rows.push(cells);
         }
         let width = rows.iter().map(Vec::len).max().filter(|w| *w > 0)?;
         let mut aligns = vec!["---"; width];
         let first = t.rows.iter().find(|r| !r.deleted)?;
-        let mut col = usize::from(first.grid_before);
-        for cell in &first.cells {
+        let (mut col, capped) = capped_row(first);
+        for (cell, span) in capped {
             let align = paragraphs(&cell.blocks).first().map(|p| p.align);
             if let Some(slot) = aligns.get_mut(col) {
                 *slot = match align {
@@ -362,7 +381,7 @@ impl Export<'_> {
                     _ => "---",
                 };
             }
-            col += usize::from(cell.grid_span.max(1));
+            col += span;
         }
         let line = |cells: &[String]| {
             let pad = (cells.len()..width).map(|_| "");

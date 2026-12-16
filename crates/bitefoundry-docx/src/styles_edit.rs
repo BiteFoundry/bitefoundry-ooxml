@@ -14,6 +14,7 @@ use crate::reader::{parse_styles, xml_err, RunProps};
 use crate::types::{DocEdit, DocxError, StyleRunPatch};
 use bitefoundry_opc::{resolve_rel_target, strip_utf8_bom};
 use quick_xml::escape::{escape, unescape};
+use std::sync::Arc;
 
 const STYLES_CT: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml";
 const EMPTY_STYLES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"></w:styles>"#;
@@ -236,8 +237,8 @@ pub(crate) fn ensure_built_in_table_style(
 /// Stages the styles part and has the batch read its styles from it again, so the edits after
 /// this one see what it wrote.
 fn commit(batch: &mut Batch<'_>, staged: StagedXml) -> Result<(), DocxError> {
-    let theme = std::mem::take(&mut batch.styles.theme);
-    batch.styles = parse_styles(&staged.part, &staged.xml, theme)?;
+    let theme = batch.styles.theme.clone();
+    batch.styles = Arc::new(parse_styles(&staged.part, &staged.xml, theme)?);
     staged.save(batch);
     Ok(())
 }
@@ -581,7 +582,7 @@ pub(crate) fn set_paragraph_style(
     let id = resolve(batch, style_id)?;
     let style = format!(r#"<w:pStyle w:val="{}"/>"#, escape(id.as_str()));
     let sets = [("pStyle", style), ("outlineLvl", String::new())];
-    Ok(splice_ppr_tracked(batch, xml, &para, span, &sets))
+    splice_ppr_tracked(batch, xml, &para, span, &sets)
 }
 
 #[cfg(test)]

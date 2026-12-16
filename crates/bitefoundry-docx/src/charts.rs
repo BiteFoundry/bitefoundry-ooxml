@@ -9,7 +9,8 @@ use crate::reader::{
 };
 use crate::types::{ChartSeries, ChartSeriesInput, ChartSummary, DocxError};
 use bitefoundry_opc::{
-    parse_relationships, rels_path_for, resolve_rel_target, xml_escape_text, OpcConfig, OpcPackage,
+    parse_relationships, rels_path_for, resolve_rel_target, xml_escape_text, OpcConfig, OpcError,
+    OpcPackage,
 };
 use quick_xml::events::Event;
 use std::mem::take;
@@ -324,8 +325,13 @@ pub(crate) fn apply_update_chart(
     Ok(main)
 }
 
-fn validate_xlsx(bytes: &[u8]) -> Result<(), DocxError> {
-    let package = OpcPackage::from_bytes(bytes.to_vec(), OpcConfig::default())?;
+/// Checks embedded workbook `bytes` under the limits of the document that embeds them.
+fn validate_xlsx(bytes: &[u8], cfg: OpcConfig) -> Result<(), DocxError> {
+    if bytes.len() as u64 > cfg.max_compressed_bytes {
+        let limit = cfg.max_compressed_bytes;
+        return Err(OpcError::CompressedBudgetExceeded { path: None, limit }.into());
+    }
+    let package = OpcPackage::from_bytes(bytes.to_vec(), cfg)?;
     let root = "_rels/.rels";
     let rels = parse_relationships(root, &package.read_part(root)?)?;
     let Some(rel) = rels
@@ -373,7 +379,7 @@ fn replace_workbook(
     id: &str,
     bytes: &[u8],
 ) -> Result<(), DocxError> {
-    validate_xlsx(bytes)
+    validate_xlsx(bytes, batch.package.config())
         .map_err(|err| DocxError::InvalidEdit(format!("invalid embedded XLSX: {err}")))?;
     let path = rels_path_for(chart);
     if !batch.has_part_pending(&path) {
@@ -722,5 +728,32 @@ fn patch_chart(
     match title {
         Some(value) => patch_title(&result, part, value),
         None => Ok(result),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_workbook_over_the_document_budget_is_refused_before_it_is_read() {
+        let cfg = OpcConfig {
+            max_compressed_bytes: 8,
+            ..OpcConfig::default()
+        };
+        let over = |r: Result<(), DocxError>| {
+            let budget = |e: &OpcError| {
+                matches!(
+                    e,
+                    OpcError::CompressedBudgetExceeded {
+                        path: None,
+                        limit: 8
+                    }
+                )
+            };
+            matches!(r, Err(DocxError::Opc(e)) if budget(&e))
+        };
+        assert!(over(validate_xlsx(&[0; 9], cfg)));
+        assert!(!over(validate_xlsx(&[0; 8], cfg)));
     }
 }

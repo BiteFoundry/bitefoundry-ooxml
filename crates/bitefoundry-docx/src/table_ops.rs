@@ -17,7 +17,7 @@ use crate::types::{
 };
 use quick_xml::escape::escape;
 use quick_xml::events::{BytesStart, Event};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
 /// ECMA-376 `CT_TcPr` child order.
@@ -1027,6 +1027,70 @@ pub(crate) fn table_format(
     Ok(scan_table(xml, part, EditRoot::Body, &table_target(table_path)?)?.format)
 }
 
+/// [`table_format`] of every table of the body, nested ones included, by path, in one pass: each
+/// element goes to the innermost open table only, so a nested table's rows stay out of the
+/// table that holds it.
+pub(crate) fn all_table_formats(
+    xml: &str,
+    part: &str,
+) -> Result<HashMap<String, TableFormat>, DocxError> {
+    let root = EditRoot::Body;
+    let (mut reader, mut tracker) = (xml_reader(xml), root.tracker());
+    // path, depth, grid and open element names of each open table
+    let mut stack: Vec<(String, usize, Grid, Vec<String>)> = Vec::new();
+    let mut out = HashMap::new();
+    loop {
+        let start = reader.buffer_position() as usize;
+        let (ns, event) = next(&mut reader, part)?;
+        let span = start..reader.buffer_position() as usize;
+        let closes = match &event {
+            Event::Start(e) | Event::Empty(e) => {
+                let local = e.local_name();
+                let name = if ns == Ns::W { local.as_ref() } else { "" };
+                if tracker.depth == 0 {
+                    root.validate(ns, e, part)?;
+                }
+                match tracker.open(ns, local.as_ref()) {
+                    Mark::Table(path) => {
+                        let grid = Grid {
+                            open_end: span.end,
+                            ..Grid::default()
+                        };
+                        stack.push((path, tracker.depth, grid, Vec::new()));
+                    }
+                    _ => {
+                        if let Some((_, _, grid, names)) = stack.last_mut() {
+                            let at: Vec<&str> = names.iter().map(String::as_str).collect();
+                            grid.scan_grid(&at, name, e, span.clone());
+                            names.push(name.to_string());
+                        }
+                    }
+                }
+                matches!(event, Event::Empty(_))
+            }
+            Event::End(_) => true,
+            Event::Eof => return Ok(out),
+            _ => false,
+        };
+        if closes {
+            match stack.last_mut() {
+                Some((_, depth, ..)) if *depth == tracker.depth => {
+                    let (path, _, grid, _) = stack.pop().expect("the open table");
+                    out.insert(path, grid.format);
+                }
+                Some((_, _, grid, names)) => {
+                    if let Some(name) = names.pop() {
+                        let at: Vec<&str> = names.iter().map(String::as_str).collect();
+                        grid.end(&at, &name, span);
+                    }
+                }
+                None => {}
+            }
+            tracker.close();
+        }
+    }
+}
+
 pub(crate) fn apply_add_col(
     batch: &mut Batch<'_>,
     xml: &str,
@@ -1131,14 +1195,21 @@ pub(crate) fn apply_delete_col(
 
 /// The splice that puts a `<w:del/>` of this batch into the row's `<w:trPr>`; none for a row
 /// that is a pending deletion already.
-fn mark_row_deleted(batch: &mut Batch<'_>, xml: &str, tr: &Tr) -> Option<(Range<usize>, String)> {
+fn mark_row_deleted(
+    batch: &mut Batch<'_>,
+    xml: &str,
+    tr: &Tr,
+) -> Result<Option<(Range<usize>, String)>, DocxError> {
     if tr.deleted {
-        return None;
+        return Ok(None);
     }
     let old = tr.trpr.clone().map(|t| &xml[t]);
-    let del = [("del", batch.mark("del"))];
+    let del = [("del", batch.mark("del")?)];
     let new = splice_props_container(old, "w:trPr", TRPR_ORDER, &del);
-    Some((tr.trpr.clone().unwrap_or(tr.props_at..tr.props_at), new))
+    Ok(Some((
+        tr.trpr.clone().unwrap_or(tr.props_at..tr.props_at),
+        new,
+    )))
 }
 
 /// Records the removal of row `row` of the table at `table_path`, or of all its rows, as tracked
@@ -1161,8 +1232,8 @@ pub(crate) fn apply_delete_rows_tracked(
     };
     let marks = rows
         .iter()
-        .filter_map(|tr| mark_row_deleted(batch, xml, tr));
-    Ok(splice(xml, marks.collect()))
+        .filter_map(|tr| mark_row_deleted(batch, xml, tr).transpose());
+    Ok(splice(xml, marks.collect::<Result<_, _>>()?))
 }
 
 /// The splices that keep vertical merges whole once the rows starting at `gone` leave the table
