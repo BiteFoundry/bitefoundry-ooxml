@@ -171,9 +171,16 @@ impl From<ZipError> for OpcError {
 /// Source of [`OpcPackage::revision`]: every distinct package view gets the next number.
 static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 
+/// The next number from [`NEXT_REVISION`]; view revisions and part revisions share it.
+fn next_revision() -> u64 {
+    NEXT_REVISION.fetch_add(1, Ordering::Relaxed)
+}
+
 /// The original archive a package was read from, shared by every view derived from it.
 #[derive(Clone)]
 struct BaseArchive {
+    /// [`OpcPackage::part_revision`] of every entry still read from this archive.
+    id: u64,
     bytes: Arc<[u8]>,
     zip: ZipArchive<Cursor<Arc<[u8]>>>,
     /// Inflated size of each entry, by physical index.
@@ -186,9 +193,15 @@ enum PartSource {
     /// The untouched entry at this physical index of the base archive.
     Base(usize),
     /// New bytes for a base entry; saving keeps the entry's compression method and timestamp.
-    ReplacedBase { base_index: usize, bytes: Arc<[u8]> },
-    /// A part added after the base entries; saved with default options.
-    Added(Arc<[u8]>),
+    /// `rev` is the revision of the view that wrote them.
+    ReplacedBase {
+        base_index: usize,
+        bytes: Arc<[u8]>,
+        rev: u64,
+    },
+    /// A part added after the base entries, with the revision of the view that wrote it; saved
+    /// with default options.
+    Added(Arc<[u8]>, u64),
 }
 
 /// A checked OPC package: its original (compressed) bytes plus any edits applied in memory
@@ -282,6 +295,7 @@ impl OpcPackage {
             names,
             unpacked_bytes: cfg.max_unpacked_bytes - left,
             base: BaseArchive {
+                id: next_revision(),
                 bytes,
                 zip,
                 inflated_sizes: inflated_sizes.into(),
@@ -289,7 +303,7 @@ impl OpcPackage {
             cfg,
             has_overlay: false,
             signed_reason: Arc::default(),
-            revision: NEXT_REVISION.fetch_add(1, Ordering::Relaxed),
+            revision: next_revision(),
         })
     }
 
@@ -356,7 +370,22 @@ impl OpcPackage {
                     .map_err(|e| io_error(name, e))?;
                 Ok(bytes)
             }
-            PartSource::ReplacedBase { bytes, .. } | PartSource::Added(bytes) => Ok(bytes.to_vec()),
+            PartSource::ReplacedBase { bytes, .. } | PartSource::Added(bytes, _) => {
+                Ok(bytes.to_vec())
+            }
+        }
+    }
+
+    /// Identifies the current bytes of part `name`, or `None` when it is missing. Parts still
+    /// read from the archive share that archive's number; a part replaced or added in memory
+    /// takes the [`OpcPackage::revision`] of the edit that wrote it and keeps it through later
+    /// edits that leave it alone. Numbers come from the same counter as `revision`, so they
+    /// never repeat within a process.
+    pub fn part_revision(&self, name: &str) -> Option<u64> {
+        let index = self.names.iter().position(|n| n == name)?;
+        match &self.sources[index] {
+            PartSource::Base(_) => Some(self.base.id),
+            PartSource::ReplacedBase { rev, .. } | PartSource::Added(_, rev) => Some(*rev),
         }
     }
 
@@ -432,10 +461,43 @@ impl OpcPackage {
         self.serialize_view()
     }
 
+    /// This view as a saved package plus its bytes, as if [`OpcPackage::to_zip_bytes`] were
+    /// written and reopened: refuses what that refuses, and the result has no overlay and keeps
+    /// this view's config and entry order. Without an overlay the original bytes are shared, not
+    /// copied; otherwise only the new central directory is read (the view was checked already).
+    pub fn to_saved_package(&self) -> Result<(Self, Arc<[u8]>), OpcError> {
+        if !self.has_overlay {
+            let bytes = self.within_compressed_budget(Arc::clone(&self.base.bytes))?;
+            return Ok((self.clone(), bytes));
+        }
+        let bytes: Arc<[u8]> = self.to_zip_bytes()?.into();
+        let zip = ZipArchive::new(Cursor::new(Arc::clone(&bytes)))?;
+        // `serialize_view` writes exactly one entry per name, in `names` order.
+        debug_assert_eq!(zip.len(), self.names.len());
+        let inflated_sizes = self.sources.iter().map(|s| self.part_size(s)).collect();
+        let saved = Self {
+            base: BaseArchive {
+                id: next_revision(),
+                bytes: Arc::clone(&bytes),
+                zip,
+                inflated_sizes,
+            },
+            cfg: self.cfg,
+            names: self.names.clone(),
+            sources: (0..self.names.len()).map(PartSource::Base).collect(),
+            unpacked_bytes: self.unpacked_bytes,
+            has_overlay: false,
+            signed_reason: Arc::clone(&self.signed_reason),
+            revision: next_revision(),
+        };
+        Ok((saved, bytes))
+    }
+
     /// `patch` (already resolved and checked) applied to a new view. Removed and replaced sizes
     /// leave the unpacked budget before new sizes enter it.
     fn compose_view(&self, patch: &PackagePatch) -> Result<Self, OpcError> {
         let limit = self.cfg.max_unpacked_bytes;
+        let revision = next_revision();
         let mut unpacked = self.unpacked_bytes;
         let mut names = Vec::with_capacity(self.names.len() + patch.added.len());
         let mut sources = Vec::with_capacity(names.capacity());
@@ -457,8 +519,11 @@ impl OpcPackage {
                 ) => PartSource::ReplacedBase {
                     base_index: *base_index,
                     bytes: bytes.as_slice().into(),
+                    rev: revision,
                 },
-                (PartSource::Added(_), Some(bytes)) => PartSource::Added(bytes.as_slice().into()),
+                (PartSource::Added(..), Some(bytes)) => {
+                    PartSource::Added(bytes.as_slice().into(), revision)
+                }
             });
         }
         let replaced = patch
@@ -476,7 +541,7 @@ impl OpcPackage {
         }
         for (name, bytes) in &patch.added {
             names.push(name.clone());
-            sources.push(PartSource::Added(bytes.as_slice().into()));
+            sources.push(PartSource::Added(bytes.as_slice().into(), revision));
         }
         // Only `_rels/.rels` and `_xmlsignatures/` parts decide whether a view is signed.
         let touches_signature = (patch.modified.keys().chain(&patch.removed))
@@ -498,7 +563,7 @@ impl OpcPackage {
             } else {
                 Arc::clone(&self.signed_reason)
             },
-            revision: NEXT_REVISION.fetch_add(1, Ordering::Relaxed),
+            revision,
         })
     }
 
@@ -510,7 +575,9 @@ impl OpcPackage {
         for (name, source) in self.names.iter().zip(&self.sources) {
             match source {
                 PartSource::Base(index) => writer.raw_copy_file(zip.by_index_raw(*index)?)?,
-                PartSource::ReplacedBase { base_index, bytes } => {
+                PartSource::ReplacedBase {
+                    base_index, bytes, ..
+                } => {
                     let entry = zip.by_index_raw(*base_index)?;
                     let options = SimpleFileOptions::default()
                         .compression_method(entry.compression())
@@ -518,7 +585,7 @@ impl OpcPackage {
                     writer.start_file(name.as_str(), options)?;
                     writer.write_all(bytes)?;
                 }
-                PartSource::Added(bytes) => {
+                PartSource::Added(bytes, _) => {
                     writer.start_file(name.as_str(), SimpleFileOptions::default())?;
                     writer.write_all(bytes)?;
                 }
@@ -527,8 +594,8 @@ impl OpcPackage {
         self.within_compressed_budget(writer.finish()?.into_inner())
     }
 
-    fn within_compressed_budget(&self, zip_bytes: Vec<u8>) -> Result<Vec<u8>, OpcError> {
-        if zip_bytes.len() as u64 > self.cfg.max_compressed_bytes {
+    fn within_compressed_budget<B: AsRef<[u8]>>(&self, zip_bytes: B) -> Result<B, OpcError> {
+        if zip_bytes.as_ref().len() as u64 > self.cfg.max_compressed_bytes {
             return Err(OpcError::CompressedBudgetExceeded {
                 path: None,
                 limit: self.cfg.max_compressed_bytes,
@@ -540,7 +607,9 @@ impl OpcPackage {
     fn part_size(&self, source: &PartSource) -> u64 {
         match source {
             PartSource::Base(index) => self.base.inflated_sizes[*index],
-            PartSource::ReplacedBase { bytes, .. } | PartSource::Added(bytes) => bytes.len() as u64,
+            PartSource::ReplacedBase { bytes, .. } | PartSource::Added(bytes, _) => {
+                bytes.len() as u64
+            }
         }
     }
 
@@ -660,14 +729,8 @@ impl OpcPackage {
         dst: impl AsRef<Path>,
         patch: &PackagePatch,
     ) -> Result<(), OpcError> {
-        let (dst, bytes) = (dst.as_ref(), self.save_patched_to_bytes(patch)?);
-        let (tmp, file) = create_sibling_temp(dst).map_err(|e| io_error(dst, e))?;
-        write_synced(file, &bytes)
-            .and_then(|()| fs::rename(&tmp, dst))
-            .map_err(|e| {
-                let _ = fs::remove_file(&tmp);
-                io_error(dst, e)
-            })
+        let bytes = self.save_patched_to_bytes(patch)?;
+        write_sibling_temp_atomic(dst.as_ref(), &bytes)
     }
 
     fn index_of(&self, name: &str) -> Result<usize, OpcError> {
@@ -1616,6 +1679,18 @@ fn io_error(path: impl Into<PathBuf>, source: io::Error) -> OpcError {
     OpcError::Io { path, source }
 }
 
+/// Writes `bytes` to `dst` through a sibling temp file that replaces `dst` only once it is
+/// complete and synced; on any failure `dst` is left untouched and the temp file is removed.
+pub fn write_sibling_temp_atomic(dst: &Path, bytes: &[u8]) -> Result<(), OpcError> {
+    let (tmp, file) = create_sibling_temp(dst).map_err(|e| io_error(dst, e))?;
+    write_synced(file, bytes)
+        .and_then(|()| fs::rename(&tmp, dst))
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            io_error(dst, e)
+        })
+}
+
 /// Writes `bytes` and syncs them to disk; the file is closed on return.
 fn write_synced(mut file: File, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
@@ -1992,5 +2067,127 @@ mod tests {
         assert_eq!(again.source_bytes(), bytes);
         assert_eq!(first.to_zip_bytes().unwrap(), bytes);
         assert_eq!(again.config(), OpcConfig::default());
+    }
+
+    #[test]
+    fn part_revision_changes_only_for_written_parts() {
+        let base = abm();
+        let id = base.base.id;
+        assert!(["A", "B", "M"]
+            .iter()
+            .all(|n| base.part_revision(n) == Some(id)));
+        assert_eq!(base.part_revision("missing"), None);
+        assert_ne!(
+            abm().part_revision("A"),
+            Some(id),
+            "each archive has its own id"
+        );
+
+        let first = base
+            .apply_patch_in_memory(&patch(|p| p.replace("A", "a1").add("Z", "z0")))
+            .unwrap();
+        let (a1, z0) = (first.part_revision("A"), first.part_revision("Z"));
+        assert!(a1.is_some_and(|r| r != id) && z0.is_some_and(|r| r != id));
+        assert_eq!(first.part_revision("B"), Some(id));
+        let second = first
+            .apply_patch_in_memory(&patch(|p| p.replace("B", "b1").remove("M")))
+            .unwrap();
+        assert_eq!(
+            (second.part_revision("A"), second.part_revision("Z")),
+            (a1, z0)
+        );
+        assert!(![Some(id), a1, z0].contains(&second.part_revision("B")));
+        assert_eq!(second.part_revision("M"), None);
+        let third = second
+            .apply_patch_in_memory(&patch(|p| p.replace("Z", "z1")))
+            .unwrap();
+        assert_ne!(third.part_revision("Z"), z0);
+        assert_eq!(third.part_revision("A"), a1);
+    }
+
+    #[test]
+    fn to_saved_package_shares_untouched_bytes_and_rebases_overlays() {
+        let (signed, _) = signed_package("_xmlsignatures");
+        for pkg in [abm(), signed] {
+            let (same, bytes) = pkg.to_saved_package().unwrap();
+            assert!(Arc::ptr_eq(&bytes, &pkg.base.bytes));
+            assert_eq!(same.revision(), pkg.revision());
+        }
+
+        let cfg = OpcConfig {
+            max_compressed_bytes: 1 << 20,
+            ..OpcConfig::default()
+        };
+        let base = OpcPackage::from_bytes(abm().source_bytes().to_vec(), cfg).unwrap();
+        let edit = patch(|p| p.replace("A", "a1").remove("B").add("Z", "z0"));
+        let view = base.apply_patch_in_memory(&edit).unwrap();
+        let (saved, bytes) = view.to_saved_package().unwrap();
+        assert!(!saved.has_overlay() && saved.source_bytes() == &*bytes);
+        assert_eq!(saved.config(), cfg);
+        assert_ne!(saved.revision(), view.revision());
+        let reopened = open(bytes.to_vec());
+        assert_eq!(saved.entry_names(), reopened.entry_names());
+        assert_eq!(saved.entry_names(), view.entry_names());
+        assert_eq!(saved.base.inflated_sizes, reopened.base.inflated_sizes);
+        assert_eq!(saved.unpacked_bytes, reopened.unpacked_bytes);
+        for (i, (name, source)) in saved.names.iter().zip(&saved.sources).enumerate() {
+            assert!(matches!(source, PartSource::Base(j) if *j == i));
+            assert_eq!(
+                saved.read_part(name).unwrap(),
+                view.read_part(name).unwrap()
+            );
+            assert_eq!(saved.part_revision(name), Some(saved.base.id));
+        }
+
+        let sign = patch(|p| p.add("_xmlsignatures/sig1.xml", "<Signature/>"));
+        let signed_view = abm().apply_patch_in_memory(&sign).unwrap();
+        let refused = signed_view.to_saved_package();
+        assert!(matches!(refused, Err(OpcError::DigitallySigned(_))));
+    }
+
+    #[test]
+    fn to_saved_package_enforces_the_compressed_budget() {
+        let bytes = zip_of(&[("A", b"a0", STORED)]);
+        let limit = bytes.len() as u64;
+        let mut pkg = OpcPackage::from_bytes(bytes, OpcConfig::default()).unwrap();
+        pkg.cfg.max_compressed_bytes = limit;
+        let grown = pkg
+            .apply_patch_in_memory(&patch(|p| p.add("big.bin", "payload")))
+            .unwrap();
+        pkg.cfg.max_compressed_bytes = limit - 1;
+        for view in [&grown, &pkg] {
+            let over = view.to_saved_package().map(drop);
+            assert!(
+                matches!(over, Err(OpcError::CompressedBudgetExceeded { path: None, limit: l }) if l == view.cfg.max_compressed_bytes)
+            );
+        }
+    }
+
+    #[test]
+    fn write_sibling_temp_atomic_replaces_or_leaves_destination() {
+        let dir =
+            std::env::temp_dir().join(format!("bitefoundry-opc-atomic-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let dst = dir.join("out.bin");
+        write_sibling_temp_atomic(&dst, b"one").unwrap();
+        write_sibling_temp_atomic(&dst, b"two").unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"two");
+
+        let missing = dir.join("missing").join("out.bin");
+        let err = write_sibling_temp_atomic(&missing, b"x");
+        assert!(matches!(err, Err(OpcError::Io { path: Some(p), .. }) if p == missing));
+        // Renaming a file over a non-empty directory fails after the temp file was written.
+        let blocked = dir.join("blocked");
+        fs::create_dir_all(&blocked).unwrap();
+        fs::write(blocked.join("keep"), b"k").unwrap();
+        assert!(write_sibling_temp_atomic(&blocked, b"x").is_err());
+        assert_eq!(fs::read(blocked.join("keep")).unwrap(), b"k");
+        let mut left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["blocked", "out.bin"], "no temp file is left");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
