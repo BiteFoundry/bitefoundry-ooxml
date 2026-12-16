@@ -23,7 +23,8 @@ pub mod tui;
 
 pub use format::format_excel_date;
 pub use patch::{AppliedBatch, BatchReplay};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 pub use types::*;
 
 use bitefoundry_opc::{OpcConfig, OpcPackage};
@@ -31,20 +32,29 @@ use std::path::Path;
 
 /// An opened `.xlsx` / `.xlsm` workbook backed by a lossless [`OpcPackage`].
 pub struct XlsxWorkbook {
-    pub(crate) package: std::sync::Arc<OpcPackage>,
+    pub(crate) package: Arc<OpcPackage>,
     pub(crate) info: WorkbookInfo,
-    pub(crate) manual_rows: BTreeMap<u32, std::collections::BTreeSet<u32>>,
+    pub(crate) manual_rows: BTreeMap<u32, BTreeSet<u32>>,
     pub(crate) active_tab: usize,
-    pub(crate) shared_strings: Vec<String>,
+    pub(crate) shared_strings: Arc<Vec<String>>,
     pub(crate) workbook_part: String,
-    pub(crate) parsed: BTreeMap<String, reader::ParsedSheet>,
+    pub(crate) parsed: BTreeMap<String, Arc<reader::ParsedSheet>>,
     pub(crate) protection: WorkbookProtection,
     pub(crate) has_importer_incompatible_layout: bool,
-    pub(crate) styles: styles::StylesTable,
+    pub(crate) styles: Arc<styles::StylesTable>,
     pub(crate) styles_part: Option<String>,
+    pub(crate) strings_path: Option<String>,
+    pub(crate) metadata_path: Option<String>,
     pub(crate) defined_names: Vec<DefinedNameInfo>,
     pub(crate) total_tabs: usize,
     pub(crate) tab_ids: std::collections::HashSet<u32>,
+}
+
+/// What a set of written parts can invalidate in derived per-sheet state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshScope {
+    Full,
+    Sheets(BTreeSet<u32>),
 }
 
 impl XlsxWorkbook {
@@ -85,6 +95,76 @@ impl XlsxWorkbook {
         let mut fresh = Self::from_bytes(saved_bytes, self.package.config())?;
         fresh.manual_rows.clone_from(&self.manual_rows);
         Ok(fresh)
+    }
+
+    /// The workbook its saved bytes reopen to, sharing parsed state, plus those bytes.
+    pub fn prepare_saved(&self) -> Result<(Self, Arc<[u8]>), XlsxError> {
+        let (package, bytes) = self.package.to_saved_package()?;
+        let mut manual_rows = self.manual_rows.clone();
+        manual_rows.retain(|id, _| self.info.sheets.iter().any(|s| s.sheet_id == *id));
+        let saved = Self {
+            package: Arc::new(package),
+            info: self.info.clone(),
+            manual_rows,
+            active_tab: self.active_tab,
+            shared_strings: self.shared_strings.clone(),
+            workbook_part: self.workbook_part.clone(),
+            parsed: self.parsed.clone(),
+            protection: self.protection,
+            has_importer_incompatible_layout: self.has_importer_incompatible_layout,
+            styles: self.styles.clone(),
+            styles_part: self.styles_part.clone(),
+            strings_path: self.strings_path.clone(),
+            metadata_path: self.metadata_path.clone(),
+            defined_names: self.defined_names.clone(),
+            total_tabs: self.total_tabs,
+            tab_ids: self.tab_ids.clone(),
+        };
+        Ok((saved, bytes))
+    }
+
+    /// Which derived state written `parts` can invalidate. Parts no sheet owns change nothing.
+    pub fn refresh_scope_for_parts(
+        &self,
+        parts: &BTreeMap<String, Option<Vec<u8>>>,
+    ) -> RefreshScope {
+        let book_rels = bitefoundry_opc::rels_path_for(&self.workbook_part);
+        let global = [
+            Some(&self.workbook_part),
+            Some(&book_rels),
+            self.strings_path.as_ref(),
+            self.styles_part.as_ref(),
+            self.metadata_path.as_ref(),
+        ];
+        let mut ids = BTreeSet::new();
+        for name in parts.keys() {
+            if name == "_rels/.rels" || global.contains(&Some(name)) {
+                return RefreshScope::Full;
+            }
+            for s in &self.info.sheets {
+                let d = &self.parsed[&s.part_path];
+                if *name == s.part_path
+                    || *name == d.rels_path
+                    || d.table_paths.contains(name)
+                    || d.comment_paths.contains(name)
+                {
+                    ids.insert(s.sheet_id);
+                }
+            }
+        }
+        RefreshScope::Sheets(ids)
+    }
+
+    /// Whether the sheet has row or column default styles that blank cells inherit.
+    pub fn has_axis_styles(&self, sheet_id: u32) -> bool {
+        self.info
+            .sheets
+            .iter()
+            .find(|s| s.sheet_id == sheet_id)
+            .is_some_and(|s| {
+                let d = &self.parsed[&s.part_path];
+                !d.col_styles.is_empty() || !d.row_styles.is_empty()
+            })
     }
 
     pub fn conditional_formats(
@@ -178,8 +258,12 @@ impl XlsxWorkbook {
 
     /// Whether sheet protection currently restricts edits at this address.
     pub fn is_cell_locked(&self, sheet: &str, coord: CellCoord) -> Result<bool, XlsxError> {
-        let cell = self.get_cell(sheet, coord)?;
-        Ok(self.sheet_protection(sheet)?.protected && self.styles.locked(cell.style_index))
+        if !coord.is_valid() {
+            return Err(XlsxError::InvalidAddress(coord.to_a1()));
+        }
+        let (info, _) = reader::sheet_cells(self, sheet)?;
+        let d = &self.parsed[&info.part_path];
+        Ok(d.protection.protected && self.styles.locked(d.cell_style_index(coord)))
     }
 
     pub fn has_importer_incompatible_layout(&self) -> bool {

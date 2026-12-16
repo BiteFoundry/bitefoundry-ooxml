@@ -19,6 +19,7 @@ bitefoundry-xlsx = { path = "crates/bitefoundry-xlsx", version = "0.18.2", defau
 bitefoundry-docx = { path = "crates/bitefoundry-docx", version = "0.18.2", default-features = false }
 bitefoundry-pptx = { path = "crates/bitefoundry-pptx", version = "0.18.2", default-features = false }
 bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.0", default-features = false }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 ironcalc = "=0.9.1"
 ironcalc_base = "=0.9.1"
 quick-xml = "0.42.0"

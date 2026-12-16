@@ -13,8 +13,9 @@ use quick_xml::escape::unescape;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{Namespace, NamespaceResolver, ResolveResult};
 use quick_xml::{NsReader, XmlVersion};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 pub(crate) const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 pub(crate) const STRICT: &str = "http://purl.oclc.org/ooxml/spreadsheetml/main";
@@ -60,6 +61,7 @@ pub(crate) fn create_blank_package() -> Result<OpcPackage, XlsxError> {
 #[derive(Default)]
 pub(crate) struct ParsedSheet {
     pub(crate) view: SheetViewMeta,
+    /// Sorted by coordinate.
     pub(crate) cells: Vec<RawCell>,
     pub(crate) rows: BTreeMap<u32, Range<usize>>,
     pub(crate) sheet_data_span: Option<Range<usize>>,
@@ -67,6 +69,151 @@ pub(crate) struct ParsedSheet {
     pub(crate) protection: SheetProtection,
     pub(crate) protection_span: Option<Range<usize>>,
     incompatible: bool,
+    pub(crate) has_cf: bool,
+    pub(crate) has_dv: bool,
+    pub(crate) has_hyperlinks: bool,
+    /// A substring hint only. Readers still parse the extension list.
+    pub(crate) has_sparklines: bool,
+    pub(crate) summary_below: bool,
+    pub(crate) legacy_drawing_rid: Option<String>,
+    pub(crate) legacy_drawing_hf_rid: Option<String>,
+    /// Non-overlapping `(lo, hi, style)` runs; a later `<col>` wins.
+    pub(crate) col_styles: Vec<(u32, u32, u32)>,
+    /// Row styles that apply, i.e. with `customFormat` set.
+    pub(crate) row_styles: BTreeMap<u32, u32>,
+    /// Caches for immutable workbooks only; overlay writers never read them.
+    pub(crate) sparklines: OnceLock<Vec<(SparklineGroupInfo, crate::charts::SparklineAxes)>>,
+    pub(crate) hyperlinks: OnceLock<Vec<HyperlinkInfo>>,
+    pub(crate) table_paths: Vec<String>,
+    /// Each table's `name` and `displayName` with its `ref`.
+    pub(crate) table_names: Vec<(String, CellRange)>,
+    pub(crate) rels_path: String,
+    pub(crate) comment_paths: Vec<String>,
+}
+
+impl ParsedSheet {
+    pub(crate) fn cell(&self, coord: CellCoord) -> Option<&RawCell> {
+        let i = self.cells.binary_search_by_key(&coord, |c| c.coord).ok()?;
+        Some(&self.cells[i])
+    }
+
+    /// Stored cells inside `area`, in row-major order.
+    pub(crate) fn cells_in(&self, area: CellRange) -> impl Iterator<Item = &RawCell> {
+        let lo = self.cells.partition_point(|c| c.coord < area.start);
+        let hi = self.cells.partition_point(|c| c.coord <= area.end).max(lo);
+        self.cells[lo..hi]
+            .iter()
+            .filter(move |c| (area.start.col..=area.end.col).contains(&c.coord.col))
+    }
+
+    pub(crate) fn col_style(&self, col: u32) -> Option<u32> {
+        let i = self.col_styles.partition_point(|r| r.1 < col);
+        self.col_styles.get(i).filter(|r| r.0 <= col).map(|r| r.2)
+    }
+
+    /// `cell@s`, then `row@s` with `customFormat`, then `col@style`.
+    pub(crate) fn effective_style(&self, coord: CellCoord, cell_s: Option<u32>) -> Option<u32> {
+        cell_s
+            .or_else(|| self.row_styles.get(&coord.row).copied())
+            .or_else(|| self.col_style(coord.col))
+    }
+
+    pub(crate) fn cell_style_index(&self, coord: CellCoord) -> Option<u32> {
+        self.effective_style(coord, self.cell(coord).and_then(|c| c.s))
+    }
+
+    /// Whether any cell of `area`, stored or inherited, has an effective style matching `pred`.
+    /// Counts blanks exactly instead of visiting them.
+    pub(crate) fn any_style_in_range(
+        &self,
+        area: CellRange,
+        pred: impl Fn(Option<u32>) -> bool,
+    ) -> bool {
+        if !area.is_valid() {
+            return false;
+        }
+        let width = u64::from(area.end.col - area.start.col + 1);
+        let height = u64::from(area.end.row - area.start.row + 1);
+        let runs: Vec<_> = self
+            .col_styles
+            .iter()
+            .filter_map(|&(lo, hi, s)| {
+                let (lo, hi) = (lo.max(area.start.col), hi.min(area.end.col));
+                (lo <= hi).then_some((lo, hi, s))
+            })
+            .collect();
+        let mut in_rows = BTreeMap::<u32, u64>::new();
+        let mut in_runs = vec![0u64; runs.len()];
+        let mut in_default = 0u64;
+        for c in self.cells_in(area) {
+            if pred(self.effective_style(c.coord, c.s)) {
+                return true;
+            }
+            if self.row_styles.contains_key(&c.coord.row) {
+                *in_rows.entry(c.coord.row).or_default() += 1;
+                continue;
+            }
+            let i = runs.partition_point(|r| r.1 < c.coord.col);
+            match runs.get(i) {
+                Some(r) if r.0 <= c.coord.col => in_runs[i] += 1,
+                _ => in_default += 1,
+            }
+        }
+        let mut styled = 0u64;
+        for (r, &s) in self.row_styles.range(area.start.row..=area.end.row) {
+            styled += 1;
+            if width > in_rows.get(r).copied().unwrap_or(0) && pred(Some(s)) {
+                return true;
+            }
+        }
+        let unrow = height - styled;
+        let mut covered = 0u64;
+        for (i, &(lo, hi, s)) in runs.iter().enumerate() {
+            let w = u64::from(hi - lo + 1);
+            covered += w;
+            if w * unrow > in_runs[i] && pred(Some(s)) {
+                return true;
+            }
+        }
+        (width - covered) * unrow > in_default && pred(None)
+    }
+}
+
+/// Paints `(lo, hi, style)` spans in order so a later span wins, dropping unstyled runs.
+pub(crate) fn paint_runs(
+    spans: impl IntoIterator<Item = (u32, u32, Option<u32>)>,
+) -> Vec<(u32, u32, u32)> {
+    let mut map = BTreeMap::<u32, (u32, Option<u32>)>::new();
+    for (lo, hi, s) in spans {
+        if lo > hi {
+            continue;
+        }
+        let hit: Vec<u32> = map
+            .range(..=hi)
+            .rev()
+            .take_while(|(_, r)| r.0 >= lo)
+            .map(|(&k, _)| k)
+            .collect();
+        for k in hit {
+            let (h, old) = map.remove(&k).unwrap();
+            if k < lo {
+                map.insert(k, (lo - 1, old));
+            }
+            if h > hi {
+                map.insert(hi + 1, (h, old));
+            }
+        }
+        map.insert(lo, (hi, s));
+    }
+    let mut out = Vec::<(u32, u32, u32)>::new();
+    for (lo, (hi, s)) in map {
+        let Some(s) = s else { continue };
+        match out.last_mut() {
+            Some(last) if last.1 + 1 == lo && last.2 == s => last.1 = hi,
+            _ => out.push((lo, hi, s)),
+        }
+    }
+    out
 }
 
 /// Cell offsets refer to the original XML, including its BOM.
@@ -149,22 +296,16 @@ pub(crate) fn read_working(
     };
     let styles_path = related("styles")?.filter(|p| w.has(p));
     let strings_path = related("sharedStrings")?;
-    let mut incompatible = part != WORKBOOK
-        || strings_path
-            .as_deref()
-            .is_some_and(|p| p != "xl/sharedStrings.xml");
     let styles = match styles_path.as_deref() {
         Some(p) => parse_styles(p, &w.xml(p)?)?,
         None => StylesTable::default(),
     };
-    let shared_strings = match strings_path {
-        Some(p) => parse_shared_strings(&p, &w.xml(&p)?)?,
+    let shared_strings = match &strings_path {
+        Some(p) => parse_shared_strings(p, &w.xml(p)?)?,
         None => Vec::new(),
     };
-    let dynamic = match related("sheetMetadata")? {
-        Some(p) => dynamic_indices(&p, &w.xml(&p)?)?,
-        None => HashSet::new(),
-    };
+    let metadata_path = related("sheetMetadata")?;
+    let dynamic = dynamic_for(w, metadata_path.as_deref())?;
     let mut protection = WorkbookProtection::default();
     let mut date1904 = false;
     let mut active_tab = None;
@@ -212,29 +353,20 @@ pub(crate) fn read_working(
                     return Ok(());
                 }
                 let part_path = resolve_rel_target(part, &rel.target)?;
-                let name = attr(part, e, "name")?.unwrap_or_default();
-                let mut data = parse_sheet(&part_path, &w.xml(&part_path)?, &name, &dynamic)?;
-                data.view.workbook_tab_index = total_tabs - 1;
-                crate::sort_filter::read_tables(w, &part_path, &mut data.view)?;
-                data.view.sheet_id = sheet_id;
-                data.view.name = name.clone();
-                data.view.visibility = match attr(part, e, "state")?.as_deref() {
-                    Some("hidden") => SheetVisibility::Hidden,
-                    Some("veryHidden") => SheetVisibility::VeryHidden,
-                    _ => SheetVisibility::Visible,
-                };
-                incompatible |= data.incompatible || !part_path.starts_with("xl/worksheets/");
-                let cells = &data.cells;
-                sheets.push(SheetInfo {
-                    name,
+                let mut view = SheetViewMeta {
+                    workbook_tab_index: total_tabs - 1,
                     sheet_id,
-                    part_path: part_path.clone(),
-                    max_row: cells.iter().map(|c| c.coord.row).max().unwrap_or(0),
-                    max_col: cells.iter().map(|c| c.coord.col).max().unwrap_or(0),
-                    cell_count: cells.len(),
-                    formula_count: cells.iter().filter(|c| c.formula.is_some()).count(),
-                });
-                parsed.insert(part_path, data);
+                    name: attr(part, e, "name")?.unwrap_or_default(),
+                    visibility: match attr(part, e, "state")?.as_deref() {
+                        Some("hidden") => SheetVisibility::Hidden,
+                        Some("veryHidden") => SheetVisibility::VeryHidden,
+                        _ => SheetVisibility::Visible,
+                    },
+                    ..Default::default()
+                };
+                let data = load_sheet(w, &part_path, &mut view, &dynamic)?;
+                sheets.push(sheet_info(&part_path, &data));
+                parsed.insert(part_path, Arc::new(data));
             }
             _ => {}
         }
@@ -246,22 +378,165 @@ pub(crate) fn read_working(
         shared_string_count: shared_strings.len(),
         digitally_signed: package.is_digitally_signed()?.is_some(),
     };
-    Ok(XlsxWorkbook {
+    let mut wb = XlsxWorkbook {
         package: package.clone(),
         manual_rows: BTreeMap::new(),
         info,
         active_tab: active_tab.unwrap_or_default(),
-        shared_strings,
-        styles,
+        shared_strings: Arc::new(shared_strings),
+        styles: Arc::new(styles),
         styles_part: styles_path,
+        strings_path,
+        metadata_path,
         defined_names,
         total_tabs,
         tab_ids,
         workbook_part,
         protection,
         parsed,
-        has_importer_incompatible_layout: incompatible,
-    })
+        has_importer_incompatible_layout: false,
+    };
+    wb.has_importer_incompatible_layout = incompatible_layout(&wb);
+    Ok(wb)
+}
+
+fn incompatible_layout(wb: &XlsxWorkbook) -> bool {
+    wb.workbook_part != WORKBOOK
+        || wb
+            .strings_path
+            .as_deref()
+            .is_some_and(|p| p != "xl/sharedStrings.xml")
+        || wb.info.sheets.iter().any(|s| {
+            wb.parsed[&s.part_path].incompatible || !s.part_path.starts_with("xl/worksheets/")
+        })
+}
+
+fn dynamic_for(w: &WorkingParts, metadata: Option<&str>) -> Result<HashSet<u32>, XlsxError> {
+    match metadata {
+        Some(p) => dynamic_indices(p, &w.xml(p)?),
+        None => Ok(HashSet::new()),
+    }
+}
+
+/// Parses one worksheet with the tab metadata the workbook part gives it.
+fn load_sheet(
+    w: &WorkingParts,
+    part_path: &str,
+    view: &mut SheetViewMeta,
+    dynamic: &HashSet<u32>,
+) -> Result<ParsedSheet, XlsxError> {
+    let mut data = parse_sheet(part_path, &w.xml(part_path)?, &view.name, dynamic)?;
+    data.view.workbook_tab_index = view.workbook_tab_index;
+    data.view.sheet_id = view.sheet_id;
+    data.view.name = std::mem::take(&mut view.name);
+    data.view.visibility = view.visibility;
+    data.rels_path = rels_path_for(part_path);
+    crate::sort_filter::read_tables(w, part_path, &mut data)?;
+    Ok(data)
+}
+
+fn sheet_info(part_path: &str, data: &ParsedSheet) -> SheetInfo {
+    let cells = &data.cells;
+    SheetInfo {
+        name: data.view.name.clone(),
+        sheet_id: data.view.sheet_id,
+        part_path: part_path.into(),
+        max_row: cells.last().map_or(0, |c| c.coord.row),
+        max_col: cells.iter().map(|c| c.coord.col).max().unwrap_or(0),
+        cell_count: cells.len(),
+        formula_count: cells.iter().filter(|c| c.formula.is_some()).count(),
+    }
+}
+
+/// Reloads only what the step's written parts can change; anything else is shared.
+pub(crate) fn reload_working(
+    prev: &XlsxWorkbook,
+    w: &WorkingParts,
+    dirty: &BTreeSet<String>,
+    sst_items_changed: bool,
+) -> Result<XlsxWorkbook, XlsxError> {
+    let book_rels = rels_path_for(&prev.workbook_part);
+    if dirty
+        .iter()
+        .any(|p| *p == prev.workbook_part || *p == book_rels || p == "_rels/.rels")
+    {
+        return read_working(&prev.package, w);
+    }
+    let mut next = XlsxWorkbook {
+        package: prev.package.clone(),
+        info: prev.info.clone(),
+        manual_rows: prev.manual_rows.clone(),
+        active_tab: prev.active_tab,
+        shared_strings: prev.shared_strings.clone(),
+        workbook_part: prev.workbook_part.clone(),
+        parsed: prev.parsed.clone(),
+        protection: prev.protection,
+        has_importer_incompatible_layout: prev.has_importer_incompatible_layout,
+        styles: prev.styles.clone(),
+        styles_part: prev.styles_part.clone(),
+        strings_path: prev.strings_path.clone(),
+        metadata_path: prev.metadata_path.clone(),
+        defined_names: prev.defined_names.clone(),
+        total_tabs: prev.total_tabs,
+        tab_ids: prev.tab_ids.clone(),
+    };
+    if next.styles_part.is_none() {
+        // The relationship can predate its part.
+        next.styles_part = w
+            .rels(&next.workbook_part)?
+            .iter()
+            .find(|r| rel_kind(r) == Some("styles"))
+            .map(|r| resolve_rel_target(&next.workbook_part, &r.target))
+            .transpose()?
+            .filter(|p| dirty.contains(p) && w.has(p));
+    }
+    if let Some(p) = next.styles_part.as_deref().filter(|p| dirty.contains(*p)) {
+        next.styles = Arc::new(match w.has(p) {
+            true => parse_styles(p, &w.xml(p)?)?,
+            false => StylesTable::default(),
+        });
+    }
+    if let Some(p) = next.strings_path.as_deref() {
+        if sst_items_changed && dirty.contains(p) {
+            next.shared_strings = Arc::new(parse_shared_strings(p, &w.xml(p)?)?);
+            next.info.shared_string_count = next.shared_strings.len();
+        }
+    }
+    let all = next
+        .metadata_path
+        .as_ref()
+        .is_some_and(|p| dirty.contains(p));
+    let stale: Vec<usize> = (0..next.info.sheets.len())
+        .filter(|&i| {
+            let d = &prev.parsed[&prev.info.sheets[i].part_path];
+            all || dirty.contains(&prev.info.sheets[i].part_path)
+                || dirty.contains(&d.rels_path)
+                || d.table_paths
+                    .iter()
+                    .chain(&d.comment_paths)
+                    .any(|p| dirty.contains(p))
+        })
+        .collect();
+    if stale.is_empty() {
+        return Ok(next);
+    }
+    let dynamic = dynamic_for(w, next.metadata_path.as_deref())?;
+    for i in stale {
+        let part_path = next.info.sheets[i].part_path.clone();
+        let old = &prev.parsed[&part_path].view;
+        let mut view = SheetViewMeta {
+            workbook_tab_index: old.workbook_tab_index,
+            sheet_id: old.sheet_id,
+            name: old.name.clone(),
+            visibility: old.visibility,
+            ..Default::default()
+        };
+        let data = load_sheet(w, &part_path, &mut view, &dynamic)?;
+        next.info.sheets[i] = sheet_info(&part_path, &data);
+        next.parsed.insert(part_path, Arc::new(data));
+    }
+    next.has_importer_incompatible_layout = incompatible_layout(&next);
+    Ok(next)
 }
 
 pub(crate) fn read_sheet_internal(
@@ -296,13 +571,9 @@ pub(crate) fn read_range(
             target.range.start, target.range.end
         )));
     }
-    let (info, cells) = sheet_cells(wb, &target.sheet)?;
-    let (a, b) = (target.range.start, target.range.end);
-    cells
-        .iter()
-        .filter(|c| {
-            (a.row..=b.row).contains(&c.coord.row) && (a.col..=b.col).contains(&c.coord.col)
-        })
+    let (info, _) = sheet_cells(wb, &target.sheet)?;
+    wb.parsed[&info.part_path]
+        .cells_in(target.range)
         .map(|c| cell_data(wb, &info.part_path, c))
         .collect()
 }
@@ -315,18 +586,22 @@ pub(crate) fn read_cell(
     if !coord.is_valid() {
         return Err(XlsxError::InvalidAddress(coord.to_a1()));
     }
-    let (info, cells) = sheet_cells(wb, sheet)?;
-    match cells.iter().find(|c| c.coord == coord) {
+    let (info, _) = sheet_cells(wb, sheet)?;
+    let data = &wb.parsed[&info.part_path];
+    match data.cell(coord) {
         Some(c) => cell_data(wb, &info.part_path, c),
-        None => Ok(CellData {
-            coord,
-            value: CellValue::Empty,
-            display: String::new(),
-            formula: None,
-            formula_hidden: false,
-            style_index: None,
-            num_fmt: None,
-        }),
+        None => {
+            let style_index = data.effective_style(coord, None);
+            Ok(CellData {
+                coord,
+                value: CellValue::Empty,
+                display: String::new(),
+                formula: None,
+                formula_hidden: false,
+                style_index,
+                num_fmt: wb.styles.num_fmt(style_index),
+            })
+        }
     }
 }
 
@@ -370,14 +645,16 @@ pub(crate) fn cell_value(
 
 fn cell_data(wb: &XlsxWorkbook, part: &str, c: &RawCell) -> Result<CellData, XlsxError> {
     let value = cell_value(wb, part, c)?;
-    let num_fmt = wb.styles.num_fmt(c.s);
+    let data = &wb.parsed[part];
+    let s = data.effective_style(c.coord, c.s);
+    let num_fmt = wb.styles.num_fmt(s);
     Ok(CellData {
         coord: c.coord,
         display: format_cell_display(&value, num_fmt.as_deref(), wb.info.date1904),
         value,
         formula: c.formula.clone(),
-        formula_hidden: wb.parsed[part].protection.protected && wb.styles.hidden(c.s),
-        style_index: c.s,
+        formula_hidden: data.protection.protected && wb.styles.hidden(s),
+        style_index: s,
         num_fmt,
     })
 }
@@ -572,7 +849,11 @@ pub(crate) fn parse_sheet(
     name: &str,
     dynamic: &HashSet<u32>,
 ) -> Result<ParsedSheet, XlsxError> {
-    let mut data = ParsedSheet::default();
+    let mut data = ParsedSheet {
+        summary_below: true,
+        ..Default::default()
+    };
+    let mut col_spans = Vec::new();
     let mut filter = crate::sort_filter::FilterReader::default();
     let mut first_view = true;
     let mut first_selection = true;
@@ -634,6 +915,7 @@ pub(crate) fn parse_sheet(
                     if let Some(w) = decimal(part, e, "width")? {
                         data.view.col_widths.extend(cols.clone().map(|i| (i, w)));
                     }
+                    col_spans.push((*cols.start(), *cols.end(), number(part, e, "style")?));
                     if let Some(o) = outline(part, e)? {
                         data.view.col_outline.extend(cols.map(|i| (i, o)));
                     }
@@ -676,6 +958,11 @@ pub(crate) fn parse_sheet(
                 }
                 if flag(part, e, "hidden", false)? {
                     data.view.hidden_rows.insert(row);
+                }
+                if flag(part, e, "customFormat", false)? {
+                    if let Some(s) = number(part, e, "s")? {
+                        data.row_styles.insert(row, s);
+                    }
                 }
             }
             ("/worksheet/sheetData/row", None) => {
@@ -762,13 +1049,39 @@ pub(crate) fn parse_sheet(
                 c.formula = Some(formula);
                 c.f_span = Some(span);
             }
-            (_, Some(e)) => filter.read(part, path, e)?,
+            (_, Some(e)) => {
+                // A missing id never matches, so a later lookup reports the dangling drawing.
+                let rid = || relationship_id(part, e, node.resolver).unwrap_or_default();
+                match path {
+                    "/worksheet/legacyDrawing" => data.legacy_drawing_rid = Some(rid()),
+                    "/worksheet/legacyDrawingHF" => data.legacy_drawing_hf_rid = Some(rid()),
+                    "/worksheet/sheetPr/outlinePr" => {
+                        data.summary_below = flag(part, e, "summaryBelow", true)?
+                    }
+                    _ => {}
+                }
+                filter.read(part, path, e)?
+            }
             _ => {}
         }
         Ok(())
     })?;
     filter.finish(&mut data.view, FilterOwner::Worksheet);
     link_shared(name, &mut data.cells)?;
+    if !data.cells.windows(2).all(|w| w[0].coord < w[1].coord) {
+        data.cells.sort_unstable_by_key(|c| c.coord);
+    }
+    data.col_styles = paint_runs(col_spans);
+    // Hints only: a false positive costs a parse, never a skipped object.
+    let span = data.sheet_data_span.clone();
+    let outside = |needle: &str| match &span {
+        Some(s) => xml[..s.start].contains(needle) || xml[s.end..].contains(needle),
+        None => xml.contains(needle),
+    };
+    data.has_cf = outside("conditionalFormatting");
+    data.has_dv = outside("dataValidation");
+    data.has_hyperlinks = outside("hyperlink");
+    data.has_sparklines = outside("sparklineGroup");
     Ok(data)
 }
 

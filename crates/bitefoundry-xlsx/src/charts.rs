@@ -1426,10 +1426,35 @@ fn group(n: Node) -> Result<SparklineGroupInfo> {
         right_to_left: n.flag("rightToLeft"),
     })
 }
+// Parsed once per sheet version; a sheet without the element name has no groups.
+fn cached_groups(
+    wb: &XlsxWorkbook,
+    sheet_id: u32,
+) -> Result<&[(SparklineGroupInfo, SparklineAxes)]> {
+    let path = &sheet(wb, sheet_id)?.part_path;
+    let d = &wb.parsed[path];
+    if let Some(v) = d.sparklines.get() {
+        return Ok(v);
+    }
+    let mut v = vec![];
+    if d.has_sparklines {
+        let xml = WorkingParts::new(&wb.package).xml(path)?;
+        let ns = namespaced_elements(&xml)?;
+        for n in groups(Node::root(&xml, &ns)?) {
+            let axes = SparklineAxes {
+                group_min: n.get("minAxisType") == Some("group"),
+                group_max: n.get("maxAxisType") == Some("group"),
+            };
+            v.push((group(n)?, axes));
+        }
+    }
+    Ok(d.sparklines.get_or_init(|| v))
+}
 pub fn sparklines(wb: &XlsxWorkbook, sheet_id: u32) -> Result<Vec<SparklineGroupInfo>> {
-    let xml = WorkingParts::new(&wb.package).xml(&sheet(wb, sheet_id)?.part_path)?;
-    let ns = namespaced_elements(&xml)?;
-    groups(Node::root(&xml, &ns)?).map(group).collect()
+    Ok(cached_groups(wb, sheet_id)?
+        .iter()
+        .map(|(g, _)| g.clone())
+        .collect())
 }
 
 /// True means group scaling, false means individual scaling.
@@ -1439,17 +1464,10 @@ pub struct SparklineAxes {
     pub group_max: bool,
 }
 pub fn sparkline_axes(wb: &XlsxWorkbook, sheet_id: u32, id: &str) -> Result<SparklineAxes> {
-    let xml = WorkingParts::new(&wb.package).xml(&sheet(wb, sheet_id)?.part_path)?;
-    let ns = namespaced_elements(&xml)?;
-    for n in groups(Node::root(&xml, &ns)?) {
-        if group(n)?.id == id {
-            return Ok(SparklineAxes {
-                group_min: n.get("minAxisType") == Some("group"),
-                group_max: n.get("maxAxisType") == Some("group"),
-            });
-        }
-    }
-    Err(invalid("missing sparkline group"))
+    (cached_groups(wb, sheet_id)?.iter())
+        .find(|(g, _)| g.id == id)
+        .map(|(_, axes)| *axes)
+        .ok_or_else(|| invalid("missing sparkline group"))
 }
 fn write_group(
     g: &SparklineGroupInfo,

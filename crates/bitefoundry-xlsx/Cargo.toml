@@ -14,6 +14,7 @@ tui = ["dep:ratatui", "dep:unicode-width", "dep:bitefoundry-theme"]
 
 [dependencies]
 bitefoundry-opc.workspace = true
+flate2.workspace = true
 quick-xml.workspace = true
 
 bitefoundry-theme = { workspace = true, optional = true }

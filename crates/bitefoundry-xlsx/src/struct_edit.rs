@@ -203,6 +203,10 @@ pub(crate) struct WorkingParts<'a> {
     pub(crate) shifted_refs: BTreeMap<String, BTreeSet<String>>,
     pub package: &'a OpcPackage,
     pub parts: BTreeMap<String, Option<Vec<u8>>>,
+    /// Parts written since the caller last cleared it, so a reload can reparse only those.
+    pub(crate) dirty: BTreeSet<String>,
+    /// Whether shared string items, not just their counts, changed since the last reload.
+    pub(crate) sst_items_changed: bool,
 }
 
 impl<'a> WorkingParts<'a> {
@@ -212,6 +216,8 @@ impl<'a> WorkingParts<'a> {
             refresh_charts: BTreeSet::new(),
             shifted_refs: BTreeMap::new(),
             parts: BTreeMap::new(),
+            dirty: BTreeSet::new(),
+            sst_items_changed: false,
         }
     }
     pub(crate) fn has(&self, path: &str) -> bool {
@@ -229,9 +235,11 @@ impl<'a> WorkingParts<'a> {
         }
     }
     pub(crate) fn put(&mut self, path: &str, x: impl Into<Vec<u8>>) {
+        self.dirty.insert(path.into());
         self.parts.insert(path.into(), Some(x.into()));
     }
     pub(crate) fn remove(&mut self, path: &str) {
+        self.dirty.insert(path.into());
         if self.package.has_part(path) {
             self.parts.insert(path.into(), None);
         } else {
@@ -298,7 +306,7 @@ impl<'a> WorkingParts<'a> {
             XlsxEdit::Merge(e) => apply_merge_edit(self, e, i, force),
             XlsxEdit::Freeze(e) => apply_pane_edit(self, e),
             XlsxEdit::Sheet(e) => apply_sheet_edit(self, e, force),
-            XlsxEdit::Name(e) => apply_name_edit(self, e),
+            XlsxEdit::Name(e) => apply_name_edit(self, e, BOOK, force),
             XlsxEdit::MoveRange {
                 src_sheet_id,
                 src_range,
@@ -361,17 +369,17 @@ fn check_locks(w: &WorkingParts, t: &Tab, d: &ParsedSheet, area: CellRange, forc
         } else {
             Default::default()
         };
-        let mut seen = 0;
-        for cell in d.cells.iter().filter(|c| contains(area, c.coord)) {
-            if styles.locked(cell.s) || styles.hidden(cell.s) && cell.formula.is_some() {
+        for cell in d.cells_in(area) {
+            let s = d.effective_style(cell.coord, cell.s);
+            if styles.locked(s) || styles.hidden(s) && cell.formula.is_some() {
                 return Err(XlsxError::ProtectedSheet {
                     sheet: t.name.clone(),
                     coord: Some(cell.coord.to_a1()),
                 });
             }
-            seen += 1;
         }
-        if seen < area.cell_count() && styles.locked(None) {
+        // Stored cells passed above, so a match here is a locked blank.
+        if d.any_style_in_range(area, |s| styles.locked(s)) {
             return Err(XlsxError::ProtectedSheet {
                 sheet: t.name.clone(),
                 coord: Some(area.start.to_a1()),
@@ -396,7 +404,7 @@ fn unlock(x: &str, d: &ParsedSheet, t: &Tab, force: bool, restricted: bool) -> R
 }
 
 // Materialize implicit positions and shared followers before changing the grid.
-fn explicit(
+pub(crate) fn explicit(
     x: &str,
     d: &ParsedSheet,
     positions: bool,
@@ -587,41 +595,7 @@ pub(crate) fn apply_axis_edit(
         x = explicit(&x, &t.parse(&x)?, true, |_| false);
         x = edit_rows(&x, lo, hi, attrs[0].1.is_some(), edit)?;
     } else {
-        let ns = elements(&x)?;
-        let p = prefix(ns[0].open(&x));
-        let mut cols = BTreeMap::new();
-        for n in ns.iter().filter(|n| n.name == "col") {
-            let tag = n.open(&x);
-            let mut style = attribute(&attribute(tag, "min", None), "max", None);
-            if !style.ends_with("/>") {
-                style.replace_range(style.len() - 1.., "/>")
-            }
-            for i in number(tag, "min").unwrap_or(1)
-                ..=number(tag, "max").unwrap_or(0).min(CellCoord::MAX_COL)
-            {
-                cols.insert(i, style.clone());
-            }
-        }
-        let empty = format!("<{p}col/>");
-        for i in lo..=hi {
-            let updated = edit(cols.get(&i).unwrap_or(&empty));
-            if updated != empty {
-                cols.insert(i, updated);
-            } else {
-                cols.remove(&i);
-            }
-        }
-        let mut body = String::new();
-        let mut it = cols.into_iter().peekable();
-        while let Some((a, tag)) = it.next() {
-            let mut b = a;
-            while it.next_if(|(i, s)| *i == b + 1 && *s == tag).is_some() {
-                b += 1
-            }
-            body += &set(&set(&tag, "min", a), "max", b);
-        }
-        let tag = find(&ns, "cols").map_or(format!("<{p}cols>"), |n| n.open(&x).into());
-        x = insert_worksheet_child_ordered(&x, "cols", &wrap(&tag, &body))?;
+        x = edit_cols(&x, lo, hi, |tag| Ok(edit(tag)))?;
     }
     w.put(&t.path, x);
     Ok(())
@@ -634,25 +608,31 @@ pub(crate) fn resize_rows(x: &str, lo: u32, hi: u32, size: Option<f64>) -> Resul
         attribute(&tag, "customHeight", size.map(|_| "1"))
     })
 }
-fn edit_rows(
+/// Edits the direct rows of `sheetData`; a row without `r` follows its predecessor.
+pub(crate) fn edit_rows(
     x: &str,
     lo: u32,
     hi: u32,
     create: bool,
-    edit: impl Fn(&str) -> String,
+    mut edit: impl FnMut(&str) -> String,
 ) -> Result<String> {
     let ns = elements(x)?;
     let mut changes = vec![];
     let mut missing = BTreeMap::new();
-    let rows: BTreeMap<_, _> = ns
-        .iter()
-        .filter(|n| n.name == "row")
-        .filter_map(|n| Some((number(n.open(x), "r")?, n)))
-        .collect();
-    for i in lo..=hi {
-        if let Some(n) = rows.get(&i) {
-            changes.push((n.start..n.body, edit(n.open(x))))
-        } else if create {
+    let mut rows = BTreeMap::new();
+    if let Some(data) = ns[0].children(&ns, "sheetData").next() {
+        let mut next = 1;
+        for n in data.children(&ns, "row") {
+            let r = number(n.open(x), "r").unwrap_or(next);
+            next = r.saturating_add(1);
+            rows.insert(r, n);
+        }
+    }
+    for n in rows.range(lo..=hi).map(|(_, n)| n) {
+        changes.push((n.start..n.body, edit(n.open(x))))
+    }
+    if create {
+        for i in (lo..=hi).filter(|i| !rows.contains_key(i)) {
             missing.insert(
                 i,
                 edit(&format!("<{}row r=\"{i}\"/>", prefix(ns[0].open(x)))),
@@ -660,6 +640,147 @@ fn edit_rows(
         }
     }
     add_rows(&splice(x, changes), missing)
+}
+
+/// Edits columns `lo..=hi` across every direct `cols` block, splitting spans that straddle
+/// the bounds and merging equal neighbours. Missing columns are inserted in order; untouched
+/// blocks keep their bytes. A block is removed only when the edit left it with no children.
+pub(crate) fn edit_cols(
+    x: &str,
+    lo: u32,
+    hi: u32,
+    mut edit: impl FnMut(&str) -> Result<String>,
+) -> Result<String> {
+    type Item = (Option<(u32, u32, String)>, String);
+    let ns = elements(x)?;
+    let root = ns
+        .first()
+        .filter(|n| n.name == "worksheet")
+        .ok_or_else(|| error("missing worksheet"))?;
+    let p = prefix(root.open(x));
+    let empty = format!("<{p}col/>");
+    let span = |a: u32, z: u32, t: String| -> Item {
+        let raw = set(&set(&t, "min", a), "max", z);
+        (Some((a, z, t)), raw)
+    };
+    let mut blocks: Vec<(&Element, Vec<Item>, bool)> = vec![];
+    let mut covered = vec![];
+    for b in root.children(&ns, "cols") {
+        let (mut items, mut touched, mut at) = (vec![], false, b.body);
+        for n in ns
+            .iter()
+            .filter(|n| n.depth == b.depth + 1 && n.start >= b.body && n.end <= b.close)
+        {
+            // Comments, processing instructions and whitespace between columns stay in place.
+            if n.start > at {
+                items.push((None, x[at..n.start].to_owned()));
+            }
+            at = n.end;
+            let tag = n.open(x);
+            let (min, max) = (
+                number(tag, "min").unwrap_or(1).max(1),
+                number(tag, "max").unwrap_or(0).min(CellCoord::MAX_COL),
+            );
+            if n.name != "col" || min > max {
+                items.push((None, x[n.start..n.end].to_owned()));
+                continue;
+            }
+            let mut base = attribute(&attribute(tag, "min", None), "max", None);
+            if !base.ends_with("/>") {
+                base.replace_range(base.len() - 1.., "/>")
+            }
+            if max < lo || min > hi {
+                items.push((Some((min, max, base)), x[n.start..n.end].to_owned()));
+                continue;
+            }
+            touched = true;
+            let (a, z) = (min.max(lo), max.min(hi));
+            covered.push((a, z));
+            let edited = edit(&base)?;
+            for (a, z, t) in [
+                (min, lo - 1, base.clone()),
+                (a, z, edited),
+                (hi + 1, max, base),
+            ] {
+                if a <= z && t != empty {
+                    items.push(span(a, z, t));
+                }
+            }
+        }
+        if b.close > at {
+            items.push((None, x[at..b.close].to_owned()));
+        }
+        blocks.push((b, items, touched));
+    }
+    covered.sort_unstable();
+    let mut gaps = vec![];
+    let mut next = lo;
+    for (a, z) in covered {
+        if a > next {
+            gaps.push((next, a - 1));
+        }
+        next = next.max(z + 1);
+    }
+    if next <= hi {
+        gaps.push((next, hi));
+    }
+    let mut fresh = vec![];
+    for (a, z) in gaps {
+        let t = edit(&empty)?;
+        if t == empty {
+            continue;
+        }
+        let at = blocks.iter().enumerate().find_map(|(bi, (_, items, _))| {
+            let i = items
+                .iter()
+                .position(|(c, _)| c.as_ref().is_some_and(|c| c.0 > a))?;
+            Some((bi, i))
+        });
+        match (at, blocks.last_mut()) {
+            (Some((bi, i)), _) => {
+                blocks[bi].1.insert(i, span(a, z, t));
+                blocks[bi].2 = true;
+            }
+            (None, Some(last)) => {
+                last.1.push(span(a, z, t));
+                last.2 = true;
+            }
+            (None, None) => fresh.push(span(a, z, t)),
+        }
+    }
+    let mut changes = vec![];
+    for (b, items, touched) in blocks {
+        if !touched {
+            continue;
+        }
+        let mut merged: Vec<Item> = vec![];
+        for item in items {
+            if let (Some(Some(prev)), Some(cur)) =
+                (merged.last().map(|m| m.0.as_ref()), item.0.as_ref())
+            {
+                if prev.1 + 1 == cur.0 && prev.2 == cur.2 {
+                    let (a, z, t) = (prev.0, cur.1, cur.2.clone());
+                    *merged.last_mut().unwrap() = span(a, z, t);
+                    continue;
+                }
+            }
+            merged.push(item);
+        }
+        let body: String = merged.into_iter().map(|(_, raw)| raw).collect();
+        changes.push(if body.trim().is_empty() {
+            (b.start..b.end, String::new())
+        } else if b.open(x).ends_with("/>") {
+            (b.start..b.end, wrap(b.open(x), &body))
+        } else {
+            (b.body..b.close, body)
+        });
+    }
+    let out = splice(x, changes);
+    if fresh.is_empty() {
+        return Ok(out);
+    }
+    let body: String = fresh.into_iter().map(|(_, raw)| raw).collect();
+    insert_worksheet_child_ordered(&out, "cols", &wrap(&format!("<{p}cols>"), &body))
 }
 
 fn add_rows(x: &str, rows: BTreeMap<u32, String>) -> Result<String> {
@@ -1434,8 +1555,34 @@ fn rewrite_tracking(
     Ok(splice(&y, changes))
 }
 
-pub(crate) fn apply_name_edit(w: &mut WorkingParts, e: &NameEdit) -> Result {
-    let x = w.xml(BOOK)?;
+/// Forced edits drop `workbookProtection` and report it; otherwise a locked structure fails.
+pub(crate) fn check_workbook_protection(
+    w: &mut WorkingParts,
+    book: &str,
+    force: bool,
+) -> Result<bool> {
+    let x = w.xml(book)?;
+    let ns = elements(&x)?;
+    let Some(n) = find(&ns, "workbookProtection") else {
+        return Ok(false);
+    };
+    if force {
+        w.put(book, splice(&x, vec![(n.start..n.end, String::new())]));
+        return Ok(true);
+    }
+    if matches!(attr(n.open(&x), "lockStructure"), Some("1" | "true" | "on")) {
+        return Err(XlsxError::ProtectedWorkbook);
+    }
+    Ok(false)
+}
+
+pub(crate) fn apply_name_edit(
+    w: &mut WorkingParts,
+    e: &NameEdit,
+    book: &str,
+    force: bool,
+) -> Result {
+    let x = w.xml(book)?;
     let ns = elements(&x)?;
     let p = prefix(ns[0].open(&x));
     let (name, id) = match e {
@@ -1472,17 +1619,21 @@ pub(crate) fn apply_name_edit(w: &mut WorkingParts, e: &NameEdit) -> Result {
         tag = attribute(&tag, "hidden", hidden.then_some("1"));
         item = wrap(&tag, &xml_escape_text(formula));
     }
+    if old.map_or(item.is_empty(), |n| x[n.start..n.end] == item) {
+        return Ok(());
+    }
+    if check_workbook_protection(w, book, force)? {
+        return apply_name_edit(w, e, book, false);
+    }
     let y = if let Some(n) = old {
         splice(&x, vec![(n.start..n.end, item)])
-    } else if item.is_empty() {
-        return Ok(());
     } else if let Some(n) = find(&ns, "definedNames") {
         let body = format!("{}{item}", &x[n.body..n.close]);
         splice(&x, vec![(n.start..n.end, wrap(n.open(&x), &body))])
     } else {
         upsert(&x,&ns,"workbook","definedNames",&format!("<{p}definedNames>{item}</{p}definedNames>"),"sheets functionGroups externalReferences definedNames calcPr oleSize customWorkbookViews pivotCaches smartTagPr smartTagTypes webPublishing fileRecoveryPr webPublishObjects extLst")?
     };
-    w.put(BOOK, y);
+    w.put(book, y);
     Ok(())
 }
 
@@ -1669,19 +1820,13 @@ fn tab_color(w: &mut WorkingParts, t: &Tab, color: &Option<StyleColor>) -> Resul
 
 pub(crate) fn apply_sheet_edit(w: &mut WorkingParts, e: &SheetEdit, force: bool) -> Result {
     use SheetEdit::*;
+    check_workbook_protection(w, BOOK, force)?;
     let old = w.tabs()?;
     let mut tabs = old.clone();
     let all = names(&tabs);
     let book = w.xml(BOOK)?;
     let ns = elements(&book)?;
     let p = prefix(ns[0].open(&book));
-    if let Some(n) = find(&ns, "workbookProtection") {
-        if force {
-            w.put(BOOK, splice(&book, vec![(n.start..n.end, String::new())]))
-        } else if matches!(attr(n.open(&book), "lockStructure"), Some("1" | "true")) {
-            return Err(XlsxError::ProtectedWorkbook);
-        }
-    }
     let mut duplicate = None;
     match e {
         Add { name, sheet_id, .. }
@@ -1896,7 +2041,9 @@ pub(crate) fn apply_sheet_edit(w: &mut WorkingParts, e: &SheetEdit, force: bool)
 
 const REVIEW_PARTS: [&str; 3] = ["comments", "threadedComment", "vmlDrawing"];
 
-pub(crate) fn clear_notes(w: &mut WorkingParts, owner: &str, r: CellRange) -> Result {
+/// Whether any note was removed.
+pub(crate) fn clear_notes(w: &mut WorkingParts, owner: &str, r: CellRange) -> Result<bool> {
+    let mut changed = false;
     for kind in REVIEW_PARTS {
         let Some(path) = review::related(w, owner, kind)? else {
             continue;
@@ -1906,6 +2053,7 @@ pub(crate) fn clear_notes(w: &mut WorkingParts, owner: &str, r: CellRange) -> Re
         if y == x {
             continue;
         }
+        changed = true;
         let nodes = namespaced_elements(&y)?;
         let empty = !nodes.iter().any(|e| match kind {
             "comments" => e.name == "comment",
@@ -1939,7 +2087,7 @@ pub(crate) fn clear_notes(w: &mut WorkingParts, owner: &str, r: CellRange) -> Re
             }
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 // Carry inherited namespaces with transplanted subtrees, including extension

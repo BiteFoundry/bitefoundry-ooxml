@@ -58,6 +58,48 @@ fn matches(text: &str, query: &FindQuery) -> Vec<std::ops::Range<usize>> {
     hits
 }
 
+/// The first hit of [`matches`] without collecting the rest.
+fn first_match(text: &str, query: &FindQuery) -> Option<std::ops::Range<usize>> {
+    let q = query.text.as_str();
+    if q.is_empty() {
+        return None;
+    }
+    if query.case_sensitive || text.is_ascii() && q.is_ascii() {
+        let same = |a: &[u8]| {
+            if query.case_sensitive {
+                a == q.as_bytes()
+            } else {
+                a.eq_ignore_ascii_case(q.as_bytes())
+            }
+        };
+        if query.whole_cell {
+            return same(text.as_bytes()).then_some(0..text.len());
+        }
+        let at = if query.case_sensitive {
+            text.find(q)
+        } else {
+            text.as_bytes().windows(q.len()).position(same)
+        };
+        return at.map(|i| i..i + q.len());
+    }
+    for (i, _) in text.char_indices() {
+        if query.whole_cell && i != 0 {
+            break;
+        }
+        let mut chars = text[i..].chars();
+        let equal = q.chars().all(|b| {
+            chars
+                .next()
+                .is_some_and(|a| a == b || a.to_lowercase().eq(b.to_lowercase()))
+        });
+        let end = text.len() - chars.as_str().len();
+        if equal && (!query.whole_cell || end == text.len()) {
+            return Some(i..end);
+        }
+    }
+    None
+}
+
 /// Additional metadata for the compact FindMatch wire type.
 pub struct FindHit<'a> {
     pub matched: FindMatch,
@@ -97,27 +139,34 @@ impl XlsxWorkbook {
         {
             let d = &self.parsed[&s.part_path];
             let start = hits.len();
-            for c in &d.cells {
-                if matches!(query.scope, FindScope::Range {range, ..} if !contains(range, c.coord))
-                {
-                    continue;
-                }
+            let cells: Box<dyn Iterator<Item = &RawCell>> = match query.scope {
+                FindScope::Range { range, .. } => Box::new(d.cells_in(range)),
+                _ => Box::new(d.cells.iter()),
+            };
+            for c in cells {
+                let style = d.effective_style(c.coord, c.s);
                 let text = match query.mode {
-                    FindMode::Values => display(
-                        self,
-                        &self.styles,
-                        c,
-                        &reader::cell_value(self, &s.part_path, c)?,
-                    ),
+                    FindMode::Values => match reader::cell_value(self, &s.part_path, c)? {
+                        CellValue::Empty => continue,
+                        CellValue::Text(t)
+                            if self
+                                .styles
+                                .num_fmt(style)
+                                .is_none_or(|f| f == "General" || f == "@") =>
+                        {
+                            t
+                        }
+                        v => display(self, &self.styles, d, c, &v),
+                    },
                     FindMode::Formulas => {
                         let Some(f) = &c.formula else { continue };
-                        if d.protection.protected && self.styles.hidden(c.s) {
+                        if d.protection.protected && self.styles.hidden(style) {
                             continue;
                         }
                         format!("={f}")
                     }
                 };
-                if let Some(span) = matches(&text, query).first() {
+                if let Some(span) = first_match(&text, query) {
                     hits.push(FindHit {
                         matched: FindMatch {
                             sheet_id: s.sheet_id,
@@ -129,7 +178,7 @@ impl XlsxWorkbook {
                         sheet_name: &s.name,
                         sheet_visibility: d.view.visibility,
                         is_formula: c.formula.is_some(),
-                        locked: d.protection.protected && self.styles.locked(c.s),
+                        locked: d.protection.protected && self.styles.locked(style),
                     })
                 }
             }
@@ -325,26 +374,41 @@ impl FilterReader {
     }
 }
 
+/// Reads table filters and records the related parts a reload must watch.
 pub(crate) fn read_tables(
     package: &WorkingParts,
     sheet: &str,
-    view: &mut SheetViewMeta,
+    data: &mut ParsedSheet,
 ) -> Result<(), XlsxError> {
     if package.has(&rels_path_for(sheet)) {
-        for rel in package
-            .rels(sheet)?
-            .into_iter()
-            .filter(|r| rel_kind(r) == Some("table"))
-        {
+        for rel in package.rels(sheet)? {
+            match rel_kind(&rel) {
+                Some("table") => {}
+                Some("comments" | "threadedComment" | "vmlDrawing") => {
+                    data.comment_paths
+                        .push(resolve_rel_target(sheet, &rel.target)?);
+                    continue;
+                }
+                _ => continue,
+            }
             let part = resolve_rel_target(sheet, &rel.target)?;
             let mut filter = FilterReader::default();
+            let mut names = vec![];
             walk(&part, &package.xml(&part)?, |path, node| {
                 if let Some(e) = node.tag {
+                    if path == "/table" {
+                        let range = attr(&part, e, "ref")?.as_deref().and_then(CellRange::parse);
+                        for name in [attr(&part, e, "name")?, attr(&part, e, "displayName")?] {
+                            names.extend(name.zip(range));
+                        }
+                    }
                     filter.read(&part, path, e)?;
                 }
                 Ok(())
             })?;
-            filter.finish(view, FilterOwner::Table { rel_id: rel.id });
+            data.table_names.extend(names);
+            filter.finish(&mut data.view, FilterOwner::Table { rel_id: rel.id });
+            data.table_paths.push(part);
         }
     }
     Ok(())
@@ -370,25 +434,39 @@ impl HiddenRowReasons {
 
 type Values = BTreeMap<CellCoord, (CellValue, String)>;
 
-fn display(wb: &XlsxWorkbook, styles: &StylesTable, c: &RawCell, v: &CellValue) -> String {
-    crate::format::format_cell_display(v, styles.num_fmt(c.s).as_deref(), wb.info.date1904)
+fn display(
+    wb: &XlsxWorkbook,
+    styles: &StylesTable,
+    d: &ParsedSheet,
+    c: &RawCell,
+    v: &CellValue,
+) -> String {
+    let style = d.effective_style(c.coord, c.s);
+    crate::format::format_cell_display(v, styles.num_fmt(style).as_deref(), wb.info.date1904)
 }
 
+/// Values of sort keys, and display text of filtered columns when `need_display`.
 fn values(
     wb: &XlsxWorkbook,
     styles: &StylesTable,
     part: &str,
     d: &ParsedSheet,
     keys: Option<&SortEdit>,
+    need_display: bool,
 ) -> Result<Values> {
     let mut cells = Values::new();
+    let active = need_display && d.view.auto_filters.iter().any(|f| !f.columns.is_empty());
+    if !active && keys.is_none() {
+        return Ok(cells);
+    }
     for c in &d.cells {
-        let filtered = d.view.auto_filters.iter().any(|f| {
-            contains(f.range, c.coord)
-                && f.columns
-                    .iter()
-                    .any(|k| k.col_offset == c.coord.col - f.range.start.col)
-        });
+        let filtered = active
+            && d.view.auto_filters.iter().any(|f| {
+                contains(f.range, c.coord)
+                    && f.columns
+                        .iter()
+                        .any(|k| k.col_offset == c.coord.col - f.range.start.col)
+            });
         if filtered
             || keys.is_some_and(|e| {
                 contains(e.range, c.coord)
@@ -399,7 +477,7 @@ fn values(
         {
             let v = reader::cell_value(wb, part, c)?;
             let text = if filtered {
-                display(wb, styles, c, &v)
+                display(wb, styles, d, c, &v)
             } else {
                 String::new()
             };
@@ -435,56 +513,100 @@ fn wildcard(text: &str, pattern: &str) -> bool {
     *matched.last().unwrap()
 }
 
+#[cfg(test)]
 fn accepts(rule: &FilterColumnRule, cell: Option<&(CellValue, String)>) -> bool {
+    CompiledRule::new(rule).accepts(cell)
+}
+
+/// A filter rule with its arguments lowercased and parsed once per column.
+enum CompiledRule {
+    Clear,
+    Values {
+        values: std::collections::HashSet<String>,
+        include_blank: bool,
+    },
+    Custom {
+        and: bool,
+        predicates: Vec<(FilterOp, String, Option<f64>)>,
+    },
+}
+
+impl CompiledRule {
+    fn new(rule: &FilterColumnRule) -> Self {
+        match rule {
+            FilterColumnRule::Clear => Self::Clear,
+            FilterColumnRule::Values {
+                values,
+                include_blank,
+            } => Self::Values {
+                values: values.iter().map(|s| s.to_lowercase()).collect(),
+                include_blank: *include_blank,
+            },
+            FilterColumnRule::Custom { and, predicates } => Self::Custom {
+                and: *and,
+                predicates: predicates
+                    .iter()
+                    .map(|(op, arg)| (*op, arg.to_lowercase(), arg.parse().ok()))
+                    .collect(),
+            },
+        }
+    }
+
+    fn accepts(&self, cell: Option<&(CellValue, String)>) -> bool {
+        match self {
+            Self::Clear => true,
+            Self::Values {
+                values,
+                include_blank,
+            } => match cell.map_or(("", true), |(v, s)| (s.as_str(), blank(v))) {
+                (_, true) => *include_blank,
+                (text, false) => values.contains(&text.to_lowercase()),
+            },
+            Self::Custom { and, predicates } => {
+                let (v, text) = cell.map_or((&CellValue::Empty, ""), |(v, s)| (v, s.as_str()));
+                let text = text.to_lowercase();
+                let mut test = predicates
+                    .iter()
+                    .map(|(op, arg, n)| custom(v, &text, *op, arg, *n));
+                if *and {
+                    test.all(|t| t)
+                } else {
+                    test.any(|t| t)
+                }
+            }
+        }
+    }
+}
+
+fn blank(v: &CellValue) -> bool {
+    matches!(v, CellValue::Empty) || matches!(v, CellValue::Text(t) if t.is_empty())
+}
+
+fn custom(v: &CellValue, text: &str, op: FilterOp, arg: &str, number: Option<f64>) -> bool {
     use FilterOp::*;
-    let (v, text) = cell.map_or((&CellValue::Empty, ""), |(v, s)| (v, s.as_str()));
-    let blank = matches!(v, CellValue::Empty) || matches!(v,CellValue::Text(t) if t.is_empty());
-    let text = text.to_lowercase();
-    let test = |(op, arg): &(FilterOp, String)| {
-        let numeric = match v {
-            CellValue::Number(n) => arg.parse::<f64>().ok().and_then(|a| n.partial_cmp(&a)),
-            _ => None,
-        };
-        let arg = arg.to_lowercase();
-        if matches!(op, Equal | NotEqual) {
-            let equal = if arg.is_empty() {
-                blank
-            } else {
-                numeric.map_or_else(|| !blank && wildcard(&text, &arg), |o| o.is_eq())
-            };
-            return equal == (*op == Equal);
-        }
-        if blank {
-            return false;
-        }
-        let cmp = numeric.unwrap_or_else(|| text.cmp(&arg));
-        match op {
-            LessThan => cmp.is_lt(),
-            LessThanOrEqual => cmp.is_le(),
-            GreaterThan => cmp.is_gt(),
-            GreaterThanOrEqual => cmp.is_ge(),
-            _ => unreachable!(),
-        }
+    let blank = blank(v);
+    let numeric = match v {
+        CellValue::Number(n) => number.and_then(|a| n.partial_cmp(&a)),
+        _ => None,
     };
-    match rule {
-        FilterColumnRule::Clear => true,
-        FilterColumnRule::Values {
-            values,
-            include_blank,
-        } => {
-            if blank {
-                *include_blank
-            } else {
-                values.iter().any(|s| s.to_lowercase() == text)
-            }
-        }
-        FilterColumnRule::Custom { and, predicates } => {
-            if *and {
-                predicates.iter().all(test)
-            } else {
-                predicates.iter().any(test)
-            }
-        }
+    if matches!(op, Equal | NotEqual) {
+        let equal = if arg.is_empty() {
+            blank
+        } else {
+            numeric.map_or_else(|| !blank && wildcard(text, arg), |o| o.is_eq())
+        };
+        return equal == (op == Equal);
+    }
+    if blank {
+        return false;
+    }
+    let cmp = numeric.unwrap_or_else(|| text.cmp(arg));
+    match op {
+        LessThan => cmp.is_lt(),
+        LessThanOrEqual => cmp.is_le(),
+        GreaterThan => cmp.is_gt(),
+        GreaterThanOrEqual => cmp.is_ge(),
+        _ => unreachable!(),
     }
 }
 
@@ -499,11 +621,22 @@ pub(crate) fn evaluate_filter_hidden_rows(
         }
         let first = f.range.start.row.saturating_add(f.header_row_count);
         let last = f.range.end.row.saturating_sub(f.totals_row_count);
+        let rules: Vec<_> = f
+            .columns
+            .iter()
+            .map(|k| {
+                (
+                    f.range.start.col.saturating_add(k.col_offset),
+                    CompiledRule::new(&k.rule),
+                )
+            })
+            .filter(|(col, _)| *col <= f.range.end.col)
+            .collect();
         for row in first..=last {
-            if f.columns.iter().any(|k| {
-                let col = f.range.start.col.saturating_add(k.col_offset);
-                col <= f.range.end.col && !accepts(&k.rule, cells.get(&CellCoord { row, col }))
-            }) {
+            if rules
+                .iter()
+                .any(|(col, r)| !r.accepts(cells.get(&CellCoord { row, col: *col })))
+            {
                 hidden.insert(row);
             }
         }
@@ -524,10 +657,16 @@ pub(crate) fn infer_working(
     let part = &sheet(wb, sheet_id)?.part_path;
     let d = &wb.parsed[part];
     let view = &d.view;
-    let filter = if view.auto_filters.iter().any(|f| f.totals_row_count != 0) {
+    if view.hidden_rows.is_empty() {
+        return Ok(HiddenRowReasons::default());
+    }
+    let filter = if view.auto_filters.iter().all(|f| f.columns.is_empty()) {
+        BTreeSet::new()
+    } else if view.auto_filters.iter().any(|f| f.totals_row_count != 0) {
         Target::load(w, wb, sheet_id)?.filtered(wb, d)?
     } else {
-        evaluate_filter_hidden_rows(&view.auto_filters, &values(wb, &wb.styles, part, d, None)?)
+        let cells = values(wb, &wb.styles, part, d, None, true)?;
+        evaluate_filter_hidden_rows(&view.auto_filters, &cells)
     };
     let mut reasons = HiddenRowReasons {
         filter,
@@ -535,20 +674,19 @@ pub(crate) fn infer_working(
     };
     reasons.filter.retain(|r| view.hidden_rows.contains(r));
     if !view.row_outline.is_empty() {
-        let mut below = true;
-        walk(part, &w.xml(part)?, |path, n| {
-            if let ("/worksheet/sheetPr/outlinePr", Some(e)) = (path, n.tag) {
-                below = flag(part, e, "summaryBelow", true)?
-            }
-            Ok(())
-        })?;
         for (&summary, &(level, collapsed)) in &view.row_outline {
             if !collapsed {
                 continue;
             }
             let mut r = summary;
             loop {
-                r = if below { r - 1 } else { r + 1 };
+                let next = if d.summary_below {
+                    r.checked_sub(1)
+                } else {
+                    r.checked_add(1).filter(|&n| n <= CellCoord::MAX_ROW)
+                };
+                let Some(next) = next else { break };
+                r = next;
                 if !view.row_outline.get(&r).is_some_and(|o| o.0 > level) {
                     break;
                 }
@@ -852,6 +990,7 @@ impl<'a> Target<'a> {
             &self.info.part_path,
             d,
             None,
+            true,
         )?;
         let mut filters = d.view.auto_filters.clone();
         // Some producers already omit the totals band from autoFilter@ref.
@@ -902,13 +1041,17 @@ impl<'a> Target<'a> {
                 missing.insert(r, String::new());
             }
         }
-        self.xml = add_rows(&self.xml, &d.rows, d.sheet_data_span, missing, changes)?;
+        if !changes.is_empty() || !missing.is_empty() {
+            self.xml = add_rows(&self.xml, &d.rows, d.sheet_data_span, missing, changes)?;
+        }
         for t in self.tables {
             if w.xml(&t.path)? != t.xml {
                 w.put(&t.path, t.xml);
             }
         }
-        w.put(&self.info.part_path, self.xml);
+        if w.xml(&self.info.part_path)? != self.xml {
+            w.put(&self.info.part_path, self.xml);
+        }
         reasons.filter = filter;
         Ok(())
     }
@@ -1285,6 +1428,10 @@ fn edit_refs(
     r: CellRange,
     map: Option<&BTreeMap<u32, u32>>,
 ) -> Result<String> {
+    // Only the worksheet is large; skip its scan when nothing in it can move.
+    if kind == "worksheet" && !x.contains("hyperlink") && !x.contains("mergeCell") {
+        return Ok(x.to_owned());
+    }
     let ns = xml::namespaced_elements(x)?;
     let mut changes = vec![];
     for (i, n) in ns.iter().enumerate() {
@@ -1448,22 +1595,21 @@ pub(crate) fn apply_sort_edit(
     validate_sort(&t, &d, r, opts.force_unprotect)?;
     let styles = t.styles.as_ref().unwrap_or(&wb.styles);
     if !opts.force_unprotect && d.protection.protected {
-        let mut seen = 0;
         let locked = |c: CellCoord| XlsxError::ProtectedSheet {
             sheet: t.info.name.clone(),
             coord: Some(c.to_a1()),
         };
-        for c in d.cells.iter().filter(|c| contains(r, c.coord)) {
-            if styles.locked(c.s) {
+        for c in d.cells_in(r) {
+            if styles.locked(d.effective_style(c.coord, c.s)) {
                 return Err(locked(c.coord));
             }
-            seen += 1;
         }
-        if seen < r.cell_count() && styles.locked(None) {
+        // Stored cells passed above, so a match here is a locked blank.
+        if d.any_style_in_range(r, |s| styles.locked(s)) {
             return Err(locked(r.start));
         }
     }
-    let mut cells = values(wb, styles, &t.info.part_path, &d, Some(e))?;
+    let mut cells = values(wb, styles, &t.info.part_path, &d, Some(e), false)?;
     if !e.case_sensitive {
         for (v, _) in cells.values_mut() {
             if let CellValue::Text(s) = v {

@@ -87,7 +87,6 @@ pub(crate) fn append(x: &str, n: &Element, s: String) -> Change {
 }
 
 pub(crate) fn related(w: &WorkingParts, owner: &str, kind: &str) -> Result<Option<String>> {
-    // A header/footer drawing can precede the notes drawing in the rels file.
     let mut rid = None;
     let mut header = None;
     if kind == VML_REL {
@@ -106,10 +105,22 @@ pub(crate) fn related(w: &WorkingParts, owner: &str, kind: &str) -> Result<Optio
             Ok(())
         })?;
     }
+    related_by_ids(w, owner, kind, rid.as_deref(), header.as_deref())
+}
+
+/// The target of `kind`. For VML, `rid` is `legacyDrawing` and `header` is
+/// `legacyDrawingHF`, which can precede the notes drawing in the rels file.
+fn related_by_ids(
+    w: &WorkingParts,
+    owner: &str,
+    kind: &str,
+    rid: Option<&str>,
+    header: Option<&str>,
+) -> Result<Option<String>> {
     for r in w.rels(owner)? {
         if reader::rel_kind(&r) == Some(kind)
-            && rid.as_ref().is_none_or(|id| id == &r.id)
-            && header.as_ref() != Some(&r.id)
+            && rid.is_none_or(|id| id == r.id)
+            && header != Some(r.id.as_str())
         {
             return Ok(Some(resolve_rel_target(owner, &r.target)?));
         }
@@ -343,13 +354,18 @@ impl Note {
 pub fn comments(wb: &XlsxWorkbook, sheet_id: u32) -> Result<Vec<LegacyComment>> {
     let w = WorkingParts::new(&wb.package);
     let owner = &sheet(wb, sheet_id)?.part_path;
+    let d = &wb.parsed[owner];
     let Some(path) = related(&w, owner, "comments")? else {
         return Ok(vec![]);
     };
     let (_, notes) = read_notes(&w.xml(&path)?)?;
     let threads = threaded_comments(wb, sheet_id)?;
     let mut visible = BTreeSet::new();
-    if let Some(vml) = related(&w, owner, VML_REL)? {
+    let (rid, header) = (
+        d.legacy_drawing_rid.as_deref(),
+        d.legacy_drawing_hf_rid.as_deref(),
+    );
+    if let Some(vml) = related_by_ids(&w, owner, VML_REL, rid, header)? {
         let x = w.xml(&vml)?;
         let ns = namespaced_elements(&x)?;
         for shape in note_shapes(&x, &ns) {
@@ -1042,10 +1058,17 @@ pub(crate) fn external_links(w: &WorkingParts, path: &str) -> Result<BTreeMap<St
 }
 
 pub fn hyperlinks(wb: &XlsxWorkbook, sheet_id: u32) -> Result<Vec<HyperlinkInfo>> {
-    let w = WorkingParts::new(&wb.package);
     let path = &sheet(wb, sheet_id)?.part_path;
+    let d = &wb.parsed[path];
+    if !d.has_hyperlinks {
+        return Ok(vec![]);
+    }
+    if let Some(links) = d.hyperlinks.get() {
+        return Ok(links.clone());
+    }
+    let w = WorkingParts::new(&wb.package);
     let external = external_links(&w, path)?;
-    Ok(read_links(path, &w.xml(path)?)?
+    let links: Vec<_> = read_links(path, &w.xml(path)?)?
         .into_iter()
         .map(|mut l| {
             l.info.target = l
@@ -1056,7 +1079,8 @@ pub fn hyperlinks(wb: &XlsxWorkbook, sheet_id: u32) -> Result<Vec<HyperlinkInfo>
                 .cloned();
             l.info
         })
-        .collect())
+        .collect();
+    Ok(d.hyperlinks.get_or_init(|| links).clone())
 }
 
 // As in styles::subtract, take the full-width strips first, then the sides
@@ -1262,6 +1286,41 @@ pub(crate) fn apply_protection_edit(
         }
         _ => &[],
     };
+    if let Some(e) = old.filter(|_| !force_unprotect && !flags.is_empty()) {
+        // Absent attributes take their OOXML defaults; a set flag always restricts more.
+        let on = |key: &str| {
+            attr(e.open(&x), key).map_or(
+                matches!(
+                    key,
+                    "formatCells"
+                        | "formatColumns"
+                        | "formatRows"
+                        | "insertColumns"
+                        | "insertRows"
+                        | "insertHyperlinks"
+                        | "deleteColumns"
+                        | "deleteRows"
+                        | "sort"
+                        | "autoFilter"
+                        | "pivotTables"
+                ),
+                |v| matches!(v, "1" | "true" | "on"),
+            )
+        };
+        let active = match s {
+            Some(_) => on("sheet"),
+            None => on("lockStructure") || on("lockWindows"),
+        };
+        if active && flags.iter().any(|&(key, value)| on(key) && !value) {
+            return Err(match s {
+                Some(s) => XlsxError::ProtectedSheet {
+                    sheet: s.name.clone(),
+                    coord: None,
+                },
+                None => XlsxError::ProtectedWorkbook,
+            });
+        }
+    }
     let action = if flags.is_empty() {
         if let Some(e) = old {
             w.put(path, splice(&x, vec![(e.start..e.end, String::new())]))
@@ -1824,8 +1883,13 @@ mod tests {
                 )
                 .replace("lockWindows=\"0\"", "lockWindows=\"1\""),
         );
+        let locked = w.parts.clone();
         for e in &edits {
-            apply_protection_edit(&mut w, &wb, e, false)?;
+            assert!(apply_protection_edit(&mut w, &wb, e, false).is_err());
+        }
+        assert_eq!(w.parts, locked);
+        for e in &edits {
+            apply_protection_edit(&mut w, &wb, e, true)?;
         }
         assert!(w.xml(S)?.contains(password));
         assert!(w.xml(book)?.contains(book_pw));

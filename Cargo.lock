@@ -124,6 +124,7 @@ version = "0.18.2"
 dependencies = [
  "bitefoundry-opc",
  "bitefoundry-theme",
+ "flate2",
  "ironcalc",
  "ironcalc_base",
  "quick-xml",

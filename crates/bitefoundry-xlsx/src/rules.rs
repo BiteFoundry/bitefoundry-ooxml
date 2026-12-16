@@ -11,6 +11,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type Result<T> = std::result::Result<T, XlsxError>;
 type Override = (u32, CellCoord, EditValue);
+/// Cells one conditional-format evaluation may test with formula rules.
+pub(crate) const MAX_CF_EVAL_CELLS: u64 = 50_000;
+pub(crate) fn check_cf_cells(count: u64) -> Result<()> {
+    if count > MAX_CF_EVAL_CELLS {
+        return Err(XlsxError::UnsupportedStructuralOp(format!(
+            "conditional formats would evaluate {count} cells; the limit is {MAX_CF_EVAL_CELLS}"
+        )));
+    }
+    Ok(())
+}
 fn invalid(s: &str) -> XlsxError {
     xml_err("worksheet", s)
 }
@@ -85,9 +95,8 @@ fn masked(
         let data = &wb.parsed[&s.part_path];
         data.protection.protected
             && data
-                .cells
-                .iter()
-                .any(|c| contains(r, c.coord) && wb.styles.hidden(c.s))
+                .cells_in(r)
+                .any(|c| wb.styles.hidden(data.effective_style(c.coord, c.s)))
     };
     if rs.iter().any(|&r| hidden(s, r)) {
         return true;
@@ -99,8 +108,10 @@ fn masked(
         crate::coords::references(&f, &s.name, |name, r| {
             for area in rs {
                 let mut last = r.end;
-                last.row += area.end.row - start.row;
-                last.col += area.end.col - start.col;
+                last.row =
+                    (last.row.saturating_add(area.end.row - start.row)).min(CellCoord::MAX_ROW);
+                last.col =
+                    (last.col.saturating_add(area.end.col - start.col)).min(CellCoord::MAX_COL);
                 let region = CellRange::new(r.start, last);
                 mask |= wb
                     .info
@@ -216,6 +227,9 @@ fn color(tag: &str) -> Result<StyleColor> {
 /// Data bar colors are ordered positive fill, optional negative fill, axis.
 pub fn conditional_formats(wb: &XlsxWorkbook, sheet_id: u32) -> Result<Vec<ConditionalFormatRule>> {
     let s = sheet(wb, sheet_id)?;
+    if !wb.parsed[&s.part_path].has_cf {
+        return Ok(vec![]);
+    }
     let x = wb.package.read_part_xml_utf8(&s.part_path)?;
     read_cf(wb, s, &x, true)
 }
@@ -315,6 +329,9 @@ fn read_cf(
 
 pub fn data_validations(wb: &XlsxWorkbook, sheet_id: u32) -> Result<Vec<DataValidationRule>> {
     let s = sheet(wb, sheet_id)?;
+    if !wb.parsed[&s.part_path].has_dv {
+        return Ok(vec![]);
+    }
     read_dv(wb, s, &wb.package.read_part_xml_utf8(&s.part_path)?, true)
 }
 fn read_dv(
@@ -976,6 +993,7 @@ fn predicate(f: &str, from: CellCoord, to: CellCoord) -> String {
 }
 fn predicates(
     wb: &XlsxWorkbook,
+    w: &WorkingParts,
     id: u32,
     overrides: &[Override],
     fs: &[(CellRange, String)],
@@ -985,11 +1003,11 @@ fn predicates(
     }
     #[cfg(feature = "calc")]
     {
-        crate::calc::eval_boolean_formulas_isolated(wb, id, overrides, fs)
+        crate::calc::eval_boolean_formulas_working(wb, w, id, overrides, fs)
     }
     #[cfg(not(feature = "calc"))]
     {
-        let _ = (wb, id, overrides);
+        let _ = (wb, w, id, overrides);
         Err(XlsxError::CalcUnavailable)
     }
 }
@@ -1018,11 +1036,13 @@ pub fn validate_cell_value(
         };
         edits.push((sheet_id, coord, value));
     }
-    let mut results = validate_sheet(wb, s, &rules, &[(coord, candidate)], &edits)?;
+    let w = WorkingParts::new(&wb.package);
+    let mut results = validate_sheet(wb, &w, s, &rules, &[(coord, candidate)], &edits)?;
     Ok(results.remove(&coord).unwrap_or(ValidationResult::Valid))
 }
 fn validate_sheet(
     wb: &XlsxWorkbook,
+    w: &WorkingParts,
     s: &SheetInfo,
     rules: &[DataValidationRule],
     cells: &[(CellCoord, &CellValue)],
@@ -1054,7 +1074,7 @@ fn validate_sheet(
             }
         }
     }
-    let hits = predicates(wb, s.sheet_id, overrides, &fs)?;
+    let hits = predicates(wb, w, s.sheet_id, overrides, &fs)?;
     for (i, (c, r)) in pending.into_iter().enumerate() {
         if !hits[&(i, c)] {
             failures.push((c, r));
@@ -1085,22 +1105,23 @@ pub(crate) fn validate_batch(
     let mut alerts = vec![];
     for id in changes.iter().map(|e| e.1).collect::<BTreeSet<_>>() {
         let s = sheet(wb, id)?;
+        let d = &wb.parsed[&s.part_path];
+        if !d.has_dv {
+            continue;
+        }
         let rules = read_dv(wb, s, &w.xml(&s.part_path)?, false)?;
         if rules.is_empty() {
             continue;
         }
-        let values = wb.read_sheet(&s.name)?.cells;
-        let selected: Vec<_> = changes
-            .iter()
-            .filter(|e| e.1 == id)
+        let values = (changes.iter().filter(|e| e.1 == id))
             .map(|&(_, _, c)| {
-                let value = values
-                    .get(&(c.row, c.col))
-                    .map_or(&CellValue::Empty, |v| &v.value);
-                (c, value)
+                let raw = d.cell(c);
+                let value = raw.map(|raw| reader::cell_value(wb, &s.part_path, raw));
+                Ok((c, value.transpose()?.unwrap_or(CellValue::Empty)))
             })
-            .collect();
-        let failed = validate_sheet(wb, s, &rules, &selected, &[])?;
+            .collect::<Result<Vec<_>>>()?;
+        let selected: Vec<_> = values.iter().map(|(c, v)| (*c, v)).collect();
+        let failed = validate_sheet(wb, w, s, &rules, &selected, &[])?;
         for &(index, _, c) in changes.iter().filter(|e| e.1 == id) {
             if let Some(result) = failed.get(&c) {
                 alerts.push((index, id, c, result.clone()));
@@ -1265,38 +1286,97 @@ pub fn evaluate_conditional_formats(
 ) -> Result<BTreeMap<CellCoord, EvaluatedCf>> {
     use CfRuleKind::*;
     let s = sheet(wb, sheet_id)?;
+    let d = &wb.parsed[&s.part_path];
+    if !d.has_cf {
+        return Ok(BTreeMap::new());
+    }
     let mut rules = read_cf(wb, s, &wb.package.read_part_xml_utf8(&s.part_path)?, false)?;
+    if rules.is_empty() {
+        return Ok(BTreeMap::new());
+    }
     rules.sort_by_key(|r| r.priority);
+    if let Some(&a) = rules.iter().flat_map(|r| &r.ranges).find(|a| !a.is_valid()) {
+        return Err(XlsxError::InvalidAddress(range_text(a)));
+    }
     let mut grid = wb.read_sheet(&s.name)?;
     let mut fs = vec![];
     let mut hits = Vec::new();
+    let mut seen = BTreeSet::new();
     for (i, r) in rules.iter().enumerate() {
-        if cfg!(feature = "calc") && r.kind == Expression {
-            if let Some(f) = r.formulas.first() {
-                for &area in &r.ranges {
-                    hits.push(i);
-                    fs.push((area, predicate(f, origin(&r.ranges), area.start)));
+        let Some(f) =
+            (r.formulas.first()).filter(|_| cfg!(feature = "calc") && r.kind == Expression)
+        else {
+            continue;
+        };
+        let from = origin(&r.ranges);
+        for &area in &r.ranges {
+            let whole = (area.start.row == 1 && area.end.row == CellCoord::MAX_ROW)
+                || (area.start.col == 1 && area.end.col == CellCoord::MAX_COL);
+            let small = !whole && area.cell_count() <= MAX_CF_EVAL_CELLS;
+            // A huge area is tested only where cells are stored.
+            let cells: Vec<_> = if small {
+                (area.start.row..=area.end.row)
+                    .flat_map(|row| {
+                        (area.start.col..=area.end.col).map(move |col| CellCoord { row, col })
+                    })
+                    .collect()
+            } else {
+                d.cells_in(area).map(|c| c.coord).collect()
+            };
+            let fresh: Vec<_> = cells.into_iter().filter(|&c| seen.insert((i, c))).collect();
+            check_cf_cells(seen.len() as u64)?;
+            if small && fresh.len() as u64 == area.cell_count() {
+                hits.push(i);
+                fs.push((area, predicate(f, from, area.start)));
+                continue;
+            }
+            let mut runs: Vec<CellRange> = vec![];
+            for c in fresh {
+                match runs.last_mut() {
+                    Some(r) if r.end.row == c.row && r.end.col + 1 == c.col => r.end.col = c.col,
+                    _ => runs.push(CellRange::single(c)),
                 }
+            }
+            for run in runs {
+                hits.push(i);
+                fs.push((run, predicate(f, from, run.start)));
             }
         }
     }
-    let matches: BTreeSet<_> = predicates(wb, sheet_id, &[], &fs)?
+    let w = WorkingParts::new(&wb.package);
+    let matches: BTreeSet<_> = predicates(wb, &w, sheet_id, &[], &fs)?
         .into_iter()
         .filter_map(|((i, c), yes)| yes.then_some((hits[i], c)))
         .collect();
     for &(_, c) in &matches {
-        if let std::collections::btree_map::Entry::Vacant(e) = grid.cells.entry((c.row, c.col)) {
-            e.insert(wb.get_cell(&s.name, c)?);
-        }
+        grid.cells.entry((c.row, c.col)).or_insert_with(|| {
+            let style_index = d.effective_style(c, None);
+            CellData {
+                coord: c,
+                value: CellValue::Empty,
+                display: String::new(),
+                formula: None,
+                formula_hidden: false,
+                style_index,
+                num_fmt: wb.styles.num_fmt(style_index),
+            }
+        });
     }
     let mut winners =
         BTreeMap::<CellCoord, Vec<(usize, Option<StyleColor>, Option<(f64, f64)>)>>::new();
     let mut stopped = BTreeSet::new();
     for (i, r) in rules.iter().enumerate() {
+        // Each stored cell once, even where a rule's ranges overlap.
         let cells = || {
-            grid.cells
-                .values()
-                .filter(|v| r.ranges.iter().any(|&a| contains(a, v.coord)))
+            r.ranges.iter().enumerate().flat_map(|(k, &a)| {
+                (grid
+                    .cells
+                    .range((a.start.row, a.start.col)..=(a.end.row, a.end.col)))
+                .map(|(_, v)| v)
+                .filter(move |v| {
+                    contains(a, v.coord) && !r.ranges[..k].iter().any(|&b| contains(b, v.coord))
+                })
+            })
         };
         let mut counts = BTreeMap::new();
         if matches!(r.kind, UniqueValues | DuplicateValues) {
@@ -1365,9 +1445,7 @@ pub fn evaluate_conditional_formats(
     let mut bases = BTreeMap::new();
     for (c, layers) in winners {
         let key = grid.cells[&(c.row, c.col)].style_index;
-        if let std::collections::btree_map::Entry::Vacant(e) = bases.entry(key) {
-            e.insert(wb.cell_style(&s.name, c)?);
-        }
+        bases.entry(key).or_insert_with(|| wb.style_at(key));
         let mut out = EvaluatedCf {
             style: bases[&key].clone(),
             show_value: true,
