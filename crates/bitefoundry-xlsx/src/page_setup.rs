@@ -118,6 +118,7 @@ fn print_names(
     wb: &XlsxWorkbook,
     s: &SheetInfo,
     p: &PageSetupInfo,
+    force: bool,
 ) -> Result<()> {
     let pre = coords::format_sheet_prefix(&s.name);
     let local_sheet_id = Some(tab(wb, s));
@@ -169,6 +170,8 @@ fn print_names(
                     formula: parts.join(","),
                 }
             },
+            &wb.workbook_part,
+            force,
         )?;
     }
     Ok(())
@@ -269,6 +272,7 @@ pub(crate) fn apply_page_edit(
     w: &mut WorkingParts,
     wb: &XlsxWorkbook,
     edit: &PageEdit,
+    force: bool,
 ) -> Result<Vec<ObjectChange>> {
     let clear = PageSetupInfo::default();
     let (id, p, action) = match edit {
@@ -419,7 +423,7 @@ pub(crate) fn apply_page_edit(
             y = insert_worksheet_child_ordered(&y, key, &value)?
         }
     }
-    print_names(w, wb, s, p)?;
+    print_names(w, wb, s, p, force)?;
     if x != y {
         w.put(&s.part_path, y)
     }
@@ -468,6 +472,8 @@ mod tests {
                 local_sheet_id: Some(0),
                 hidden: false,
             },
+            "xl/workbook.xml",
+            false,
         )?;
         let wb = reopen(&w);
         let mut w = WorkingParts::new(&wb.package);
@@ -518,8 +524,8 @@ mod tests {
             sheet_id: 1,
             setup: Box::new(setup.clone()),
         };
-        apply_page_edit(&mut w, &wb, &set)?;
-        apply_page_edit(&mut w, &wb, &set)?;
+        apply_page_edit(&mut w, &wb, &set, false)?;
+        apply_page_edit(&mut w, &wb, &set, false)?;
         let x = w.xml(SHEET)?;
         assert!(x.contains(&format!(r#"{pr}<pageSetUpPr fitToPage="1"/></sheetPr>"#)));
         assert!(x.contains(r#"<rowBreaks count="2" manualBreakCount="1">"#));
@@ -551,7 +557,7 @@ mod tests {
         assert!(names.contains(r#"name="_xlnm.Print_Area" localSheetId="1">'Q1, 예산''s'!$B$2:$E$20,'Q1, 예산''s'!$G$3:$G$8"#));
         assert!(names.contains("'Q1, 예산''s'!$1:$2,'Q1, 예산''s'!$A:$A"));
         assert_eq!(reopen(&w).page_setup(1)?, setup);
-        apply_page_edit(&mut w, &wb, &PageEdit::Clear { sheet_id: 1 })?;
+        apply_page_edit(&mut w, &wb, &PageEdit::Clear { sheet_id: 1 }, false)?;
         let x = w.xml(SHEET)?;
         assert!(x.contains(auto) && x.contains(pr) && x.contains("custom=\"keep\""));
         assert!(x.contains(r#"count="1" manualBreakCount="0""#));
@@ -582,6 +588,7 @@ mod tests {
                 sheet_id: 1,
                 setup: Box::new(setup.clone()),
             },
+            false,
         )?;
         assert!(w
             .xml(SHEET)?

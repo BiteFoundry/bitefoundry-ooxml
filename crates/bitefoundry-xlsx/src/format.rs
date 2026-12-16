@@ -15,14 +15,22 @@ pub fn format_cell_styled(
         CellValue::Empty => return plain(String::new()),
         CellValue::Error(s) => return plain(s.clone()),
         CellValue::Bool(b) => return plain(if *b { "TRUE" } else { "FALSE" }.into()),
-        CellValue::Text(s) if !code.contains(';') => return plain(s.clone()),
+        CellValue::Text(s) if code.eq_ignore_ascii_case("General") || code == "@" => {
+            return plain(s.clone())
+        }
         CellValue::Text(s) => (0.0, Some(s)),
         CellValue::Number(n) if code.eq_ignore_ascii_case("General") => return plain(general(*n)),
         CellValue::Number(n) => (*n, None),
     };
     let mut sections = tokenize(code, n);
     if let Some(s) = text {
-        return match sections.get_mut(3) {
+        // Text uses the fourth section, or the only section with `@`.
+        let at = |x: &Section| x.tokens.iter().any(|t| matches!(t, Tok::Bare('@')));
+        let only = (sections.iter().filter(|x| at(x)).count() == 1)
+            .then(|| sections.iter().position(at))
+            .flatten();
+        let index = if sections.len() > 3 { Some(3) } else { only };
+        return match index.map(|i| &mut sections[i]) {
             Some(section) => FormattedCell {
                 text: section.literal(s),
                 color: section.color.take(),
@@ -148,8 +156,9 @@ fn render_number(
     if section.elapsed_hours || first.is_some_and(|c| "ymdhs".contains(c)) {
         let time = section.elapsed_hours || has("hs");
         let date = has("yd") || has("m") && !time;
+        // Excel fills a cell with `#` for a negative or out-of-range date.
         return date_time(n, date, time, has("s"), date1904, section.elapsed_hours)
-            .unwrap_or_else(|| general(n));
+            .unwrap_or_else(|| "#####".into());
     }
     if !has("0#?") {
         let literal = section.literal(&general(n));
@@ -161,7 +170,6 @@ fn render_number(
     if has("/") {
         return general(n);
     }
-    let mut x = if has("%") { n.abs() * 100.0 } else { n.abs() };
     let exp_at = toks.windows(3).position(|w| {
         matches!(
             w,
@@ -174,19 +182,46 @@ fn render_number(
     });
     let mantissa = &toks[..exp_at.unwrap_or(toks.len())];
     let (mut decimals, mut dot, mut places) = (0, false, 0);
+    let (mut min_int, mut min_frac) = (0, 0);
     for t in mantissa {
         match t {
             Tok::Bare('.') => dot = true,
-            Tok::Bare('0' | '#' | '?') if !dot => places += 1,
-            Tok::Bare('0' | '#' | '?') if dot => {
+            Tok::Bare(c @ ('0' | '#' | '?')) if !dot => {
+                places += 1;
+                min_int += usize::from(*c == '0');
+            }
+            Tok::Bare(c @ ('0' | '#' | '?')) if dot => {
                 if decimals == 30 {
                     return general(n);
                 }
                 decimals += 1;
+                min_frac += usize::from(*c == '0');
             }
             _ => {}
         }
     }
+    // A comma between digit placeholders groups thousands; one after them divides by 1000.
+    let digit = |t: &Tok| matches!(t, Tok::Bare('0' | '#' | '?'));
+    let (mut grouped, mut trailing, mut i) = (false, 0usize, 0);
+    while i < mantissa.len() {
+        let start = i;
+        while matches!(mantissa.get(i), Some(Tok::Bare(','))) {
+            i += 1;
+        }
+        if i == start {
+            i += 1;
+            continue;
+        }
+        if start > 0 && digit(&mantissa[start - 1]) {
+            if mantissa.get(i).is_some_and(digit) {
+                grouped = true;
+            } else {
+                trailing += i - start;
+            }
+        }
+    }
+    let pct = toks.iter().filter(|t| matches!(t, Tok::Bare('%'))).count();
+    let mut x = n.abs() * 100f64.powi(pct.min(108) as i32) / 1000f64.powi(trailing.min(108) as i32);
     // Split the shortest decimal representation so subnormals never require 10^-324.
     let mut exponent = 0;
     if exp_at.is_some() && x.is_finite() {
@@ -230,9 +265,19 @@ fn render_number(
         };
         exp = format!("E{sign}{:0width$}", exponent.abs());
     }
-    let mut digits = format!("{:.*}", decimals as usize, rounded);
-    if has(",") {
+    let fixed = format!("{:.*}", decimals as usize, rounded);
+    let (int, frac) = fixed.split_once('.').unwrap_or((&fixed, ""));
+    let mut digits = format!("{int:0>min_int$}");
+    if min_int == 0 && digits == "0" {
+        digits.clear();
+    }
+    if grouped {
         digits = group_thousands(&digits);
+    }
+    if dot {
+        let keep = frac.trim_end_matches('0').len().max(min_frac);
+        digits.push('.');
+        digits.push_str(&frac[..keep]);
     }
     if section.fill.is_some() && n == 0.0 && !has("0") {
         digits.clear(); // The ?? in an accounting dash section reserve space only.
@@ -322,8 +367,8 @@ fn tokenize(code: &str, n: f64) -> Vec<Section> {
                     section.elapsed_hours = true;
                 } else if let Some(matched) = comparison(&inner, n) {
                     section.condition = Some(matched);
-                } else {
-                    section.color = section_color(&inner);
+                } else if let Some(color) = section_color(&inner) {
+                    section.color = Some(color);
                 }
             }
             c => toks.push(Tok::Bare(c)),
@@ -341,6 +386,9 @@ fn date_time(
     date1904: bool,
     elapsed: bool,
 ) -> Option<String> {
+    if !time {
+        return format_excel_date(n, date1904);
+    }
     let total = (n * 86_400.0).round();
     if !total.is_finite() || n < 0.0 {
         return None;
@@ -523,5 +571,34 @@ mod tests {
         ] {
             assert_eq!(format_number(n, fmt, epoch), expected, "{n} {fmt}");
         }
+    }
+
+    #[test]
+    fn e6_placeholders_scaling_and_text_sections() {
+        for (n, fmt, expected) in [
+            (5.0, "0.", "5."),
+            (0.5, "#.00", ".50"),
+            (1.5, "0.0#", "1.5"),
+            (1.25, "0.0#", "1.25"),
+            (1234567.0, "0,", "1235"),
+            (1234567.0, "#,##0,,", "1"),
+            (5.0, "0,000", "0,005"),
+            (1234567.0, "0,000", "1,234,567"),
+            (0.5, "0%%", "5000%%"),
+            (-0.5, "hh:mm", "#####"),
+            (45678.9999999, "yyyy-mm-dd", "2025-01-21"),
+        ] {
+            assert_eq!(format_number(n, fmt, false), expected, "{fmt}, {n}");
+        }
+        for n in [f64::NAN, -1.0, 1e7] {
+            assert_eq!(format_number(n, "yyyy-mm-dd", false), "#####", "{n}");
+        }
+        let text = |code| format_cell_styled(&CellValue::Text("x".into()), Some(code), false);
+        assert_eq!(text(r#""a;b"@"#).text, "a;bx");
+        assert_eq!(text("[Blue]@").color, section_color("blue"));
+        assert_eq!(text("@").text, "x");
+        assert_eq!(text("0.00").text, "x");
+        let red = format_cell_styled(&CellValue::Number(3.0), Some("[Red][DBNum1]0"), false);
+        assert_eq!((red.text.as_str(), red.color), ("3", section_color("red")));
     }
 }

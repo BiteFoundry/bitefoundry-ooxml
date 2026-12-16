@@ -542,7 +542,15 @@ pub(crate) fn formula_with_tables(
     kind: &TransformKind,
     tables: &BTreeMap<String, String>,
 ) -> String {
-    walk_formula(s, origin_sheet, all_sheets, kind, tables, |_, _| {})
+    walk_formula(
+        s,
+        origin_sheet,
+        all_sheets,
+        kind,
+        tables,
+        &BTreeMap::new(),
+        |_, _| {},
+    )
 }
 
 #[cfg_attr(feature = "calc", allow(dead_code))] // Shared with chart cache synchronization.
@@ -551,14 +559,39 @@ pub(crate) fn references(s: &str, sheet: &str, visit: impl FnMut(&str, CellRange
         row_delta: 0,
         col_delta: 0,
     };
-    walk_formula(s, sheet, &[], &identity, &BTreeMap::new(), visit);
+    walk_formula(
+        s,
+        sheet,
+        &[],
+        &identity,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        visit,
+    );
 }
+
+/// [`references`] that also visits a structured reference as its table's whole range.
+/// `tables` maps lowercase table names to their sheet and range.
+pub(crate) fn references_with_tables(
+    s: &str,
+    sheet: &str,
+    tables: &BTreeMap<String, (String, CellRange)>,
+    visit: impl FnMut(&str, CellRange),
+) {
+    let identity = CopyOffset {
+        row_delta: 0,
+        col_delta: 0,
+    };
+    walk_formula(s, sheet, &[], &identity, &BTreeMap::new(), tables, visit);
+}
+
 fn walk_formula(
     mut s: &str,
     origin_sheet: &str,
     all_sheets: &[String],
     kind: &TransformKind,
     tables: &BTreeMap<String, String>,
+    ranges: &BTreeMap<String, (String, CellRange)>,
     mut visit: impl FnMut(&str, CellRange),
 ) -> String {
     let mut out = String::with_capacity(s.len());
@@ -578,9 +611,15 @@ fn walk_formula(
             }
             _ if c == '\'' || !word(s).is_empty() => {
                 let table = word(s);
-                if !tables.is_empty() && s[table.len()..].starts_with('[') {
+                if s[table.len()..].starts_with('[') {
                     if let Some(new) = tables.get(&table.to_lowercase()) {
                         out += new;
+                        s = &s[table.len()..];
+                        continue;
+                    }
+                    if let Some((sheet, range)) = ranges.get(&table.to_lowercase()) {
+                        visit(sheet, *range);
+                        out += table;
                         s = &s[table.len()..];
                         continue;
                     }

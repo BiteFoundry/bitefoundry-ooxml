@@ -412,10 +412,24 @@ pub(crate) fn color(part: &str, e: &BytesStart) -> Result<Option<StyleColor>, Xl
 
 impl XlsxWorkbook {
     pub fn cell_style(&self, sheet: &str, coord: CellCoord) -> Result<ResolvedStyle, XlsxError> {
-        let s = self.get_cell(sheet, coord)?.style_index;
-        let t = &self.styles;
+        if !coord.is_valid() {
+            return Err(XlsxError::InvalidAddress(coord.to_a1()));
+        }
+        let (info, _) = crate::reader::sheet_cells(self, sheet)?;
+        Ok(self.style_at(self.parsed[&info.part_path].cell_style_index(coord)))
+    }
+
+    /// The resolved format of a cell style index, as stored or inherited.
+    pub fn style_at(&self, style_index: Option<u32>) -> ResolvedStyle {
+        self.styles.resolve(style_index)
+    }
+}
+
+impl StylesTable {
+    pub(crate) fn resolve(&self, s: Option<u32>) -> ResolvedStyle {
+        let t = self;
         let xf = t.xf(s).cloned().unwrap_or_default();
-        Ok(ResolvedStyle {
+        ResolvedStyle {
             num_fmt: t.num_fmt(s),
             font: t
                 .fonts
@@ -434,9 +448,11 @@ impl XlsxWorkbook {
                 .unwrap_or_default(),
             alignment: xf.alignment,
             protection: xf.protection,
-        })
+        }
     }
+}
 
+impl XlsxWorkbook {
     pub fn normal_font_spec(&self) -> NormalFontSpec {
         let t = &self.styles;
         let font = t
@@ -851,9 +867,164 @@ fn patch_edges(border: &mut Node, edges: [&PatchField<BorderEdge>; 4]) {
     }
 }
 
+#[cfg(test)]
 type PatchedStyles = (String, BTreeMap<CellCoord, u32>, StylesTable);
 
-/// The table must correspond to the supplied styles part. Missing cells use xf 0.
+/// Derives patched cell formats from base `xf`s, sharing one result per base and edge mask.
+pub(crate) struct StylePatcher<'a> {
+    table: &'a StylesTable,
+    fallback: Option<StylesTable>,
+    doc: Node,
+    indexes: Indexes,
+    fmt: Option<u32>,
+    patch: &'a StylePatch,
+    cache: HashMap<(u32, [u8; 4]), u32>,
+}
+
+impl<'a> StylePatcher<'a> {
+    /// The table must correspond to the supplied styles part.
+    pub(crate) fn new(
+        styles_xml: Option<&str>,
+        table: &'a StylesTable,
+        patch: &'a StylePatch,
+    ) -> Result<Self, XlsxError> {
+        let fallback = match styles_xml {
+            Some(_) if table.doc.child("styleSheet").is_some() => None,
+            source => Some(parse_styles(
+                STYLES,
+                &source.map(str::to_owned).unwrap_or_else(blank_styles),
+            )?),
+        };
+        let t = fallback.as_ref().unwrap_or(table);
+        let mut doc = t.doc.clone();
+        let root = doc
+            .children
+            .iter_mut()
+            .find(|n| n.name == "styleSheet")
+            .unwrap();
+        supply_defaults(root)?;
+        let fmt = match &patch.num_fmt {
+            Keep => None,
+            Clear => Some(0),
+            Set(code) => {
+                xml::validate_xml10_str("formatCode", code)?;
+                Some(format_id(root, t, code))
+            }
+        };
+        if let Set(name) = &patch.font_name {
+            xml::validate_xml10_str("font name", name)?;
+        }
+        Ok(Self {
+            table,
+            fallback,
+            doc,
+            indexes: Indexes::new(),
+            fmt,
+            patch,
+            cache: HashMap::new(),
+        })
+    }
+
+    /// Which edge each side takes (left, right, top, bottom): explicit sides win, then the
+    /// outline on the perimeter and the inner edge elsewhere.
+    pub(crate) fn mask(&self, perimeter: [bool; 4]) -> [u8; 4] {
+        let p = self.patch;
+        let sides = [
+            &p.border_left,
+            &p.border_right,
+            &p.border_top,
+            &p.border_bottom,
+        ];
+        std::array::from_fn(|i| {
+            if !matches!(sides[i], Keep) {
+                0
+            } else if perimeter[i] && !matches!(p.border_outline, Keep) {
+                1
+            } else if !perimeter[i] && !matches!(p.border_inner, Keep) {
+                2
+            } else {
+                0
+            }
+        })
+    }
+
+    pub(crate) fn xf(&mut self, source: u32, mask: [u8; 4]) -> Result<u32, XlsxError> {
+        if let Some(&id) = self.cache.get(&(source, mask)) {
+            return Ok(id);
+        }
+        let patch = self.patch;
+        let t = self.fallback.as_ref().unwrap_or(self.table);
+        let root = self
+            .doc
+            .children
+            .iter_mut()
+            .find(|n| n.name == "styleSheet")
+            .unwrap();
+        let indexes = &mut self.indexes;
+        let mut xf = root.component("cellXfs", "xf", source)?;
+        let current = t.xf(Some(source)).cloned().unwrap_or_default();
+        if let Some(id) = self.fmt {
+            xf.set("numFmtId", id);
+            xf.set("applyNumberFormat", 1);
+        }
+        if font_changed(patch) {
+            let mut font = root.component("fonts", "font", current.font_id)?;
+            font.patch_font(patch, false);
+            xf.set("fontId", intern(root, indexes, "fonts", "font", font));
+            xf.set("applyFont", 1);
+        }
+        if !matches!(patch.fill_color, Keep) {
+            let id = if let Set(c) = &patch.fill_color {
+                let mut fill = root.component("fills", "fill", current.fill_id)?;
+                fill.remove("gradientFill");
+                let pattern = fill.ensure("patternFill", &["patternFill", "extLst"]);
+                pattern.set("patternType", "solid");
+                pattern.patch_color("fgColor", Some(c));
+                intern(root, indexes, "fills", "fill", fill)
+            } else {
+                0
+            };
+            xf.set("fillId", id);
+            xf.set("applyFill", 1);
+        }
+        let sides = [
+            &patch.border_left,
+            &patch.border_right,
+            &patch.border_top,
+            &patch.border_bottom,
+        ];
+        let edges = std::array::from_fn(|i| match mask[i] {
+            1 => &patch.border_outline,
+            2 => &patch.border_inner,
+            _ => sides[i],
+        });
+        if edges.iter().any(|f| !matches!(f, Keep)) {
+            let mut border = root.component("borders", "border", current.border_id)?;
+            patch_edges(&mut border, edges);
+            xf.set(
+                "borderId",
+                intern(root, indexes, "borders", "border", border),
+            );
+            xf.set("applyBorder", 1);
+        }
+        let base = xf
+            .id(STYLES, "xfId")?
+            .and_then(|id| root.items("cellStyleXfs", "xf").nth(id as usize));
+        patch_xf_properties(&mut xf, base, patch);
+        let id = intern(root, indexes, "cellXfs", "xf", xf);
+        self.cache.insert((source, mask), id);
+        Ok(id)
+    }
+
+    pub(crate) fn finish(self) -> String {
+        let mut out = String::new();
+        self.doc.write(&mut out);
+        out
+    }
+}
+
+/// Missing cells use xf 0.
+#[cfg(test)]
 pub(crate) fn apply_style_patch(
     styles_xml: Option<&str>,
     table: &StylesTable,
@@ -861,122 +1032,23 @@ pub(crate) fn apply_style_patch(
     range: CellRange,
     patch: &StylePatch,
 ) -> Result<PatchedStyles, XlsxError> {
-    let fallback;
-    let t = match styles_xml {
-        Some(_) if table.doc.child("styleSheet").is_some() => table,
-        source => {
-            fallback = parse_styles(
-                STYLES,
-                &source.map(str::to_owned).unwrap_or_else(blank_styles),
-            )?;
-            &fallback
-        }
-    };
-    let mut doc = t.doc.clone();
-    let root = doc
-        .children
-        .iter_mut()
-        .find(|n| n.name == "styleSheet")
-        .unwrap();
-    supply_defaults(root)?;
-    let mut indexes = Indexes::new();
-    let fmt = match &patch.num_fmt {
-        Keep => None,
-        Clear => Some(0),
-        Set(code) => {
-            xml::validate_xml10_str("formatCode", code)?;
-            Some(format_id(root, t, code))
-        }
-    };
-    if let Set(name) = &patch.font_name {
-        xml::validate_xml10_str("font name", name)?;
-    }
-    let mut cache = BTreeMap::new();
+    let mut p = StylePatcher::new(styles_xml, table, patch)?;
     let mut result = BTreeMap::new();
-    let sides = [
-        &patch.border_left,
-        &patch.border_right,
-        &patch.border_top,
-        &patch.border_bottom,
-    ];
     let CellRange { start, end } = range;
     for row in start.row..=end.row {
         for col in start.col..=end.col {
             let coord = CellCoord { row, col };
             let source = cell_base_xfs.get(&coord).copied().flatten().unwrap_or(0);
-            let perimeter = [
+            let mask = p.mask([
                 col == start.col,
                 col == end.col,
                 row == start.row,
                 row == end.row,
-            ];
-            // Explicit sides take priority. Only differing range operations split the cache.
-            let mask: [u8; 4] = std::array::from_fn(|i| {
-                if !matches!(sides[i], Keep) {
-                    0
-                } else if perimeter[i] && !matches!(patch.border_outline, Keep) {
-                    1
-                } else if !perimeter[i] && !matches!(patch.border_inner, Keep) {
-                    2
-                } else {
-                    0
-                }
-            });
-            if let Some(&id) = cache.get(&(source, mask)) {
-                result.insert(coord, id);
-                continue;
-            }
-            let mut xf = root.component("cellXfs", "xf", source)?;
-            let current = t.xf(Some(source)).cloned().unwrap_or_default();
-            if let Some(id) = fmt {
-                xf.set("numFmtId", id);
-                xf.set("applyNumberFormat", 1);
-            }
-            if font_changed(patch) {
-                let mut font = root.component("fonts", "font", current.font_id)?;
-                font.patch_font(patch, false);
-                xf.set("fontId", intern(root, &mut indexes, "fonts", "font", font));
-                xf.set("applyFont", 1);
-            }
-            if !matches!(patch.fill_color, Keep) {
-                let id = if let Set(c) = &patch.fill_color {
-                    let mut fill = root.component("fills", "fill", current.fill_id)?;
-                    fill.remove("gradientFill");
-                    let pattern = fill.ensure("patternFill", &["patternFill", "extLst"]);
-                    pattern.set("patternType", "solid");
-                    pattern.patch_color("fgColor", Some(c));
-                    intern(root, &mut indexes, "fills", "fill", fill)
-                } else {
-                    0
-                };
-                xf.set("fillId", id);
-                xf.set("applyFill", 1);
-            }
-            let edges = std::array::from_fn(|i| match mask[i] {
-                1 => &patch.border_outline,
-                2 => &patch.border_inner,
-                _ => sides[i],
-            });
-            if edges.iter().any(|f| !matches!(f, Keep)) {
-                let mut border = root.component("borders", "border", current.border_id)?;
-                patch_edges(&mut border, edges);
-                xf.set(
-                    "borderId",
-                    intern(root, &mut indexes, "borders", "border", border),
-                );
-                xf.set("applyBorder", 1);
-            }
-            let base = xf
-                .id(STYLES, "xfId")?
-                .and_then(|id| root.items("cellStyleXfs", "xf").nth(id as usize));
-            patch_xf_properties(&mut xf, base, patch);
-            let id = intern(root, &mut indexes, "cellXfs", "xf", xf);
-            cache.insert((source, mask), id);
-            result.insert(coord, id);
+            ]);
+            result.insert(coord, p.xf(source, mask)?);
         }
     }
-    let mut out = String::new();
-    doc.write(&mut out);
+    let out = p.finish();
     let updated = parse_styles(STYLES, &out)?;
     Ok((out, result, updated))
 }
@@ -1398,7 +1470,7 @@ mod tests {
         </styleSheet>"#
         );
         let mut wb = XlsxWorkbook::create_blank().unwrap();
-        wb.styles = StylesTable::default();
+        wb.styles = StylesTable::default().into();
         assert_eq!(
             wb.normal_font_spec(),
             NormalFontSpec {
@@ -1406,7 +1478,7 @@ mod tests {
                 size_pt: 11.
             }
         );
-        wb.styles = parse_styles(STYLES, &source).unwrap();
+        wb.styles = parse_styles(STYLES, &source).unwrap().into();
         assert_eq!(
             wb.normal_font_spec(),
             NormalFontSpec {
