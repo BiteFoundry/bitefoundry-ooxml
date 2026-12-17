@@ -1925,13 +1925,20 @@ pub(crate) fn apply_sheet_edit(w: &mut WorkingParts, e: &SheetEdit, force: bool)
                     }
                 }
             };
+            let rel_target = match BOOK.rsplit_once('/') {
+                Some((dir, _)) => tab
+                    .path
+                    .strip_prefix(&format!("{dir}/"))
+                    .map_or_else(|| format!("/{}", tab.path), str::to_owned),
+                None => tab.path.clone(),
+            };
             w.put(
                 &rp,
                 opc::add_relationship(
                     links.as_bytes(),
                     &tab.rid,
                     &format!("{rel}/worksheet"),
-                    &format!("/{}", tab.path),
+                    &rel_target,
                 )?,
             );
             tabs.insert(pos, tab);

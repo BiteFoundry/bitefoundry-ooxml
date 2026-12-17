@@ -3,7 +3,7 @@
 //! controls, sanitizing what a document carries beyond its text, and part names in any case.
 
 use bitefoundry_docx::*;
-use bitefoundry_opc::{OpcConfig, OpcPackage};
+use bitefoundry_opc::{OpcConfig, OpcError, OpcPackage};
 use std::collections::BTreeMap;
 
 const HEAD: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
@@ -278,6 +278,55 @@ fn a_package_whose_root_relationships_are_upper_case_opens() {
     let doc = open(bytes);
     assert_eq!(doc.main_part(), DOC);
     assert_eq!(texts(&doc), ["대문자"]);
+}
+
+#[test]
+fn signed_uppercase_root_rels_refuse_strip_and_reopen() {
+    const SIG_ORIGIN: &str =
+        "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin";
+    let types = types("document.main", "");
+    let root = rels(&format!(
+        "{}<Relationship Id=\"rIdSig\" Type=\"{SIG_ORIGIN}\" Target=\"custom/origin.sigs\"/>",
+        rel("rId1", "officeDocument", DOC)
+    ));
+    let xml = format!(
+        "{HEAD}<w:document {NS}><w:body>{}<w:sectPr/></w:body></w:document>",
+        para("signed")
+    );
+    let parts: Vec<(&str, &[u8])> = vec![
+        (TYPES, types.as_bytes()),
+        ("_RELS/.RELS", root.as_bytes()),
+        (DOC, xml.as_bytes()),
+        ("custom/origin.sigs", b"<origin/>"),
+    ];
+    let bytes = OpcPackage::create(&parts).unwrap().source_bytes().to_vec();
+    let doc = open(bytes);
+    let edit = vec![DocEdit::SetWatermark {
+        section_index: None,
+        action: WatermarkAction::Set(WatermarkSpec {
+            text: "UNSIGNED".into(),
+            ..WatermarkSpec::default()
+        }),
+    }];
+    let err = doc.apply_edits_bytes(&edit, &EditOptions::default());
+    assert!(
+        matches!(err, Err(DocxError::Opc(OpcError::DigitallySigned(_)))),
+        "{err:?}"
+    );
+    let strip = EditOptions {
+        strip_signatures: true,
+        ..EditOptions::default()
+    };
+    let (stripped, _) = doc.apply_edits_bytes(&edit, &strip).unwrap();
+    assert!(!has(&stripped, "custom/origin.sigs"));
+    assert!(!part(&stripped, "_RELS/.RELS")
+        .unwrap()
+        .contains("origin.sigs"));
+    let reopened = open(stripped);
+    assert_eq!(texts(&reopened), ["signed"]);
+    assert!(reopened
+        .apply_edits_bytes(&edit, &EditOptions::default())
+        .is_ok());
 }
 
 // ---- DE-010: Markdown ----

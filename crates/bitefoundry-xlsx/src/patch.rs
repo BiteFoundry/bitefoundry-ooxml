@@ -3428,6 +3428,62 @@ mod tests {
     }
 
     #[test]
+    fn signed_uppercase_root_rels_refuse_strip_reopen_and_undo() {
+        const SIG_ORIGIN: &str =
+            "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin";
+        let package = crate::reader::create_blank_package().unwrap();
+        let rels = package.read_part("_rels/.rels").unwrap();
+        let signed_rels =
+            bitefoundry_opc::add_relationship(&rels, "rIdSig", SIG_ORIGIN, "custom/origin.sigs")
+                .unwrap();
+        let mut patch = PackagePatch::default();
+        patch
+            .remove("_rels/.rels")
+            .add("_RELS/.RELS", signed_rels)
+            .add("custom/origin.sigs", b"<origin/>".to_vec());
+        let bytes = package.save_patched_to_bytes(&patch).unwrap();
+        let mut wb = XlsxWorkbook::from_bytes(bytes, Default::default()).unwrap();
+        let original = std::sync::Arc::clone(&wb.package);
+        let freeze = [XlsxEdit::Freeze(PaneEdit::Freeze {
+            sheet_id: 1,
+            rows: 1,
+            cols: 0,
+        })];
+        let err = wb.apply_in_memory(&freeze, &CalcDiff::default(), EditOptions::default());
+        assert!(
+            matches!(
+                err,
+                Err(XlsxError::Opc(bitefoundry_opc::OpcError::DigitallySigned(
+                    _
+                )))
+            ),
+            "{err:?}"
+        );
+        let strip = EditOptions {
+            strip_signatures: true,
+            ..EditOptions::default()
+        };
+        let batch = wb
+            .apply_in_memory(&freeze, &CalcDiff::default(), strip)
+            .unwrap();
+        assert!(!wb.package.has_part("custom/origin.sigs"));
+        let stripped_rels =
+            String::from_utf8(wb.package.read_part("_RELS/.RELS").unwrap()).unwrap();
+        assert!(!stripped_rels.contains("origin.sigs"));
+        let saved = wb.to_zip_bytes().unwrap();
+        let reopened = XlsxWorkbook::from_bytes(saved, Default::default()).unwrap();
+        assert!(!reopened.package.has_part("custom/origin.sigs"));
+        let BatchReplay::PartDelta { before, .. } = batch.replay else {
+            panic!("expected part delta")
+        };
+        wb.apply_part_delta(&before, false).unwrap();
+        for name in original.entry_names() {
+            let (restored, old) = (wb.package.read_part(name), original.read_part(name));
+            assert_eq!(restored.unwrap(), old.unwrap(), "{name}");
+        }
+    }
+
+    #[test]
     fn data_tables_keep_formula_and_cache_through_edits_and_undo() {
         let table =
             r#"<c r="B1"><f t="dataTable" ref="B1:B2" dt2D="0" dtr="0" r1="A1"/><v>5</v></c>"#;
