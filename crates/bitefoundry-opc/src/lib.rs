@@ -51,6 +51,9 @@ const SIGNATURE_PREFIX: &str = "_xmlsignatures/";
 const SIGNATURE_ORIGIN_SUFFIX: &str = "/digital-signature/origin";
 const SIGNATURE_SIG_SUFFIX: &str = "/digital-signature/signature";
 const SIGNATURE_CERT_SUFFIX: &str = "/digital-signature/certificate";
+/// The first bytes of an OLE2 compound file (CFBF), the container of password-encrypted OOXML
+/// (MS-OFFCRYPTO) and of legacy binary `.doc`/`.xls`/`.ppt` files.
+const OLE2_CFBF_MAGIC: &[u8; 8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
 
 /// Strips a leading UTF-8 BOM (`\xEF\xBB\xBF`) so `quick_xml` byte offsets can be mapped back
 /// to the original slice by adding the returned byte offset (`0` or `3`).
@@ -90,6 +93,9 @@ pub enum OpcError {
     },
     /// The ZIP container is malformed or uses an unsupported feature.
     Zip(ZipError),
+    /// The bytes are an OLE2 compound file, not a ZIP: a password-encrypted OOXML document
+    /// (MS-OFFCRYPTO) or a legacy binary `.doc`/`.xls`/`.ppt` file.
+    UnsupportedOle2Container,
     /// An entry or part name that could leave the package root.
     UnsafeEntryPath(String),
     /// Two entries name the same part (OPC compares part names case-insensitively).
@@ -122,6 +128,11 @@ impl fmt::Display for OpcError {
             } => write!(f, "{}: {source}", path.display()),
             Self::Io { path: None, source } => write!(f, "I/O error: {source}"),
             Self::Zip(e) => write!(f, "invalid ZIP package: {e}"),
+            Self::UnsupportedOle2Container => f.write_str(
+                "not an OOXML ZIP package but an OLE2 compound file: either a password-encrypted \
+                 document (MS-OFFCRYPTO) or a legacy binary .doc/.xls/.ppt file; remove the \
+                 password or save it as .docx/.xlsx/.pptx first",
+            ),
             Self::UnsafeEntryPath(name) => write!(f, "unsafe entry path {name:?}"),
             Self::DuplicatePart(name) => write!(f, "duplicate part: {name}"),
             Self::CompressedBudgetExceeded { path, limit } => {
@@ -259,6 +270,9 @@ impl OpcPackage {
                 path: None,
                 limit: cfg.max_compressed_bytes,
             });
+        }
+        if bytes.starts_with(OLE2_CFBF_MAGIC) {
+            return Err(OpcError::UnsupportedOle2Container);
         }
         let bytes = Arc::<[u8]>::from(bytes);
         let mut zip = ZipArchive::new(Cursor::new(Arc::clone(&bytes)))?;
@@ -401,6 +415,7 @@ impl OpcPackage {
 
     /// `Some(reason)` when the package has an `_xmlsignatures/` entry or a package relationship
     /// of type `.../digital-signature/origin` (which finds signatures stored under any path).
+    /// Part names are compared ASCII case-insensitively, as OPC requires.
     /// An `Ok` answer is cached for this view.
     pub fn is_digitally_signed(&self) -> Result<Option<String>, OpcError> {
         if let Some(reason) = self.signed_reason.get() {
@@ -411,14 +426,13 @@ impl OpcPackage {
     }
 
     fn detect_signature(&self) -> Result<Option<String>, OpcError> {
-        if let Some(name) = self.names.iter().find(|n| n.starts_with(SIGNATURE_PREFIX)) {
+        if let Some(name) = self.names.iter().find(|n| is_signature_prefix(n)) {
             return Ok(Some(format!("entry {name}")));
         }
-        let rels_part = rels_path_for("");
-        if !self.has_part(&rels_part) {
+        let Some(rels_part) = self.find_part_ci(&rels_path_for("")) else {
             return Ok(None);
-        }
-        let rels = parse_relationships(&rels_part, &self.read_part(&rels_part)?)?;
+        };
+        let rels = parse_relationships(rels_part, &self.read_part(rels_part)?)?;
         Ok(rels
             .into_iter()
             .find(|r| r.rel_type.ends_with(SIGNATURE_ORIGIN_SUFFIX))
@@ -546,11 +560,7 @@ impl OpcPackage {
         // Only `_rels/.rels` and `_xmlsignatures/` parts decide whether a view is signed.
         let touches_signature = (patch.modified.keys().chain(&patch.removed))
             .chain(patch.added.keys())
-            .any(|n| {
-                n.eq_ignore_ascii_case("_rels/.rels")
-                    || (n.as_bytes().get(..SIGNATURE_PREFIX.len()))
-                        .is_some_and(|p| p.eq_ignore_ascii_case(SIGNATURE_PREFIX.as_bytes()))
-            });
+            .any(|n| n.eq_ignore_ascii_case("_rels/.rels") || is_signature_prefix(n));
         Ok(Self {
             base: self.base.clone(),
             cfg: self.cfg,
@@ -626,22 +636,21 @@ impl OpcPackage {
         let mut effective = patch.clone();
         let mut sig_parts_lower: HashSet<String> = HashSet::new();
         for name in &self.names {
-            if name.to_ascii_lowercase().starts_with(SIGNATURE_PREFIX) {
+            if is_signature_prefix(name) {
                 sig_parts_lower.insert(name.to_ascii_lowercase());
             }
         }
 
         // Follow internal digital-signature origin -> signature -> certificate relationships.
-        let root_rels_part = rels_path_for("");
         let mut queue: Vec<String> = Vec::new();
         let mut visited: HashSet<String> = HashSet::new();
-        if self.has_part(&root_rels_part) {
+        if let Some(root_rels_part) = self.find_part_ci(&rels_path_for("")) {
             let root_rels_bytes = effective
                 .modified
-                .get(&root_rels_part)
+                .get(root_rels_part)
                 .cloned()
-                .map_or_else(|| self.read_part(&root_rels_part), Ok)?;
-            let rels = parse_relationships(&root_rels_part, &root_rels_bytes)?;
+                .map_or_else(|| self.read_part(root_rels_part), Ok)?;
+            let rels = parse_relationships(root_rels_part, &root_rels_bytes)?;
             for rel in rels {
                 if !is_external(&rel) && rel.rel_type.ends_with(SIGNATURE_ORIGIN_SUFFIX) {
                     if let Ok(target) = resolve_rel_target("", &rel.target) {
@@ -650,13 +659,13 @@ impl OpcPackage {
                 }
             }
             if let Some(cleaned) = remove_elements_matching(
-                &root_rels_part,
+                root_rels_part,
                 &root_rels_bytes,
                 "Relationship",
                 "Type",
                 |v| v.ends_with(SIGNATURE_ORIGIN_SUFFIX),
             )? {
-                effective.replace(root_rels_part.clone(), cleaned);
+                effective.replace(root_rels_part, cleaned);
             }
         }
 
@@ -690,23 +699,19 @@ impl OpcPackage {
             }
         }
 
-        if self.has_part("[Content_Types].xml") {
+        if let Some(ct_part) = self.find_part_ci("[Content_Types].xml") {
             let ct_bytes = effective
                 .modified
-                .get("[Content_Types].xml")
+                .get(ct_part)
                 .cloned()
-                .map_or_else(|| self.read_part("[Content_Types].xml"), Ok)?;
-            if let Some(cleaned_ct) = remove_elements_matching(
-                "[Content_Types].xml",
-                &ct_bytes,
-                "Override",
-                "PartName",
-                |v| {
+                .map_or_else(|| self.read_part(ct_part), Ok)?;
+            if let Some(cleaned_ct) =
+                remove_elements_matching(ct_part, &ct_bytes, "Override", "PartName", |v| {
                     let norm = v.trim_start_matches('/').to_ascii_lowercase();
-                    norm.starts_with(SIGNATURE_PREFIX) || sig_parts_lower.contains(&norm)
-                },
-            )? {
-                effective.replace("[Content_Types].xml", cleaned_ct);
+                    is_signature_prefix(&norm) || sig_parts_lower.contains(&norm)
+                })?
+            {
+                effective.replace(ct_part, cleaned_ct);
             }
         }
 
@@ -1487,6 +1492,12 @@ fn valid_w3cdtf(s: &str) -> bool {
     hm(t) && pair(sec, 0, 59) && digits(fraction)
 }
 
+/// Whether part `name` is under `_xmlsignatures/`, compared ASCII case-insensitively.
+fn is_signature_prefix(name: &str) -> bool {
+    (name.as_bytes().get(..SIGNATURE_PREFIX.len()))
+        .is_some_and(|p| p.eq_ignore_ascii_case(SIGNATURE_PREFIX.as_bytes()))
+}
+
 fn is_external(rel: &Relationship) -> bool {
     rel.target_mode
         .as_deref()
@@ -2038,6 +2049,68 @@ mod tests {
             let empty = PackagePatch::default();
             assert!(signed_err(restored.save_patched_to_bytes(&empty).map(drop)));
             assert!(signed_err(restored.apply_patch_in_memory(&edit).map(drop)));
+        }
+    }
+
+    #[test]
+    fn case_variant_signature_parts_are_detected_refused_and_stripped() {
+        // OPC part names are case-insensitive: this origin outside `_xmlsignatures/` is only
+        // reachable through `_RELS/.RELS`, and its targets differ in case from the stored names.
+        let ct = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/custom/sig1.xml" ContentType="application/vnd.openxmlformats-package.digital-signature-xmlsignature+xml"/><Override PartName="/_XMLSIGNATURES/sig2.xml" ContentType="application/vnd.openxmlformats-package.digital-signature-xmlsignature+xml"/></Types>"#;
+        let rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="doc.xml"/><Relationship Id="rIdSig" Type="{ORIGIN_REL}" Target="custom/origin.sigs"/></Relationships>"#
+        );
+        let origin_rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{SIGNATURE_REL}" Target="sig1.xml"/></Relationships>"#
+        );
+        let origin_only: [(&str, &[u8]); 6] = [
+            ("[content_types].xml", ct.as_bytes()),
+            ("_RELS/.RELS", rels.as_bytes()),
+            ("doc.xml", b"<doc/>"),
+            ("Custom/Origin.sigs", b""),
+            ("Custom/_RELS/Origin.sigs.rels", origin_rels.as_bytes()),
+            ("Custom/Sig1.xml", b"<Signature/>"),
+        ];
+        let xmlsig = [("_XMLSIGNATURES/sig2.xml", b"<Signature/>".as_slice())];
+        let cases = [
+            (
+                origin_only.to_vec(),
+                "_RELS/.RELS relationship rIdSig -> custom/origin.sigs",
+            ),
+            (
+                [&origin_only[..], &xmlsig].concat(),
+                "entry _XMLSIGNATURES/sig2.xml",
+            ),
+        ];
+        for (parts, why) in cases {
+            let signed = OpcPackage::create(&parts).unwrap();
+            assert_eq!(signed.is_digitally_signed().unwrap().as_deref(), Some(why));
+            let edit = patch(|p| p.replace("doc.xml", "<doc>1</doc>"));
+            assert!(
+                matches!(
+                    signed.save_patched_to_bytes(&edit),
+                    Err(OpcError::DigitallySigned(_))
+                ),
+                "{why}"
+            );
+
+            let mut strip = edit.clone();
+            strip.strip_signatures();
+            let saved = open(signed.save_patched_to_bytes(&strip).unwrap());
+            assert_eq!(saved.is_digitally_signed().unwrap(), None, "{why}");
+            assert_eq!(
+                saved.entry_names(),
+                ["[content_types].xml", "_RELS/.RELS", "doc.xml"],
+                "{why}"
+            );
+            assert_eq!(saved.read_part("doc.xml").unwrap(), b"<doc>1</doc>");
+            let rels = saved.read_part_xml_utf8("_RELS/.RELS").unwrap();
+            assert!(
+                rels.contains(r#"Id="rId1""#) && !rels.contains("digital-signature"),
+                "{why}"
+            );
+            let ct = saved.read_part_xml_utf8("[content_types].xml").unwrap();
+            assert!(!ct.contains("<Override"), "{why}");
         }
     }
 
