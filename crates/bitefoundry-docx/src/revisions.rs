@@ -190,7 +190,10 @@ fn children<'a>(xml: &'a str, part: &str) -> Result<Vec<(&'a str, Range<usize>)>
         }
         depth -= usize::from(matches!(event, Event::End(_)));
         if depth == 1 && matches!(event, Event::Empty(_) | Event::End(_)) {
-            let tag = xml[from + 1..].split(['>', '/', ' ']).next().unwrap_or("");
+            let tag = xml[from + 1..]
+                .split(|c: char| c.is_whitespace() || matches!(c, '>' | '/'))
+                .next()
+                .unwrap_or("");
             out.push((tag.rsplit(':').next().unwrap_or(tag), from..end));
         }
         depth += usize::from(matches!(event, Event::Start(_)));

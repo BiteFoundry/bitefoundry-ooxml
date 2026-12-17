@@ -4,8 +4,8 @@
 
 use crate::markdown_io::{capped_row, paragraphs};
 use crate::types::{
-    BodyBlock, BorderSpec, DocxError, HeaderFooterSlot, InlineSegment, NoteKind, PageFieldKind,
-    ParagraphAlign, ParagraphData, TableData, VMerge, VertAlign,
+    BodyBlock, BorderSpec, CellBorders, DocxError, HeaderFooterSlot, InlineSegment, NoteKind,
+    PageFieldKind, ParagraphAlign, ParagraphData, TableData, VMerge, VertAlign,
 };
 use crate::DocxDocument;
 use std::path::Path;
@@ -320,18 +320,23 @@ impl Rtf<'_> {
                     None => {}
                 }
                 let style = cell.resolved_style.as_deref();
-                let own = cell.borders.as_ref();
-                let own = own.or(style.and_then(|s| s.borders.as_ref()));
-                // a table-wide border set draws its inside lines between the cells
-                let (h, v) = match &t.borders {
-                    Some(b) if own.is_none() => (b.inside_h.as_ref(), b.inside_v.as_ref()),
-                    _ => (None, None),
-                };
-                if let Some(b) = own.or(t.borders.as_ref()) {
-                    self.border("\\clbrdrt", b.top.as_ref().or(h), out);
-                    self.border("\\clbrdrl", b.left.as_ref().or(v), out);
-                    self.border("\\clbrdrb", b.bottom.as_ref().or(h), out);
-                    self.border("\\clbrdrr", b.right.as_ref().or(v), out);
+                // each side on its own: the cell's border, else its style's, else the table's,
+                // whose inside lines run between the cells
+                let layers = [
+                    cell.borders.as_ref(),
+                    style.and_then(|s| s.borders.as_ref()),
+                ];
+                type Side = fn(&CellBorders) -> Option<&BorderSpec>;
+                let sides: [(&str, Side, Side); 4] = [
+                    ("\\clbrdrt", |b| b.top.as_ref(), |b| b.inside_h.as_ref()),
+                    ("\\clbrdrl", |b| b.left.as_ref(), |b| b.inside_v.as_ref()),
+                    ("\\clbrdrb", |b| b.bottom.as_ref(), |b| b.inside_h.as_ref()),
+                    ("\\clbrdrr", |b| b.right.as_ref(), |b| b.inside_v.as_ref()),
+                ];
+                for (tag, side, inside) in sides {
+                    let own = layers.iter().flatten().find_map(|b| side(b));
+                    let table = t.borders.as_ref().and_then(|b| side(b).or(inside(b)));
+                    self.border(tag, own.or(table), out);
                 }
                 let fill = cell.shading.as_deref();
                 let fill = fill.or(style.and_then(|s| s.shading.as_deref()));

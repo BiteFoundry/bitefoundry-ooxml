@@ -1153,6 +1153,12 @@ pub struct HeaderFooterRef {
         serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")
     )]
     pub table_formats: std::collections::BTreeMap<String, TableFormat>,
+    /// The first text watermark the part draws.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub watermark: Option<WatermarkSpec>,
 }
 
 /// Mutation to apply to a section's header or footer slot.
@@ -2935,10 +2941,23 @@ pub enum DocEdit {
     },
     /// Sets the value of a content control. `selector` is the control's path
     /// (`/body/sdt[1]`, `/body/p[2]/sdt[1]`), `id:<w:id>` or `tag:<w:tag>`. A control locked
-    /// against content changes or bound to a custom XML part is refused.
+    /// against content changes is refused. A control bound to custom XML also gets the value
+    /// written into its store, whose bound element its XPath has to name with at most a `[1]`
+    /// index per step; a store or element that cannot be found refuses the batch.
     SetSdtValue {
         selector: String,
         value: SdtValue,
+    },
+    /// Deletes a content control, named as for [`DocEdit::SetSdtValue`]. With `keep_content`
+    /// what it holds stays in its place; otherwise that goes too. Refused for a control locked
+    /// against deletion, one locked against content changes unless its content is kept, one
+    /// inside a control locked against content changes, and, without `keep_content`, one
+    /// holding a control locked against deletion or a section break, or one around table rows
+    /// or cells.
+    DeleteSdt {
+        selector: String,
+        #[cfg_attr(feature = "serde", serde(default))]
+        keep_content: bool,
     },
     /// Sets or clears the text watermark of a section's headers, leaving everything else in
     /// them as it is. `None` targets every section.

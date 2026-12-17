@@ -8,7 +8,7 @@ use crate::fields::{Edit, FieldKind, ParaScan, StoryScan};
 use crate::fill::{illegal_xml_char, same_file};
 use crate::types::{DocxError, EditOptions};
 use crate::DocxDocument;
-use bitefoundry_opc::{xml_escape_text, PackagePatch};
+use bitefoundry_opc::{xml_escape_text, OpcPackage, PackagePatch};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::Path;
@@ -60,6 +60,17 @@ pub(crate) fn merge_bytes(
 ) -> Result<(Vec<u8>, MergeOutcome), DocxError> {
     let (patch, outcome) = build_patch(doc, vars, opts)?;
     Ok((doc.package.save_patched_to_bytes(&patch)?, outcome))
+}
+
+/// The merged package as an in-memory view, after the same OPC signature, part and package
+/// checks saving would run.
+pub(crate) fn merge_in_memory(
+    doc: &DocxDocument,
+    vars: &Vars,
+    opts: &MergeOptions,
+) -> Result<(OpcPackage, MergeOutcome), DocxError> {
+    let (patch, outcome) = build_patch(doc, vars, opts)?;
+    Ok((doc.package.apply_patch_in_memory(&patch)?, outcome))
 }
 
 pub(crate) fn merge_save(

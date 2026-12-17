@@ -109,6 +109,7 @@ pub(crate) fn load_headers_footers(
                     Footer => EditRoot::Footer,
                 };
                 let xml = package.read_part_xml_utf8(part)?;
+                hf.watermark = crate::watermark::read_part(&xml, part)?;
                 hf.blocks = parse_story_blocks(package, part, &xml, styles, root.container())?;
                 if hf
                     .blocks

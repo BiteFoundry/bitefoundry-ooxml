@@ -76,7 +76,7 @@ pub(crate) fn load_document(
     // quick-xml drops a leading BOM silently; controls are read from the text after it
     let body_xml = &main_xml[bitefoundry_opc::strip_utf8_bom(main_xml.as_bytes()).1..];
     let sdts = crate::sdt::controls(body_xml, &main_part)?;
-    let watermark = crate::watermark::read(&package, &sections)?;
+    let watermark = crate::watermark::first(&sections);
     let no_column_balance = crate::page_setup::parse_compat(&package, &main_part, &mut sections)?;
     let (floating_anchors, textboxes) =
         crate::floating::parse_floating_and_textboxes(&package, &main_part, &main_xml)?;
@@ -158,6 +158,7 @@ pub(crate) fn reload_headers_footers(
         {
             hf.blocks.clear();
             hf.table_formats.clear();
+            hf.watermark = None;
         }
     }
     let (package, main_part) = (&doc.package, doc.main_part.as_str());
@@ -167,7 +168,7 @@ pub(crate) fn reload_headers_footers(
         &doc.parsed_styles,
         &mut doc.sections,
     )?;
-    doc.watermark = crate::watermark::read(&doc.package, &doc.sections)?;
+    doc.watermark = crate::watermark::first(&doc.sections);
     (doc.fields, doc.bookmarks) = crate::fields::reparse_stories(doc, changed)?;
     Ok(())
 }
@@ -273,11 +274,11 @@ pub(crate) fn related_part(
     source: &str,
     type_suffix: &str,
 ) -> Result<Option<String>, DocxError> {
-    let rels_part = rels_path_for(source);
-    if !package.has_part(&rels_part) {
+    // part names compare case-insensitively: a package may store `_RELS/.RELS`
+    let Some(rels_part) = package.find_part_ci(&rels_path_for(source)) else {
         return Ok(None);
-    }
-    let rels = parse_relationships(&rels_part, &package.read_part(&rels_part)?)?;
+    };
+    let rels = parse_relationships(rels_part, &package.read_part(rels_part)?)?;
     let external = |mode: &Option<String>| {
         mode.as_deref()
             .is_some_and(|m| m.eq_ignore_ascii_case("External"))

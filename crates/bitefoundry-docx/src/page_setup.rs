@@ -372,6 +372,7 @@ fn parse_sect_pr(
                     part_path: String::new(),
                     blocks: Vec::new(),
                     table_formats: Default::default(),
+                    watermark: None,
                 });
             }
             _ => {}

@@ -4,8 +4,8 @@
 
 use crate::reader::load_document;
 use crate::types::{
-    BodyBlock, DocxError, InlineSegment, NoteKind, ParagraphAlign, ParagraphData, TableCellData,
-    TableData, TableRowData, VertAlign,
+    BodyBlock, ChartSummary, DocxError, HeaderFooterKind, InlineSegment, NoteKind, ParagraphAlign,
+    ParagraphData, TableCellData, TableData, TableRowData, VertAlign,
 };
 use crate::{DocxDocument, MAX_TABLE_COLS};
 use bitefoundry_opc::{OpcPackage, PackagePatch};
@@ -32,6 +32,13 @@ pub enum MarkdownRevisionView {
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct CleanMarkdownOptions {
     pub revisions: MarkdownRevisionView,
+    /// The text of each text box, after the paragraph that holds it.
+    pub textboxes: bool,
+    /// Each chart as a table of the data it caches, after the paragraph that holds it.
+    pub charts: bool,
+    /// The text of each distinct header part before the body and of each distinct footer part
+    /// after it.
+    pub headers_footers: bool,
 }
 
 /// A Markdown document as a tree, the input of [`DocxDocument::from_markdown_doc`].
@@ -55,6 +62,9 @@ pub struct MdFootnote {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MdListItem {
+    /// A task list item: `Some(true)` is checked (`[x]`), `Some(false)` is not (`[ ]`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub checked: Option<bool>,
     pub blocks: Vec<MdBlock>,
 }
 
@@ -97,7 +107,23 @@ pub enum MdInline {
     Bold(Vec<MdInline>),
     Italic(Vec<MdInline>),
     Strike(Vec<MdInline>),
-    /// `url` starting with `#` links to a bookmark of the document.
+    Superscript(Vec<MdInline>),
+    Subscript(Vec<MdInline>),
+    /// LaTeX written as a Word equation; `display` sets it on a line of its own.
+    Math {
+        latex: String,
+        #[cfg_attr(feature = "serde", serde(default))]
+        display: bool,
+    },
+    /// A picture whose format `ext` names (`png`, `jpg`, `jpeg`, `gif`, `bmp`, `webp`), shown
+    /// at its natural size, at most the text width.
+    Image {
+        alt: String,
+        data: Vec<u8>,
+        ext: String,
+    },
+    /// `url` starting with `#` links to a bookmark of the document. A URL with a scheme other
+    /// than `http`, `https` or `mailto` (or with a control character) leaves the text unlinked.
     Link {
         url: String,
         children: Vec<MdInline>,
@@ -137,14 +163,60 @@ enum Kind {
 struct Export<'a> {
     doc: &'a DocxDocument,
     view: MarkdownRevisionView,
+    opts: &'a CleanMarkdownOptions,
     /// notes in the order the text first refers to them
     notes: Vec<(NoteKind, i32)>,
+    /// writing the body, whose paragraph paths equations, text boxes and charts name
+    body: bool,
+}
+
+/// Whether `url` may become a link: no control characters, and a scheme (a `:` before the first
+/// `/`, `?` or `#`) only when it is `http`, `https` or `mailto`.
+pub(crate) fn is_safe_url(url: &str) -> bool {
+    if url.chars().any(char::is_control) {
+        return false;
+    }
+    let head = url.split(['/', '?', '#']).next().unwrap_or_default();
+    match head.split_once(':') {
+        None => true,
+        Some((scheme, _)) => ["http", "https", "mailto"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s)),
+    }
 }
 
 pub(crate) fn to_clean_markdown(doc: &DocxDocument, opts: &CleanMarkdownOptions) -> String {
     let (view, notes) = (opts.revisions, Vec::new());
-    let mut export = Export { doc, view, notes };
-    let mut out = export.blocks(doc.blocks());
+    let mut export = Export {
+        doc,
+        view,
+        opts,
+        notes,
+        body: true,
+    };
+    let body = export.blocks(doc.blocks());
+    let (mut headers, mut footers) = (Vec::new(), Vec::new());
+    if opts.headers_footers {
+        export.body = false;
+        let mut seen = Vec::new();
+        let refs = doc.sections().iter();
+        for hf in refs.flat_map(|s| s.header_refs.iter().chain(&s.footer_refs)) {
+            if seen.contains(&&hf.part_path) {
+                continue;
+            }
+            seen.push(&hf.part_path);
+            let text = export.blocks(&hf.blocks);
+            match hf.kind {
+                HeaderFooterKind::Header => headers.push(text),
+                HeaderFooterKind::Footer => footers.push(text),
+            }
+        }
+    }
+    let all = headers.into_iter().chain([body]).chain(footers);
+    let mut out = all
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
     let mut defs = Vec::new();
     for (kind, id) in export.notes.clone() {
         let found = doc.notes().iter().find(|n| n.kind == kind && n.id == id);
@@ -173,18 +245,56 @@ pub(crate) fn to_clean_markdown(doc: &DocxDocument, opts: &CleanMarkdownOptions)
 
 /// Every paragraph of `blocks` in document order, those of (nested) table cells included.
 pub(crate) fn paragraphs(blocks: &[BodyBlock]) -> Vec<&ParagraphData> {
+    paragraphs_where(blocks, &|r| !r.deleted)
+}
+
+/// [`paragraphs`], from the table rows `keep` picks.
+fn paragraphs_where<'b>(
+    blocks: &'b [BodyBlock],
+    keep: &dyn Fn(&TableRowData) -> bool,
+) -> Vec<&'b ParagraphData> {
     let mut out = Vec::new();
     for block in blocks {
         match block {
             BodyBlock::Paragraph(p) => out.push(p),
             BodyBlock::Table(t) => {
-                for cell in t.rows.iter().filter(|r| !r.deleted).flat_map(|r| &r.cells) {
-                    out.extend(paragraphs(&cell.blocks));
+                for cell in t.rows.iter().filter(|r| keep(r)).flat_map(|r| &r.cells) {
+                    out.extend(paragraphs_where(&cell.blocks, keep));
                 }
             }
         }
     }
     out
+}
+
+/// A chart as a pipe table: its title (else its type) over the categories, a column per
+/// series.
+fn chart_table(chart: &ChartSummary) -> String {
+    let title = chart.title.as_deref().unwrap_or(&chart.chart_type);
+    let mut head = vec![escape(title, Place::Cell)];
+    for (i, s) in chart.series.iter().enumerate() {
+        let name = s
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("Series {}", i + 1));
+        head.push(escape(&name, Place::Cell));
+    }
+    let values = chart.series.iter().map(|s| s.values.len());
+    let points = values.chain([chart.categories.len()]).max().unwrap_or(0);
+    let line = |cells: &[String]| format!("| {} |", cells.join(" | "));
+    let mut out = vec![line(&head), line(&vec!["---".to_string(); head.len()])];
+    for i in 0..points {
+        let category = chart.categories.get(i).map_or("", String::as_str);
+        let mut row = vec![escape(category, Place::Cell)];
+        for s in &chart.series {
+            row.push(escape(
+                s.values.get(i).map_or("", String::as_str),
+                Place::Cell,
+            ));
+        }
+        out.push(line(&row));
+    }
+    out.join("\n")
 }
 
 /// The `w:gridBefore` columns of `row` and its cells, each with the grid columns it spans, cut
@@ -271,12 +381,23 @@ impl Export<'_> {
         }
         if self.styled(p, &["codeblock", "sourcecode"]) {
             let mut text = String::new();
+            let view = self.view;
             for seg in &p.segments {
-                match seg {
-                    InlineSegment::Text { text: t, .. } => text.push_str(t),
-                    InlineSegment::Inserted { text: t, .. } => text.push_str(t),
-                    InlineSegment::LineBreak => text.push('\n'),
-                    InlineSegment::Tab => text.push('\t'),
+                match (seg, view) {
+                    (InlineSegment::Text { text: t, .. }, _) => text.push_str(t),
+                    // a code block shows marks as CriticMarkup: GFM syntax does not apply there
+                    (InlineSegment::Inserted { text: t, .. }, MarkdownRevisionView::Marked) => {
+                        text.push_str(&format!("{{++{t}++}}"))
+                    }
+                    (InlineSegment::Deleted { text: t, .. }, MarkdownRevisionView::Marked) => {
+                        text.push_str(&format!("{{--{t}--}}"))
+                    }
+                    (InlineSegment::Inserted { text: t, .. }, MarkdownRevisionView::Accepted)
+                    | (InlineSegment::Deleted { text: t, .. }, MarkdownRevisionView::Original) => {
+                        text.push_str(t)
+                    }
+                    (InlineSegment::LineBreak, _) => text.push('\n'),
+                    (InlineSegment::Tab, _) => text.push('\t'),
                     _ => {}
                 }
             }
@@ -341,19 +462,52 @@ impl Export<'_> {
         if !any && ruled && p.list.is_none() {
             items.push((Kind::Other, "---".to_string()));
         }
+        if !self.body {
+            return;
+        }
+        let doc = self.doc;
+        for eq in doc.equations().iter().filter(|e| e.para_path == p.path) {
+            let math = match eq.display {
+                true => format!("$$\n{}\n$$", eq.latex),
+                false => format!("${}$", eq.latex),
+            };
+            items.push((Kind::Other, math));
+        }
+        if self.opts.textboxes {
+            for tb in doc.textboxes().iter().filter(|t| t.anchor_path == p.path) {
+                for text in tb.paragraphs.iter().map(|t| t.trim()) {
+                    if !text.is_empty() {
+                        items.push((Kind::Other, escape_start(&escape(text, Place::Body))));
+                    }
+                }
+            }
+        }
+        if self.opts.charts {
+            for chart in doc.charts().iter().filter(|c| c.para_path == p.path) {
+                items.push((Kind::Other, chart_table(chart)));
+            }
+        }
     }
 
     /// A GFM pipe table: the first row is the header, merged cells leave empty cells, and a
     /// nested table is flattened to the paragraphs of its cells.
     fn table(&mut self, t: &TableData) -> Option<String> {
+        // a deleted row shows only where deletions do
+        let view = self.view;
+        let shows = |r: &TableRowData| !r.deleted || view != MarkdownRevisionView::Accepted;
+        let (doc, body) = (self.doc, self.body);
         let mut rows = Vec::new();
-        for row in t.rows.iter().filter(|r| !r.deleted) {
+        for row in t.rows.iter().filter(|r| shows(r)) {
             let (before, capped) = capped_row(row);
             let mut cells = vec![String::new(); before];
             for (cell, span) in capped {
                 let mut parts = Vec::new();
-                for p in paragraphs(&cell.blocks) {
-                    let text = self.inline(&p.segments, Place::Cell, row.tbl_header);
+                for p in paragraphs_where(&cell.blocks, &shows) {
+                    let mut text = self.inline(&p.segments, Place::Cell, row.tbl_header);
+                    let equations = doc.equations().iter();
+                    for eq in equations.filter(|e| body && e.para_path == p.path) {
+                        text.push_str(&format!(" ${}$", eq.latex.replace('|', "\\|")));
+                    }
                     let marker = match &p.list {
                         Some(m) if m.ordered => format!("{}. ", ordinal(&m.marker)),
                         Some(_) => "- ".to_string(),
@@ -370,7 +524,7 @@ impl Export<'_> {
         }
         let width = rows.iter().map(Vec::len).max().filter(|w| *w > 0)?;
         let mut aligns = vec!["---"; width];
-        let first = t.rows.iter().find(|r| !r.deleted)?;
+        let first = t.rows.iter().find(|r| shows(r))?;
         let (mut col, capped) = capped_row(first);
         for (cell, span) in capped {
             let align = paragraphs(&cell.blocks).first().map(|p| p.align);
@@ -405,7 +559,7 @@ impl Export<'_> {
                 // Word splits one visual span into many runs; `**a****b**` would be unreadable.
                 let spans = group.chunk_by(|a, b| look(a) == look(b));
                 let text: String = spans.map(|s| span(s, place, plain_bold)).collect();
-                match link(&group[0]) {
+                match link(&group[0]).filter(|url| is_safe_url(url)) {
                     Some(url) => {
                         let url = url.replace(' ', "%20").replace('(', "%28");
                         let url = url.replace(')', "%29").replace('|', "%7C");
@@ -633,8 +787,10 @@ const CT: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml
 const SHADE: &str = "F3F4F6";
 /// Text width of an A4 page with 1 inch margins, in twips.
 const TEXT_WIDTH: usize = 9026;
-/// `rId1`..`rId4` are the styles, numbering, footnotes and settings parts; links follow.
+/// `rId1`..`rId4` are the styles, numbering, footnotes and settings parts; the links and
+/// pictures of a story follow.
 const FIRST_LINK: usize = 5;
+const MATH: &str = r#"xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math""#;
 const BULLETS: [&str; 3] = ["•", "◦", "▪"];
 const MONO_FONTS: &str =
     r#"<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:eastAsia="D2Coding" w:cs="Consolas"/>"#;
@@ -647,6 +803,8 @@ struct Fmt {
     strike: bool,
     code: bool,
     link: bool,
+    /// `superscript` or `subscript`
+    vert: Option<&'static str>,
 }
 
 impl Fmt {
@@ -667,6 +825,9 @@ impl Fmt {
                 r#"<w:shd w:val="clear" w:color="auto" w:fill="{SHADE}"/>"#
             ));
         }
+        if let Some(vert) = self.vert {
+            out.push_str(&format!(r#"<w:vertAlign w:val="{vert}"/>"#));
+        }
         out
     }
 }
@@ -682,8 +843,13 @@ struct Build<'a> {
     md: &'a MarkdownDoc,
     /// the story being written: the body, then each footnote
     xml: String,
-    /// external link targets of the story being written; `rId{FIRST_LINK + index}`
-    links: Vec<String>,
+    /// `(type, target)` of each relationship of the story being written past the fixed ones:
+    /// `rId{FIRST_LINK + index}`
+    rels: Vec<(&'static str, String)>,
+    /// whether the story being written has an equation
+    math: bool,
+    /// `(extension, MIME type, bytes)` of each picture: `word/media/image{index + 1}.{ext}`
+    media: Vec<(String, &'static str, Vec<u8>)>,
     /// `(ordered, start)` of each list; `numId` is the index plus one
     lists: Vec<(bool, u64)>,
     /// indices into `md.footnotes` in reference order; the footnote id is the index here plus one
@@ -777,9 +943,9 @@ impl Build<'_> {
 
     /// The block-level XML of one story (the body or one footnote), which always ends with a
     /// paragraph. `mark` goes into its first paragraph.
-    fn story(&mut self, blocks: &[MdBlock], mark: Option<String>) -> String {
+    fn story(&mut self, blocks: &[MdBlock], mark: Option<String>) -> Result<String, DocxError> {
         (self.mark, self.after_table) = (mark, false);
-        self.blocks(blocks, Ctx::default());
+        self.blocks(blocks, Ctx::default())?;
         if let Some(mark) = self.mark.take() {
             // no paragraph came before a table, or the footnote is empty
             let ppr = self.ppr(Ctx::default(), None, None);
@@ -789,22 +955,32 @@ impl Build<'_> {
         if self.xml.is_empty() || self.after_table {
             self.xml.push_str("<w:p/>");
         }
-        std::mem::take(&mut self.xml)
+        Ok(std::mem::take(&mut self.xml))
     }
 
-    fn blocks(&mut self, blocks: &[MdBlock], cx: Ctx) {
+    /// `rId` of the relationship `(kind, target)` of the story being written, added if new.
+    fn rel(&mut self, kind: &'static str, target: String) -> String {
+        let known = self.rels.iter().position(|r| r.0 == kind && r.1 == target);
+        let at = known.unwrap_or_else(|| {
+            self.rels.push((kind, target));
+            self.rels.len() - 1
+        });
+        format!("rId{}", FIRST_LINK + at)
+    }
+
+    fn blocks(&mut self, blocks: &[MdBlock], cx: Ctx) -> Result<(), DocxError> {
         for block in blocks {
             match block {
                 MdBlock::Heading { level, inlines } => {
                     let style = format!("Heading{}", (*level).clamp(1, 6));
-                    let runs = self.inlines(inlines, Fmt::default());
+                    let runs = self.inlines(inlines, Fmt::default())?;
                     self.para(&self.ppr(cx, Some(&style), None), &runs);
                 }
                 MdBlock::Paragraph(inlines) => {
-                    let runs = self.inlines(inlines, Fmt::default());
+                    let runs = self.inlines(inlines, Fmt::default())?;
                     self.para(&self.ppr(cx, None, None), &runs);
                 }
-                MdBlock::BlockQuote(inner) => self.blocks(inner, Ctx { quote: true, ..cx }),
+                MdBlock::BlockQuote(inner) => self.blocks(inner, Ctx { quote: true, ..cx })?,
                 MdBlock::CodeBlock { text, .. } => {
                     let text = text.strip_suffix('\n').unwrap_or(text);
                     let ppr = self.ppr(cx, Some("CodeBlock"), None);
@@ -819,28 +995,35 @@ impl Build<'_> {
                     let num = Some((self.lists.len(), cx.depth.min(8)));
                     let depth = cx.depth.saturating_add(1);
                     for item in items {
-                        // the item's first paragraph carries the marker
-                        let (first, rest) = match item.blocks.split_first() {
+                        // the item's first paragraph carries the marker, and a task's box
+                        let mut first = match item.checked {
+                            Some(true) => run("", &text_xml("☒ ")),
+                            Some(false) => run("", &text_xml("☐ ")),
+                            None => String::new(),
+                        };
+                        let rest = match item.blocks.split_first() {
                             Some((MdBlock::Paragraph(inlines), rest)) => {
-                                (self.inlines(inlines, Fmt::default()), rest)
+                                first.push_str(&self.inlines(inlines, Fmt::default())?);
+                                rest
                             }
-                            _ => (String::new(), &item.blocks[..]),
+                            _ => &item.blocks[..],
                         };
                         self.para(&self.ppr(cx, None, num), &first);
-                        self.blocks(rest, Ctx { depth, ..cx });
+                        self.blocks(rest, Ctx { depth, ..cx })?;
                     }
                 }
                 MdBlock::Table {
                     headers,
                     aligns,
                     rows,
-                } => self.table(headers, aligns, rows),
+                } => self.table(headers, aligns, rows)?,
                 MdBlock::ThematicBreak => self.para(
                     r#"<w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="CCCCCC"/></w:pBdr>"#,
                     "",
                 ),
             }
         }
+        Ok(())
     }
 
     fn table(
@@ -848,11 +1031,11 @@ impl Build<'_> {
         headers: &[Vec<MdInline>],
         aligns: &[ParagraphAlign],
         rows: &[Vec<Vec<MdInline>>],
-    ) {
+    ) -> Result<(), DocxError> {
         let lens = rows.iter().map(Vec::len).chain([headers.len()]);
         let cols = lens.max().unwrap_or(0);
         if cols == 0 {
-            return;
+            return Ok(());
         }
         if self.after_table {
             // Word joins two tables that touch
@@ -885,7 +1068,8 @@ impl Build<'_> {
                     bold: head,
                     ..Fmt::default()
                 };
-                let runs = self.inlines(cells.get(c).map(Vec::as_slice).unwrap_or_default(), fmt);
+                let cell = cells.get(c).map(Vec::as_slice).unwrap_or_default();
+                let runs = self.inlines(cell, fmt)?;
                 let shade = match head {
                     true => format!(r#"<w:shd w:val="clear" w:color="auto" w:fill="{SHADE}"/>"#),
                     false => String::new(),
@@ -904,9 +1088,10 @@ impl Build<'_> {
         out.push_str("</w:tbl>");
         self.xml.push_str(&out);
         self.after_table = true;
+        Ok(())
     }
 
-    fn inlines(&mut self, inlines: &[MdInline], fmt: Fmt) -> String {
+    fn inlines(&mut self, inlines: &[MdInline], fmt: Fmt) -> Result<String, DocxError> {
         let mut out = String::new();
         for inline in inlines {
             let rpr = fmt.rpr();
@@ -917,7 +1102,7 @@ impl Build<'_> {
                     out.push_str(&run(&code.rpr(), &text_xml(text)));
                 }
                 MdInline::Bold(inner) => {
-                    out.push_str(&self.inlines(inner, Fmt { bold: true, ..fmt }))
+                    out.push_str(&self.inlines(inner, Fmt { bold: true, ..fmt })?)
                 }
                 MdInline::Italic(inner) => out.push_str(&self.inlines(
                     inner,
@@ -925,29 +1110,53 @@ impl Build<'_> {
                         italic: true,
                         ..fmt
                     },
-                )),
+                )?),
                 MdInline::Strike(inner) => out.push_str(&self.inlines(
                     inner,
                     Fmt {
                         strike: true,
                         ..fmt
                     },
-                )),
+                )?),
+                MdInline::Superscript(inner) | MdInline::Subscript(inner) => {
+                    let vert = match inline {
+                        MdInline::Superscript(_) => "superscript",
+                        _ => "subscript",
+                    };
+                    let fmt = Fmt {
+                        vert: Some(vert),
+                        ..fmt
+                    };
+                    out.push_str(&self.inlines(inner, fmt)?);
+                }
+                MdInline::Math { latex, display } => {
+                    out.push_str(&crate::math::latex_to_omml(latex, *display)?);
+                    self.math = true;
+                }
+                MdInline::Image { alt, data, ext } => {
+                    let ext = ext.trim_start_matches('.').to_ascii_lowercase();
+                    let (w, h, mime) = crate::edit::image_size(data, &ext)?;
+                    let (cx, cy) = crate::edit::image_extent(w, h, None, None)?;
+                    self.media.push((ext.clone(), mime, data.clone()));
+                    let n = self.media.len();
+                    let rel_id = self.rel("image", format!("media/image{n}.{ext}"));
+                    let name = match alt.is_empty() {
+                        true => format!("image{n}"),
+                        false => alt.clone(),
+                    };
+                    let drawing = crate::edit::inline_drawing_xml(n as u64, &rel_id, cx, cy, &name);
+                    out.push_str(&run(&rpr, &drawing));
+                }
                 MdInline::Link { url, children } => {
                     let linked = Fmt { link: true, ..fmt };
-                    let plain = fmt.link || url.is_empty();
-                    let inner = self.inlines(children, if plain { fmt } else { linked });
+                    let plain = fmt.link || url.is_empty() || !is_safe_url(url);
+                    let inner = self.inlines(children, if plain { fmt } else { linked })?;
                     let target = match url.strip_prefix('#') {
                         _ if plain => None,
                         Some(anchor) => Some(format!(r#"w:anchor="{}""#, xml(anchor))),
                         None => {
-                            let url = url.replace(' ', "%20");
-                            let known = self.links.iter().position(|l| *l == url);
-                            let at = known.unwrap_or_else(|| {
-                                self.links.push(url);
-                                self.links.len() - 1
-                            });
-                            Some(format!(r#"r:id="rId{}""#, FIRST_LINK + at))
+                            let rel_id = self.rel("hyperlink", url.replace(' ', "%20"));
+                            Some(format!(r#"r:id="{rel_id}""#))
                         }
                     };
                     match target {
@@ -977,7 +1186,7 @@ impl Build<'_> {
                 }
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -1030,19 +1239,24 @@ fn styles_xml() -> String {
     out
 }
 
-/// A relationships part: the internal parts `(rId number, kind)`, then the external `links`.
-fn rels_xml(parts: &[(usize, &str)], links: &[String]) -> String {
+/// A relationships part: the internal parts `(rId number, kind)`, then the links (external)
+/// and pictures of a story.
+fn rels_xml(parts: &[(usize, &str)], rels: &[(&str, String)]) -> String {
     let mut out = format!(r#"{HEAD}<Relationships xmlns="{RELS_NS}">"#);
     for (id, kind) in parts {
         out.push_str(&format!(
             r#"<Relationship Id="rId{id}" Type="{REL}/{kind}" Target="{kind}.xml"/>"#
         ));
     }
-    for (i, url) in links.iter().enumerate() {
+    for (i, (kind, target)) in rels.iter().enumerate() {
+        let mode = match *kind {
+            "hyperlink" => r#" TargetMode="External""#,
+            _ => "",
+        };
         out.push_str(&format!(
-            r#"<Relationship Id="rId{}" Type="{REL}/hyperlink" Target="{}" TargetMode="External"/>"#,
+            r#"<Relationship Id="rId{}" Type="{REL}/{kind}" Target="{}"{mode}/>"#,
             FIRST_LINK + i,
-            xml(url.as_str())
+            xml(target.as_str())
         ));
     }
     out + "</Relationships>"
@@ -1052,15 +1266,21 @@ fn build(md: &MarkdownDoc) -> Result<OpcPackage, DocxError> {
     let mut b = Build {
         md,
         xml: String::new(),
-        links: Vec::new(),
+        rels: Vec::new(),
+        math: false,
+        media: Vec::new(),
         lists: Vec::new(),
         notes: Vec::new(),
         in_note: false,
         mark: None,
         after_table: false,
     };
-    let body = b.story(&md.blocks, None);
-    let body_links = std::mem::take(&mut b.links);
+    let body = b.story(&md.blocks, None)?;
+    let body_rels = std::mem::take(&mut b.rels);
+    let body_math = match std::mem::take(&mut b.math) {
+        true => format!(" {MATH}"),
+        false => String::new(),
+    };
     b.in_note = true;
     let separator = |kind: &str, id: i32| {
         format!(
@@ -1070,7 +1290,7 @@ fn build(md: &MarkdownDoc) -> Result<OpcPackage, DocxError> {
     let mut notes = separator("separator", -1) + &separator("continuationSeparator", 0);
     for (i, at) in b.notes.clone().into_iter().enumerate() {
         let mark = r#"<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> </w:t></w:r>"#;
-        let inner = b.story(&md.footnotes[at].blocks, Some(mark.to_string()));
+        let inner = b.story(&md.footnotes[at].blocks, Some(mark.to_string()))?;
         notes.push_str(&format!(
             r#"<w:footnote w:id="{}">{inner}</w:footnote>"#,
             i + 1
@@ -1083,7 +1303,12 @@ fn build(md: &MarkdownDoc) -> Result<OpcPackage, DocxError> {
         parts.push((2, "numbering", numbering_xml(&b.lists)));
     }
     if !b.notes.is_empty() {
-        let notes = format!("{HEAD}<w:footnotes {W} {R}>{notes}</w:footnotes>");
+        let math = if b.math {
+            format!(" {MATH}")
+        } else {
+            String::new()
+        };
+        let notes = format!("{HEAD}<w:footnotes {W} {R}{math}>{notes}</w:footnotes>");
         // Word lists the two separators in the settings part
         let settings = format!(
             r#"{HEAD}<w:settings {W}><w:footnotePr><w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr></w:settings>"#
@@ -1098,37 +1323,49 @@ fn build(md: &MarkdownDoc) -> Result<OpcPackage, DocxError> {
             format!(r#"<Override PartName="/word/{file}.xml" ContentType="{CT}.{kind}+xml"/>"#)
         })
         .collect();
+    let mut defaults = String::new();
+    for (i, (ext, mime, _)) in b.media.iter().enumerate() {
+        if !b.media[..i].iter().any(|m| m.0 == *ext) {
+            defaults.push_str(&format!(
+                r#"<Default Extension="{ext}" ContentType="{mime}"/>"#
+            ));
+        }
+    }
     let content_types = format!(
-        r#"{HEAD}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>{overrides}</Types>"#
+        r#"{HEAD}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>{defaults}{overrides}</Types>"#
     );
     let root_rels = format!(
         r#"{HEAD}<Relationships xmlns="{RELS_NS}"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="word/document.xml"/></Relationships>"#
     );
     let ids: Vec<(usize, &str)> = parts.iter().map(|(id, kind, _)| (*id, *kind)).collect();
     let document = format!(
-        r#"{HEAD}<w:document {W} {R}><w:body>{body}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>"#
+        r#"{HEAD}<w:document {W} {R}{body_math}><w:body>{body}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>"#
     );
     let mut entries = vec![
         ("[Content_Types].xml".to_string(), content_types),
         ("_rels/.rels".to_string(), root_rels),
         (
             "word/_rels/document.xml.rels".to_string(),
-            rels_xml(&ids, &body_links),
+            rels_xml(&ids, &body_rels),
         ),
     ];
-    if !b.links.is_empty() {
-        // links inside footnotes resolve against the footnotes part
-        let rels = rels_xml(&[], &b.links);
+    if !b.rels.is_empty() {
+        // links and pictures inside footnotes resolve against the footnotes part
+        let rels = rels_xml(&[], &b.rels);
         entries.push(("word/_rels/footnotes.xml.rels".to_string(), rels));
     }
     for (_, kind, xml) in parts {
         entries.push((format!("word/{kind}.xml"), xml));
     }
     entries.push(("word/document.xml".to_string(), document));
-    let entries: Vec<(&str, &[u8])> = entries
+    let mut entries: Vec<(String, &[u8])> = entries
         .iter()
-        .map(|(name, xml)| (name.as_str(), xml.as_bytes()))
+        .map(|(name, xml)| (name.clone(), xml.as_bytes()))
         .collect();
+    for (i, (ext, _, data)) in b.media.iter().enumerate() {
+        entries.push((format!("word/media/image{}.{ext}", i + 1), data));
+    }
+    let entries: Vec<(&str, &[u8])> = entries.iter().map(|(n, d)| (n.as_str(), *d)).collect();
     Ok(OpcPackage::create(&entries)?)
 }
 

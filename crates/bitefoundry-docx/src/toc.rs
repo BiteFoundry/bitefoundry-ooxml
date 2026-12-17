@@ -135,7 +135,7 @@ pub(crate) fn update_save(
     Ok(entries.len())
 }
 
-fn build_patch(
+pub(crate) fn build_patch(
     doc: &DocxDocument,
     entries: &[TocEntryInput],
     opts: &EditOptions,

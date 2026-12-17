@@ -17,7 +17,6 @@ use crate::page_setup::children;
 use crate::reader::{attr, hex_color, next, xml_err, xml_reader};
 use crate::types::{DocxError, SectionSetup, WatermarkAction, WatermarkSpec};
 use crate::HeaderFooterKind::Header;
-use bitefoundry_opc::OpcPackage;
 use quick_xml::events::{BytesStart, Event};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -171,23 +170,15 @@ fn find_marks(xml: &str, part: &str) -> Result<Vec<Found>, DocxError> {
     }
 }
 
+/// The first text watermark of one header or footer part.
+pub(crate) fn read_part(xml: &str, part: &str) -> Result<Option<WatermarkSpec>, DocxError> {
+    Ok(find_marks(xml, part)?.into_iter().next().map(|m| m.spec))
+}
+
 /// The first text watermark in the headers the sections refer to.
-pub(crate) fn read(
-    package: &OpcPackage,
-    sections: &[SectionSetup],
-) -> Result<Option<WatermarkSpec>, DocxError> {
-    let mut seen = HashSet::new();
-    for header in sections.iter().flat_map(|s| &s.header_refs) {
-        let part = header.part_path.as_str();
-        if part.is_empty() || !seen.insert(part) || !package.has_part(part) {
-            continue;
-        }
-        let xml = package.read_part_xml_utf8(part)?;
-        if let Some(mark) = find_marks(&xml, part)?.into_iter().next() {
-            return Ok(Some(mark.spec));
-        }
-    }
-    Ok(None)
+pub(crate) fn first(sections: &[SectionSetup]) -> Option<WatermarkSpec> {
+    let headers = sections.iter().flat_map(|s| &s.header_refs);
+    headers.filter_map(|h| h.watermark.as_ref()).next().cloned()
 }
 
 /// The header paragraph that shows spec, as Word writes a text watermark.
