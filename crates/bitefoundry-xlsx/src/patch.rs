@@ -581,18 +581,19 @@ impl Targets {
     }
 
     /// `live` is the staged workbook; only its sheets with validations need a reread.
+    /// Stop fails the batch; Warning and Information alerts are returned.
     fn validate(
         &self,
         w: &WorkingParts,
         wb: &XlsxWorkbook,
         live: &XlsxWorkbook,
-    ) -> Result<(), XlsxError> {
+    ) -> Result<Vec<ValidationNotice>, XlsxError> {
         let rules = |id| {
             live.sheet(id)
                 .map_or(true, |s| live.parsed[&s.part_path].has_dv)
         };
         if !self.inputs.keys().any(|&(id, _)| rules(id)) {
-            return Ok(());
+            return Ok(vec![]);
         }
         let changes: Vec<_> = self
             .inputs
@@ -600,8 +601,7 @@ impl Targets {
             .map(|(&(id, c), &i)| (i, id, c))
             .collect();
         let live = reader::read_working(&wb.package, w)?;
-        rules::validate_batch(w, &live, &changes)?;
-        Ok(())
+        rules::validate_batch(w, &live, &changes)
     }
 
     fn finish(
@@ -609,9 +609,9 @@ impl Targets {
         w: &mut WorkingParts,
         wb: &XlsxWorkbook,
         live: &XlsxWorkbook,
-        out: &EditOutcome,
+        out: &mut EditOutcome,
     ) -> Result<bool, XlsxError> {
-        self.validate(w, wb, live)?;
+        out.validation_alerts = self.validate(w, wb, live)?;
         self.touched.extend(
             out.edited
                 .iter()
@@ -650,7 +650,7 @@ impl XlsxWorkbook {
                 clear_links(w, self, e, opts.force_unprotect)?;
             }
         }
-        targets.validate(w, self, self)
+        targets.validate(w, self, self).map(drop)
     }
 
     /// Without a `supplied` diff, `defer` clears dependent caches instead of evaluating.
@@ -764,13 +764,35 @@ impl XlsxWorkbook {
         }
         // Cell edits write the workbook part only to set or clear `fullCalcOnLoad`.
         let calc_pr_changed = w.parts.contains_key(&self.workbook_part);
+        // A data table's formula has no cell-edit inverse.
+        let data_table = edits.iter().any(|e| {
+            let (id, range) = match e {
+                XlsxEdit::Set {
+                    sheet_id, coord, ..
+                } => (*sheet_id, CellRange::single(*coord)),
+                XlsxEdit::Clear {
+                    sheet_id, range, ..
+                } => (*sheet_id, *range),
+                _ => return false,
+            };
+            let s = self.info.sheets.iter().find(|s| s.sheet_id == id);
+            s.is_some_and(|s| {
+                (self.parsed[&s.part_path].cells_in(range))
+                    .any(|c| matches!(c.formula_kind, Some(FormulaKind::DataTable { .. })))
+            })
+        });
         let live = staged_live.as_ref().unwrap_or(self);
-        let charts_changed = targets.finish(&mut w, self, live, &batch.outcome)?;
+        let charts_changed = targets.finish(&mut w, self, live, &mut batch.outcome)?;
         let mut patch = self.part_patch(&w.parts)?;
         if opts.strip_signatures && self.info.digitally_signed {
             patch.strip_signatures();
         }
-        if sequential || axis_cleared || charts_changed || calc_pr_changed || patch.strip_signatures
+        if sequential
+            || axis_cleared
+            || charts_changed
+            || calc_pr_changed
+            || data_table
+            || patch.strip_signatures
         {
             batch.replay = BatchReplay::PartDelta {
                 before: BTreeMap::new(),
@@ -857,6 +879,7 @@ impl XlsxWorkbook {
             objects: vec![],
             calc_chain_removed: false,
             deferred_recalc: false,
+            validation_alerts: vec![],
         };
         let mut targets = Targets::default();
         let reapply = edits
@@ -2101,6 +2124,7 @@ impl XlsxWorkbook {
                 recalculated: Vec::new(),
                 calc_chain_removed: chain,
                 deferred_recalc: changed && diff.deferred,
+                validation_alerts: Vec::new(),
             },
             inverse_edits: Vec::new(),
             inverse_calc_diff: CalcDiff::default(),
@@ -2354,13 +2378,14 @@ impl XlsxWorkbook {
         let mut w = WorkingParts::new(&self.package);
         let mut targets = Targets::default();
         targets.cells(&plan, 0);
-        let batch = self.write_plan(&mut w, plan, &diff, opts, false, false, None)?;
-        targets.finish(&mut w, self, self, &batch.outcome)?;
+        let mut batch = self.write_plan(&mut w, plan, &diff, opts, false, false, None)?;
+        targets.finish(&mut w, self, self, &mut batch.outcome)?;
         let patch = self.part_patch(&w.parts)?;
         let EditOutcome {
             mut edited,
             recalculated,
             calc_chain_removed,
+            validation_alerts,
             ..
         } = batch.outcome;
         Ok((
@@ -2369,6 +2394,7 @@ impl XlsxWorkbook {
                 edited: edited.remove(0),
                 recalculated,
                 calc_chain_removed,
+                validation_alerts,
             },
         ))
     }
@@ -3216,18 +3242,20 @@ mod tests {
         }
     }
 
-    fn protected_book(rows: &str) -> XlsxWorkbook {
+    fn sheet_book(content: &str) -> XlsxWorkbook {
         let package = crate::reader::create_blank_package().unwrap();
         let mut patch = PackagePatch::default();
-        patch.replace(
-            "xl/worksheets/sheet1.xml",
-            format!(
-                r#"<worksheet xmlns="{}"><sheetData>{rows}</sheetData><sheetProtection sheet="1"/></worksheet>"#,
-                crate::reader::MAIN
-            ),
-        );
+        let main = crate::reader::MAIN;
+        let sheet = format!(r#"<worksheet xmlns="{main}">{content}</worksheet>"#);
+        patch.replace("xl/worksheets/sheet1.xml", sheet);
         let bytes = package.save_patched_to_bytes(&patch).unwrap();
         XlsxWorkbook::from_bytes(bytes, Default::default()).unwrap()
+    }
+
+    fn protected_book(rows: &str) -> XlsxWorkbook {
+        sheet_book(&format!(
+            r#"<sheetData>{rows}</sheetData><sheetProtection sheet="1"/>"#
+        ))
     }
 
     fn at(s: &str) -> CellCoord {
@@ -3397,5 +3425,40 @@ mod tests {
             let (restored, old) = (wb.package.read_part(name), original.read_part(name));
             assert_eq!(restored.unwrap(), old.unwrap(), "{name}");
         }
+    }
+
+    #[test]
+    fn data_tables_keep_formula_and_cache_through_edits_and_undo() {
+        let table =
+            r#"<c r="B1"><f t="dataTable" ref="B1:B2" dt2D="0" dtr="0" r1="A1"/><v>5</v></c>"#;
+        let mut wb = sheet_book(&format!(
+            r#"<sheetData><row r="1"><c r="A1"><v>2</v></c>{table}</row><row r="2"><c r="B2"><f>A1*3</f><v>6</v></c></row></sheetData>"#
+        ));
+        let sheet = |wb: &XlsxWorkbook| {
+            (wb.package.read_part_xml_utf8("xl/worksheets/sheet1.xml")).unwrap()
+        };
+        let set = |a, n| XlsxEdit::Set {
+            sheet_id: 1,
+            coord: at(a),
+            value: EditValue::Number(n),
+        };
+        #[cfg(feature = "calc")]
+        {
+            let session = crate::calc::CalcSession::open(&wb).unwrap();
+            assert!(session.spill_owners().is_empty());
+        }
+        let (bytes, _) = wb
+            .apply_edits_bytes(&[set("A1", 4.0)], Default::default())
+            .unwrap();
+        let edited = XlsxWorkbook::from_bytes(bytes, Default::default()).unwrap();
+        assert!(sheet(&edited).contains(table), "{}", sheet(&edited));
+        let opts = EditOptions::default();
+        let batch = (wb.apply_in_memory(&[set("B1", 9.0)], &CalcDiff::default(), opts)).unwrap();
+        assert!(!sheet(&wb).contains("dataTable"));
+        let BatchReplay::PartDelta { before, .. } = batch.replay else {
+            panic!("expected part delta")
+        };
+        wb.apply_part_delta(&before, false).unwrap();
+        assert!(sheet(&wb).contains(table));
     }
 }

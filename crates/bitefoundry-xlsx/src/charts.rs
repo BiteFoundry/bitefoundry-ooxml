@@ -480,6 +480,25 @@ fn read_all(w: &WorkingParts, s: &SheetInfo) -> Result<Vec<(ChartInfo, ChartDisp
         })
         .collect()
 }
+pub fn drawing_object_counts(wb: &XlsxWorkbook, sheet_id: u32) -> Result<DrawingObjectCounts> {
+    let w = WorkingParts::new(&wb.package);
+    let mut counts = DrawingObjectCounts::default();
+    let Some((_, path)) = drawing(&w, sheet(wb, sheet_id)?)? else {
+        return Ok(counts);
+    };
+    let x = w.xml(&path)?;
+    let ns = namespaced_elements(&x)?;
+    for object in Node::root(&x, &ns)?.children().flat_map(|a| a.children()) {
+        match object.e.name.as_str() {
+            "pic" => counts.pictures += 1,
+            "sp" => counts.shapes += 1,
+            "cxnSp" => counts.connectors += 1,
+            "grpSp" => counts.groups += 1,
+            _ => {}
+        }
+    }
+    Ok(counts)
+}
 pub fn charts(wb: &XlsxWorkbook, sheet_id: u32) -> Result<Vec<ChartInfo>> {
     Ok(
         read_all(&WorkingParts::new(&wb.package), sheet(wb, sheet_id)?)?
@@ -2167,6 +2186,25 @@ mod tests {
         )
         .unwrap();
         assert!(w.xml(DRAW).unwrap().contains(pic));
+    }
+    #[test]
+    fn drawing_objects_count_top_level_anchors() {
+        let wb = fixture("budget_kr.xlsx");
+        assert_eq!(wb.drawing_object_counts(1).unwrap(), Default::default());
+        let mut w = WorkingParts::new(&wb.package);
+        let objects = "<xdr:oneCellAnchor><xdr:pic/></xdr:oneCellAnchor><xdr:twoCellAnchor><xdr:sp/></xdr:twoCellAnchor><xdr:absoluteAnchor><xdr:grpSp><xdr:sp/><xdr:pic/></xdr:grpSp></xdr:absoluteAnchor><xdr:twoCellAnchor><xdr:cxnSp/></xdr:twoCellAnchor>";
+        let x = w.xml(DRAW).unwrap();
+        w.put(
+            DRAW,
+            x.replace("</xdr:wsDr>", &format!("{objects}</xdr:wsDr>")),
+        );
+        let counts = DrawingObjectCounts {
+            pictures: 1,
+            shapes: 1,
+            connectors: 1,
+            groups: 1,
+        };
+        assert_eq!(reopen(&w).drawing_object_counts(1).unwrap(), counts);
     }
 }
 
