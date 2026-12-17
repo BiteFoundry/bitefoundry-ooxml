@@ -4,7 +4,8 @@
 //! accepted, comment markers cut, hidden text removed and `w:rsid*` stripped. Nothing is written
 //! when a signature, the document protection or an unsupported revision stands in the way.
 
-use crate::edit::splice;
+use crate::edit::{splice, REL};
+use crate::fields::{result_edit, scan_story, FieldKind};
 use crate::page_setup::{children, on};
 use crate::reader::{attr, next, xml_err, xml_reader, Ns};
 use crate::types::{DocxError, EditOptions, ProtectionKind};
@@ -13,7 +14,10 @@ use bitefoundry_opc::{
     parse_relationships, rels_path_for, remove_content_type_override, remove_relationship_by_id,
     resolve_rel_target, strip_utf8_bom, OpcError, OpcPackage, PackagePatch,
 };
-use quick_xml::events::Event;
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::name::{Namespace, ResolveResult};
+use quick_xml::NsReader;
+use quick_xml::XmlVersion;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
@@ -25,7 +29,6 @@ const PROPERTIES: [&str; 3] = [
     "/custom-properties",
 ];
 const THUMBNAIL: &str = "/metadata/thumbnail";
-const STORIES: [&str; 4] = ["/header", "/footer", "/footnotes", "/endnotes"];
 const COMMENT_PARTS: [&str; 5] = [
     "/comments",
     "/commentsExtended",
@@ -71,6 +74,27 @@ pub struct SanitizeOptions {
     pub force_unprotect: bool,
     /// Removes digital signatures; a signed document is refused without it. Off by default.
     pub strip_signatures: bool,
+    /// Custom XML data parts with their properties; content controls bound to them keep the
+    /// text they show. Off by default.
+    pub remove_custom_xml: bool,
+    /// Printer settings parts. Off by default.
+    pub remove_printer_settings: bool,
+    /// The glossary document (building blocks, AutoText) with the parts only it uses. Off by
+    /// default.
+    pub remove_glossary: bool,
+    /// ActiveX controls: their parts and the `<w:control>` elements that refer to them. Off by
+    /// default.
+    pub remove_active_x: bool,
+    /// The settings part's relationship to the attached template (never fetched) and its
+    /// `<w:attachedTemplate>`. Off by default.
+    pub remove_attached_template: bool,
+    /// Document properties inside embedded Office packages. A signed one is refused unless
+    /// `strip_signatures`; an embedded object that is not a ZIP package is left as it is. Off by
+    /// default.
+    pub remove_embedded_properties: bool,
+    /// Empties the cached results of the fields that show document properties (`AUTHOR`,
+    /// `TITLE`, `DOCPROPERTY`, `FILENAME`, ...) in the body, headers and footers. Off by default.
+    pub clear_property_field_caches: bool,
 }
 
 impl Default for SanitizeOptions {
@@ -85,6 +109,13 @@ impl Default for SanitizeOptions {
             accept_revisions: true,
             force_unprotect: false,
             strip_signatures: false,
+            remove_custom_xml: false,
+            remove_printer_settings: false,
+            remove_glossary: false,
+            remove_active_x: false,
+            remove_attached_template: false,
+            remove_embedded_properties: false,
+            clear_property_field_caches: false,
         }
     }
 }
@@ -127,15 +158,29 @@ pub(crate) fn sanitize_save(
 
 /// Refuses what an enforced protection does not allow: `readOnly` and `forms` everything,
 /// `comments` everything but removing comments, `trackedChanges` the changes to document text
-/// (accepting revisions, removing hidden text), which cannot be recorded as tracked changes.
+/// (accepting revisions, removing hidden text, emptying field results), which cannot be recorded
+/// as tracked changes.
 fn check_protection(doc: &DocxDocument, opts: &SanitizeOptions) -> Result<(), DocxError> {
     let active = |p: &&crate::types::DocumentProtection| p.enforced && !opts.force_unprotect;
     let Some(p) = doc.protection().filter(active) else {
         return Ok(());
     };
-    let text = opts.accept_revisions || opts.remove_hidden_text || opts.remove_web_hidden;
-    let beyond_comments =
-        text || opts.remove_properties || opts.remove_thumbnail || opts.remove_rsids;
+    let text = opts.accept_revisions
+        || opts.remove_hidden_text
+        || opts.remove_web_hidden
+        || opts.clear_property_field_caches;
+    let parts = [
+        opts.remove_properties,
+        opts.remove_thumbnail,
+        opts.remove_rsids,
+        opts.remove_custom_xml,
+        opts.remove_printer_settings,
+        opts.remove_glossary,
+        opts.remove_active_x,
+        opts.remove_attached_template,
+        opts.remove_embedded_properties,
+    ];
+    let beyond_comments = text || parts.contains(&true);
     let why = match p.kind {
         ProtectionKind::ReadOnly => "the document is read-only",
         ProtectionKind::Forms => "only form fields may be filled in",
@@ -177,31 +222,58 @@ fn build_patch(
     if opts.remove_thumbnail {
         metadata.push(THUMBNAIL);
     }
-    job.drop_related("", &metadata)?;
+    job.drop_related("", &metadata, false)?;
+    let wanted = [
+        (opts.remove_custom_xml, "/customXml"),
+        (opts.remove_glossary, "/glossaryDocument"),
+        (opts.remove_active_x, "/control"),
+        (opts.remove_printer_settings, "/printerSettings"),
+    ];
+    let kinds: Vec<&str> = wanted.iter().filter(|w| w.0).map(|w| w.1).collect();
+    job.drop_related(main, &kinds, false)?;
+    for settings in job.related(main, &["/settings"])? {
+        if opts.remove_printer_settings {
+            job.drop_related(&settings, &["/printerSettings"], false)?;
+        }
+        if opts.remove_attached_template {
+            // the template is never fetched: its relationship is external
+            job.drop_related(&settings, &["/attachedTemplate"], true)?;
+        }
+    }
+    if opts.remove_embedded_properties {
+        job.embedded_properties()?;
+    }
 
-    let styles = match related(doc, &["/styles"])?.first() {
+    let styles = match job.related(main, &["/styles"])?.first() {
         Some(part) if opts.remove_hidden_text || opts.remove_web_hidden => {
             parse_styles(&doc.package.read_part_xml_utf8(part)?, part)?
         }
         _ => HiddenStyles::default(),
     };
-    job.story(main, &styles)?;
-    for part in related(doc, &STORIES)? {
-        job.story(&part, &styles)?;
+    job.story(main, Some(("body", "/body")), &styles)?;
+    let stories: [(&[&str], _); 3] = [
+        (&["/header"], Some(("hdr", "/hdr"))),
+        (&["/footer"], Some(("ftr", "/ftr"))),
+        (&["/footnotes", "/endnotes"], None),
+    ];
+    for (kinds, root) in stories {
+        for part in job.related(main, kinds)? {
+            job.story(&part, root, &styles)?;
+        }
     }
 
     let mut plain = vec!["/styles", "/numbering", "/settings"];
     if opts.remove_comments {
-        for part in related(doc, &["/comments"])? {
+        for part in job.related(main, &["/comments"])? {
             let kids = children(&doc.package.read_part_xml_utf8(&part)?, &part)?;
             job.outcome.removed_comments += kids.iter().filter(|k| k.name == "comment").count();
         }
-        job.drop_related(main, &COMMENT_PARTS)?;
+        job.drop_related(main, &COMMENT_PARTS, false)?;
     } else {
         plain.push("/comments");
     }
     if opts.remove_rsids {
-        for part in related(doc, &plain)? {
+        for part in job.related(main, &plain)? {
             job.rewrite(&part, |xml, _| Ok(xml))?;
         }
     }
@@ -230,52 +302,38 @@ fn build_patch(
 
 /// A byte span and what replaces it.
 type Cut = (Range<usize>, String);
-/// A relationships part and the `(relationship id, part)` pairs picked from it.
-type Rels<'a> = (&'a str, Vec<(String, String)>);
+/// A relationships part and the `(relationship id, part)` pairs picked from it; the part is
+/// `None` for an external relationship.
+type Rels = (String, Vec<(String, Option<String>)>);
+/// Every relationship type.
+const ANY: [&str; 1] = [""];
 
 /// The package entry named `part`, compared ASCII case-insensitively as OPC part names are.
 fn entry<'a>(package: &'a OpcPackage, part: &str) -> Option<&'a str> {
-    let mut names = package.entry_names().iter();
-    names
-        .find(|name| name.eq_ignore_ascii_case(part))
-        .map(String::as_str)
+    package.find_part_ci(part)
 }
 
-/// `(relationship id, part)` of every internal relationship of `source` whose type ends with one
-/// of `kinds`, and the relationships part they are in.
-fn relationships<'a>(
-    package: &'a OpcPackage,
-    source: &str,
-    kinds: &[&str],
-) -> Result<Option<Rels<'a>>, DocxError> {
-    let Some(rels_part) = entry(package, &rels_path_for(source)) else {
-        return Ok(None);
-    };
-    let mut found = Vec::new();
-    for rel in parse_relationships(rels_part, &package.read_part(rels_part)?)? {
-        let external = rel.target_mode.as_deref();
-        if external.is_some_and(|mode| mode.eq_ignore_ascii_case("External"))
-            || !kinds.iter().any(|kind| rel.rel_type.ends_with(kind))
-        {
-            continue;
-        }
-        found.push((rel.id, resolve_rel_target(source, &rel.target)?));
-    }
-    Ok(Some((rels_part, found)))
+/// `s` without `suffix`, compared ASCII case-insensitively.
+fn strip_suffix_ci<'s>(s: &'s str, suffix: &str) -> Option<&'s str> {
+    let at = s.len().checked_sub(suffix.len())?;
+    let tail = s.get(at..)?;
+    tail.eq_ignore_ascii_case(suffix).then(|| &s[..at])
 }
 
-/// The existing parts the main part relates to by one of `kinds`, each once.
-fn related(doc: &DocxDocument, kinds: &[&str]) -> Result<Vec<String>, DocxError> {
-    let mut parts = Vec::<String>::new();
-    if let Some((_, rels)) = relationships(&doc.package, &doc.main_part, kinds)? {
-        for (_, part) in rels {
-            match entry(&doc.package, &part) {
-                Some(name) if !parts.iter().any(|p| p == name) => parts.push(name.to_string()),
-                _ => {}
-            }
-        }
+fn is_rels(name: &str) -> bool {
+    strip_suffix_ci(name, ".rels").is_some()
+}
+
+/// The part a relationships part belongs to: `word/_rels/document.xml.rels` gives
+/// `word/document.xml`, `_rels/.rels` gives `""`, the package.
+fn rels_source(rels: &str) -> String {
+    let (dir, file) = rels.rsplit_once('/').unwrap_or(("", rels));
+    let dir = strip_suffix_ci(dir, "_rels").map_or(dir, |d| d.trim_end_matches('/'));
+    let file = strip_suffix_ci(file, ".rels").unwrap_or(file);
+    match dir {
+        "" => file.to_string(),
+        dir => format!("{dir}/{file}"),
     }
-    Ok(parts)
 }
 
 struct Job<'a> {
@@ -287,46 +345,214 @@ struct Job<'a> {
 }
 
 impl Job<'_> {
-    /// Drops every part `source` (`""` for the package) relates to by one of `kinds`: the part,
-    /// its relationships part, its content type override and the relationship to it.
-    fn drop_related(&mut self, source: &str, kinds: &[&str]) -> Result<(), DocxError> {
-        let package = &self.doc.package;
-        let Some((rels_part, doomed)) = relationships(package, source, kinds)? else {
+    /// `part` as the job has left it so far: `None` once dropped (or never there).
+    fn read(&self, part: &str) -> Result<Option<Vec<u8>>, DocxError> {
+        let Some(name) = entry(&self.doc.package, part) else {
+            return Ok(None);
+        };
+        if self.patch.removed.contains(name) {
+            return Ok(None);
+        }
+        match self.patch.modified.get(name) {
+            Some(bytes) => Ok(Some(bytes.clone())),
+            None => Ok(Some(self.doc.package.read_part(name)?)),
+        }
+    }
+
+    /// `(relationship id, part)` of every relationship of `source` whose type ends with one of
+    /// `kinds`, external ones only with `external`, and the relationships part they are in.
+    fn relationships(
+        &self,
+        source: &str,
+        kinds: &[&str],
+        external: bool,
+    ) -> Result<Option<Rels>, DocxError> {
+        let rels_part = rels_path_for(source);
+        let Some(rels_part) = entry(&self.doc.package, &rels_part) else {
+            return Ok(None);
+        };
+        let Some(bytes) = self.read(rels_part)? else {
+            return Ok(None);
+        };
+        let mut found = Vec::new();
+        for rel in parse_relationships(rels_part, &bytes)? {
+            if !kinds.iter().any(|kind| rel.rel_type.ends_with(kind)) {
+                continue;
+            }
+            match rel.is_external() {
+                true if external => found.push((rel.id, None)),
+                true => {}
+                false => found.push((rel.id, Some(resolve_rel_target(source, &rel.target)?))),
+            }
+        }
+        Ok(Some((rels_part.to_string(), found)))
+    }
+
+    /// The parts `source` relates to by one of `kinds` that are still there, each once.
+    fn related(&self, source: &str, kinds: &[&str]) -> Result<Vec<String>, DocxError> {
+        let mut parts = Vec::<String>::new();
+        if let Some((_, rels)) = self.relationships(source, kinds, false)? {
+            for part in rels.into_iter().filter_map(|r| r.1) {
+                let name = entry(&self.doc.package, &part);
+                match name.filter(|n| !self.patch.removed.contains(*n)) {
+                    Some(name) if !parts.iter().any(|p| p == name) => parts.push(name.to_string()),
+                    _ => {}
+                }
+            }
+        }
+        Ok(parts)
+    }
+
+    /// Whether a relationships part still there relates to `name`.
+    fn referenced(&self, name: &str) -> Result<bool, DocxError> {
+        for rels in self.doc.package.entry_names().iter().filter(|n| is_rels(n)) {
+            let Some(bytes) = self.read(rels)? else {
+                continue;
+            };
+            let source = rels_source(rels);
+            for rel in parse_relationships(rels, &bytes)? {
+                let target = resolve_rel_target(&source, &rel.target);
+                if !rel.is_external() && target.is_ok_and(|t| t.eq_ignore_ascii_case(name)) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Drops the relationships of `source` (`""` for the package) whose type ends with one of
+    /// `kinds` (external ones too with `external`), the elements of `source` that refer to
+    /// them, and each part they lead to with its relationships part and content type override,
+    /// as well as the parts only it relates to. A part another relationship still leads to stays.
+    fn drop_related(
+        &mut self,
+        source: &str,
+        kinds: &[&str],
+        external: bool,
+    ) -> Result<(), DocxError> {
+        if kinds.is_empty() {
+            return Ok(());
+        }
+        let Some((rels_part, doomed)) = self.relationships(source, kinds, external)? else {
             return Ok(());
         };
         if doomed.is_empty() {
             return Ok(());
         }
-        let mut rels_xml = package.read_part(rels_part)?;
+        let mut rels_xml = self.read(&rels_part)?.unwrap_or_default();
+        let (mut ids, mut queue) = (HashSet::new(), Vec::new());
         for (id, part) in doomed {
             if let Some(cut) = remove_relationship_by_id(&rels_xml, &id)? {
                 rels_xml = cut;
             }
-            if let Some(cut) = remove_content_type_override(&self.types, &part)? {
+            ids.insert(id);
+            queue.extend(part);
+        }
+        self.patch.replace(rels_part, rels_xml);
+        if !source.is_empty() {
+            self.cut_refs(source, &ids)?;
+        }
+        let mut next = 0;
+        while let Some(part) = queue.get(next).cloned() {
+            next += 1;
+            let Some(name) = entry(&self.doc.package, &part).map(str::to_string) else {
+                continue;
+            };
+            if self.patch.removed.contains(&name) || self.referenced(&name)? {
+                continue;
+            }
+            if let Some((rels, owned)) = self.relationships(&name, &ANY, false)? {
+                queue.extend(owned.into_iter().filter_map(|o| o.1));
+                self.patch.remove(rels);
+            }
+            if let Some(cut) = remove_content_type_override(&self.types, &name)? {
                 self.types = cut;
             }
-            if let Some(owned) = entry(package, &rels_path_for(&part)) {
-                self.patch.remove(owned);
+            self.patch.remove(name.clone());
+            if !self.outcome.removed_parts.contains(&name) {
+                self.outcome.removed_parts.push(name);
             }
-            if let Some(name) = entry(package, &part) {
-                self.patch.remove(name);
-                if !self.outcome.removed_parts.iter().any(|p| p == name) {
-                    self.outcome.removed_parts.push(name.to_string());
+        }
+        Ok(())
+    }
+
+    /// Stages `part` without the elements that refer to one of the relationships `ids`.
+    fn cut_refs(&mut self, part: &str, ids: &HashSet<String>) -> Result<(), DocxError> {
+        let Some(bytes) = self.read(part)? else {
+            return Ok(());
+        };
+        let (body, bom) = strip_utf8_bom(&bytes);
+        let xml = std::str::from_utf8(body).map_err(|e| xml_err(part, e))?;
+        let refers = |_: Ns, e: &BytesStart, reader: &NsReader<&[u8]>| {
+            e.attributes().flatten().any(|a| {
+                let ns = reader.resolver().resolve_attribute(a.key).0;
+                let value = a.normalized_value(XmlVersion::Implicit1_0);
+                ns == ResolveResult::Bound(Namespace(REL))
+                    && value.is_ok_and(|v| ids.contains(v.as_ref()))
+            })
+        };
+        let cut = cut_elements(xml, part, refers)?;
+        if cut != xml {
+            let name = entry(&self.doc.package, part).unwrap_or(part).to_string();
+            self.patch
+                .replace(name, [&bytes[..bom], cut.as_bytes()].concat());
+        }
+        Ok(())
+    }
+
+    /// Takes the document properties out of every embedded OOXML package (`package` and
+    /// `oleObject` relationships of any part). An embedded object that is not a ZIP package is
+    /// left as it is; a signed one is refused unless signatures are stripped.
+    fn embedded_properties(&mut self) -> Result<(), DocxError> {
+        let package = &self.doc.package;
+        let mut embedded = Vec::<String>::new();
+        for rels in package.entry_names().iter().filter(|n| is_rels(n)) {
+            let source = rels_source(rels);
+            for (_, part) in self
+                .relationships(&source, &["/package", "/oleObject"], false)?
+                .map(|r| r.1)
+                .unwrap_or_default()
+            {
+                let name = part.as_deref().and_then(|p| entry(package, p));
+                if let Some(name) = name.filter(|n| !embedded.iter().any(|e| e == n)) {
+                    embedded.push(name.to_string());
                 }
             }
         }
-        self.patch.replace(rels_part, rels_xml);
+        for name in embedded {
+            let Some(bytes) = self.read(&name)? else {
+                continue;
+            };
+            if !bytes.starts_with(b"PK\x03\x04") {
+                continue;
+            }
+            let inner = OpcPackage::from_bytes(bytes, package.config())?;
+            let Some(mut patch) = properties_patch(&inner)? else {
+                continue;
+            };
+            if let Some(why) = inner.is_digitally_signed()? {
+                if !self.opts.strip_signatures {
+                    let why = format!("embedded package {name}: {why}");
+                    return Err(DocxError::Opc(OpcError::DigitallySigned(why)));
+                }
+                patch.strip_signatures();
+            }
+            self.patch
+                .replace(name, inner.save_patched_to_bytes(&patch)?);
+        }
         Ok(())
     }
 
     /// Stages `part` as `scrub` leaves it, then without revision save ids when those are to go.
-    /// A leading byte order mark is kept; an unchanged part is not staged.
+    /// A leading byte order mark is kept; an unchanged or dropped part is not staged.
     fn rewrite(
         &mut self,
         part: &str,
         scrub: impl FnOnce(String, &mut SanitizeOutcome) -> Result<String, DocxError>,
     ) -> Result<(), DocxError> {
-        let bytes = self.doc.package.read_part(part)?;
+        let Some(bytes) = self.read(part)? else {
+            return Ok(());
+        };
         let (body, bom) = strip_utf8_bom(&bytes);
         let original = std::str::from_utf8(body).map_err(|e| xml_err(part, e))?;
         let mut xml = scrub(original.to_string(), &mut self.outcome)?;
@@ -343,8 +569,15 @@ impl Job<'_> {
         Ok(())
     }
 
-    /// One story: revisions accepted, then comment markers and hidden text cut.
-    fn story(&mut self, part: &str, styles: &HiddenStyles) -> Result<(), DocxError> {
+    /// One story: revisions accepted, then property field results emptied (in the body, a
+    /// header or a footer, whose root element and path `root` gives), data bindings to removed
+    /// custom XML cut, then comment markers and hidden text cut.
+    fn story(
+        &mut self,
+        part: &str,
+        root: Option<(&'static str, &'static str)>,
+        styles: &HiddenStyles,
+    ) -> Result<(), DocxError> {
         let opts = self.opts;
         self.rewrite(part, |mut xml, outcome| {
             if opts.accept_revisions {
@@ -358,6 +591,16 @@ impl Job<'_> {
                 outcome.accepted_revisions += accepted;
                 xml = String::from_utf8(out).map_err(|e| xml_err(part, e))?;
             }
+            if let (true, Some((root, prefix))) = (opts.clear_property_field_caches, root) {
+                xml = clear_property_fields(&xml, part, root, prefix)?;
+            }
+            if opts.remove_custom_xml && xml.contains("dataBinding") {
+                // the controls keep the text they show, no longer bound to a removed store
+                let binding = |ns, e: &BytesStart, _: &NsReader<&[u8]>| {
+                    ns == Ns::W && e.local_name().as_ref() == "dataBinding"
+                };
+                xml = cut_elements(&xml, part, binding)?;
+            }
             if opts.remove_comments || opts.remove_hidden_text || opts.remove_web_hidden {
                 let (cuts, hidden_runs) = scrub_story(&xml, part, opts, styles)?;
                 outcome.removed_hidden_runs += hidden_runs;
@@ -366,6 +609,127 @@ impl Job<'_> {
             Ok(xml)
         })
     }
+}
+
+/// `xml` without each element (and its content) that `doomed` picks.
+fn cut_elements(
+    xml: &str,
+    part: &str,
+    mut doomed: impl FnMut(Ns, &BytesStart, &NsReader<&[u8]>) -> bool,
+) -> Result<String, DocxError> {
+    let (mut reader, mut cuts) = (xml_reader(xml), Vec::<Cut>::new());
+    // the element being cut: where it starts and its depth
+    let (mut depth, mut open) = (0usize, None);
+    loop {
+        let start = reader.buffer_position() as usize;
+        let (ns, event) = next(&mut reader, part)?;
+        let end = reader.buffer_position() as usize;
+        match &event {
+            Event::Start(e) | Event::Empty(e) => {
+                let empty = matches!(event, Event::Empty(_));
+                match (open.is_none() && doomed(ns, e, &reader), empty) {
+                    (true, true) => cuts.push((start..end, String::new())),
+                    (true, false) => open = Some((start, depth)),
+                    _ => {}
+                }
+                depth += usize::from(!empty);
+            }
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                if let Some((from, _)) = open.filter(|o| o.1 == depth) {
+                    cuts.push((from..end, String::new()));
+                    open = None;
+                }
+            }
+            Event::Eof => return Ok(splice(xml, cuts)),
+            _ => {}
+        }
+    }
+}
+
+/// The patch that drops the document properties of `package`; `None` when it has none.
+fn properties_patch(package: &OpcPackage) -> Result<Option<PackagePatch>, DocxError> {
+    let (Some(rels), Some(ct)) = (
+        package.find_part_ci("_rels/.rels"),
+        package.find_part_ci(CONTENT_TYPES),
+    ) else {
+        return Ok(None);
+    };
+    let mut rels_xml = package.read_part(rels)?;
+    let mut types = package.read_part(ct)?;
+    let mut patch = PackagePatch::default();
+    for rel in parse_relationships(rels, &rels_xml.clone())? {
+        if rel.is_external() || !PROPERTIES.iter().any(|kind| rel.rel_type.ends_with(kind)) {
+            continue;
+        }
+        if let Some(cut) = remove_relationship_by_id(&rels_xml, &rel.id)? {
+            rels_xml = cut;
+        }
+        let part = resolve_rel_target("", &rel.target)?;
+        if let Some(cut) = remove_content_type_override(&types, &part)? {
+            types = cut;
+        }
+        if let Some(name) = package.find_part_ci(&part) {
+            patch.remove(name);
+        }
+    }
+    if patch.removed.is_empty() {
+        return Ok(None);
+    }
+    patch.replace(rels, rels_xml);
+    patch.replace(ct, types);
+    Ok(Some(patch))
+}
+
+/// Keywords of the fields whose result shows a document property or the file's identity.
+const PROPERTY_FIELDS: [&str; 18] = [
+    "AUTHOR",
+    "COMMENTS",
+    "CREATEDATE",
+    "DOCPROPERTY",
+    "EDITTIME",
+    "FILENAME",
+    "INFO",
+    "KEYWORDS",
+    "LASTSAVEDBY",
+    "PRINTDATE",
+    "REVNUM",
+    "SAVEDATE",
+    "SUBJECT",
+    "TEMPLATE",
+    "TITLE",
+    "USERADDRESS",
+    "USERINITIALS",
+    "USERNAME",
+];
+
+/// `xml` with the cached result of every property field emptied (a field inside one already
+/// emptied goes with it).
+fn clear_property_fields(
+    xml: &str,
+    part: &str,
+    root: &'static str,
+    prefix: &'static str,
+) -> Result<String, DocxError> {
+    if !xml.contains("instr") {
+        return Ok(xml.to_string());
+    }
+    let scan = scan_story(part, xml, root, prefix)?;
+    let (mut edits, mut done) = (Vec::new(), Vec::new());
+    for field in &scan.fields {
+        let FieldKind::Other(keyword) = &field.kind else {
+            continue;
+        };
+        if !PROPERTY_FIELDS.contains(&keyword.as_str())
+            || field.result.is_empty()
+            || field.is_contained(&scan, &done)
+        {
+            continue;
+        }
+        edits.push(result_edit(xml, &scan, field, "")?);
+        done.push(field.span(&scan));
+    }
+    Ok(splice(xml, edits))
 }
 
 /// `<w:vanish>` (0) and `<w:webHidden>` (1) as one `<w:rPr>` sets them; `None` inherits.

@@ -14,9 +14,13 @@
 use crate::edit::{check_chars, invalid, replace_xml_attr, splice, Batch, EditRoot};
 use crate::fields::{esc_attr, evaluate_date, run_xml};
 use crate::page_setup::{children, on, Kid};
-use crate::reader::{decode_ref, is_opaque, next, xml_err, xml_reader, Mark, Ns, Tracker};
+use crate::reader::{attr, decode_ref, is_opaque, next, xml_err, xml_reader, Mark, Ns, Tracker};
 use crate::types::{DocxError, SdtControl, SdtInsertKind, SdtKind, SdtLock, SdtOption, SdtValue};
+use bitefoundry_opc::{
+    parse_relationships, rels_path_for, resolve_rel_target, strip_utf8_bom, xml_escape_text,
+};
 use quick_xml::events::Event;
+use quick_xml::name::{Namespace, ResolveResult};
 use std::ops::Range;
 
 /// What a control's `<w:sdtContent>` may hold, from where the control stands.
@@ -751,9 +755,11 @@ fn content_edits(
     }])
 }
 
-/// Sets the value of the control selector names, on the main part as xml has it.
+/// Sets the value of the control selector names, on the main part as xml has it. A control
+/// bound to custom XML also gets the value written into the bound element of its store, staged
+/// on `batch` with the main part.
 pub(crate) fn apply_set_sdt_value(
-    batch: &Batch<'_>,
+    batch: &mut Batch<'_>,
     xml: &str,
     selector: &str,
     value: &SdtValue,
@@ -762,12 +768,10 @@ pub(crate) fn apply_set_sdt_value(
     let sdts = scan(xml, part, EditRoot::Body)?;
     let s = find(&sdts, selector)?;
     let c = &s.control;
-    if c.data_bound {
-        return Err(DocxError::Unsupported(
-            "custom XML data-bound content control cannot be edited without updating its customXml store"
-                .to_string(),
-        ));
-    }
+    let bound = match c.data_bound {
+        true => Some(bound_node(batch, xml, s)?),
+        false => None,
+    };
     if matches!(c.lock, SdtLock::ContentLocked | SdtLock::SdtContentLocked) {
         return invalid(format!(
             "{}: the content control is locked against content changes (w:lock)",
@@ -783,6 +787,8 @@ pub(crate) fn apply_set_sdt_value(
         found.ok_or_else(|| xml_err(part, format!("{}: no <w:{}>", c.target, names[0])))
     };
     let mut edits = Vec::new();
+    // what the custom XML store holds for the value
+    let mut stored_value = None;
     let text = match (&c.kind, value) {
         (
             SdtKind::Checkbox {
@@ -793,6 +799,7 @@ pub(crate) fn apply_set_sdt_value(
             SdtValue::Checkbox(checked),
         ) => {
             edits.push(checkbox_edit(xml, part, kid(&["checkbox"])?, *checked)?);
+            stored_value = Some(checked.to_string());
             match checked {
                 true => checked_char.clone(),
                 false => unchecked_char.clone(),
@@ -817,6 +824,7 @@ pub(crate) fn apply_set_sdt_value(
             check_chars(&stored)?;
             let list = kid(&["dropDownList", "comboBox"])?;
             edits.push(attr_edit(xml, list, "lastValue", &stored));
+            stored_value = Some(stored);
             shown
         }
         (
@@ -832,6 +840,7 @@ pub(crate) fn apply_set_sdt_value(
             };
             let formatted = evaluate_date(format.as_deref(), &full)?;
             edits.push(attr_edit(xml, kid(&["date"])?, "fullDate", &full));
+            stored_value = Some(full);
             display_text.clone().unwrap_or(formatted)
         }
         (SdtKind::PlainText | SdtKind::RichText, SdtValue::Text(text)) => text.clone(),
@@ -848,5 +857,316 @@ pub(crate) fn apply_set_sdt_value(
         edits.push((prompt.range.clone(), String::new()));
     }
     edits.extend(content_edits(xml, part, s, &text, real)?);
+    if let Some(node) = bound {
+        node.write(batch, stored_value.as_deref().unwrap_or(&text))?;
+    }
     Ok(splice(xml, edits))
+}
+
+/// Deletes the control selector names, on the main part as xml has it: what its
+/// `<w:sdtContent>` holds stays in its place with `keep_content`, otherwise it goes too.
+pub(crate) fn apply_delete_sdt(
+    batch: &mut Batch<'_>,
+    xml: &str,
+    selector: &str,
+    keep_content: bool,
+) -> Result<String, DocxError> {
+    let sdts = scan(xml, batch.main, EditRoot::Body)?;
+    let s = find(&sdts, selector)?;
+    let target = &s.control.target;
+    let deletable = |lock| !matches!(lock, SdtLock::SdtLocked | SdtLock::SdtContentLocked);
+    let content_locked = |lock| matches!(lock, SdtLock::ContentLocked | SdtLock::SdtContentLocked);
+    if !deletable(s.control.lock) {
+        return invalid(format!(
+            "{target}: the content control is locked against deletion (w:lock)"
+        ));
+    }
+    if content_locked(s.control.lock) && !keep_content {
+        return invalid(format!(
+            "{target}: the content control is locked against content changes (w:lock); delete it with keep_content to keep what it holds"
+        ));
+    }
+    let holds = |outer: &Range<usize>, inner: &Range<usize>| {
+        outer.start <= inner.start && inner.end <= outer.end
+    };
+    for o in sdts.iter().filter(|o| o.range != s.range) {
+        let other = &o.control.target;
+        if holds(&o.range, &s.range) && content_locked(o.control.lock) {
+            return invalid(format!(
+                "{target} is inside content control {other}, which is locked against content changes (w:lock)"
+            ));
+        }
+        if !keep_content && holds(&s.range, &o.range) && !deletable(o.control.lock) {
+            return invalid(format!(
+                "{target} holds content control {other}, which is locked against deletion (w:lock); delete it with keep_content to keep what it holds"
+            ));
+        }
+    }
+    let whole = &xml[s.range.clone()];
+    if !keep_content && s.level == Level::Other {
+        return invalid(format!(
+            "{target}: a content control around table rows or cells is only deleted with keep_content; delete the rows or cells themselves"
+        ));
+    }
+    if !keep_content && whole.contains("<w:sectPr") {
+        return invalid(format!(
+            "{target} holds a section break; delete it with keep_content to keep the section"
+        ));
+    }
+    let kept = match (keep_content, s.content.clone()) {
+        (true, Some(c)) => {
+            let raw = &xml[c];
+            let open = tag_end(raw);
+            match open == raw.len() {
+                true => "",
+                false => &raw[open..raw.rfind("</").unwrap_or(raw.len())],
+            }
+        }
+        _ => "",
+    };
+    // a table cell (and the body, and a block control) has to end with a paragraph
+    let ends = ["</w:tc>", "</w:sdtContent>", "</w:body>", "<w:sectPr"];
+    let last = ends
+        .iter()
+        .any(|e| xml[s.range.end..].trim_start().starts_with(e));
+    let before = xml[..s.range.start].trim_end();
+    let after_para = before.ends_with("</w:p>") || before.ends_with("<w:p/>");
+    let filler = s.level == Level::Block && kept.trim().is_empty() && last && !after_para;
+    if !keep_content {
+        crate::orphan_gc::record_span(batch, xml, &s.range)?;
+    }
+    let new = if filler { "<w:p/>" } else { kept };
+    Ok(splice(xml, vec![(s.range.clone(), new.to_string())]))
+}
+
+// ---- custom XML data binding ----
+
+const NO_STORE: &str =
+    "custom XML data-bound content control cannot be edited without updating its customXml store";
+
+/// The element of a custom XML part a control's `<w:dataBinding>` names, as the batch has it.
+struct BoundNode {
+    part: String,
+    bom: usize,
+    xml: String,
+    /// what holds the element's text; the whole element when it is written empty (`<a/>`)
+    span: Range<usize>,
+    empty: bool,
+}
+
+impl BoundNode {
+    fn write(self, batch: &mut Batch<'_>, value: &str) -> Result<(), DocxError> {
+        check_chars(value)?;
+        let text = xml_escape_text(value);
+        let new = match self.empty {
+            true => {
+                let tag = &self.xml[self.span.clone()];
+                let open = tag.trim_end_matches("/>").trim_end();
+                let name = open[1..]
+                    .split([' ', '\t', '\r', '\n'])
+                    .next()
+                    .unwrap_or_default();
+                format!("{open}>{text}</{name}>")
+            }
+            false => text.into_owned(),
+        };
+        let mut bytes = "\u{feff}".as_bytes()[..self.bom].to_vec();
+        bytes.extend(splice(&self.xml, vec![(self.span, new)]).into_bytes());
+        batch.stage_part(self.part, bytes);
+        Ok(())
+    }
+}
+
+/// Finds the element the `<w:dataBinding>` of `s` names: the store is the custom XML part
+/// related from the main part whose `customXmlProps` part carries the binding's
+/// `w:storeItemID`, and the XPath has to be a plain path of elements, each step at most `[1]`,
+/// that names exactly one element holding only text.
+fn bound_node(batch: &Batch<'_>, xml: &str, s: &RawSdt) -> Result<BoundNode, DocxError> {
+    let (main, target) = (batch.main, s.control.target.as_str());
+    let pr = s.pr.clone().map(|pr| kids_at(xml, main, pr)).transpose()?;
+    let binding = pr.iter().flatten().find(|k| k.name == "dataBinding");
+    let get = |local: &str| binding.and_then(|b| b.attr(local)).map(unescaped);
+    let Some(store) = get("storeItemID") else {
+        return Err(DocxError::Unsupported(NO_STORE.to_string()));
+    };
+    let xpath = get("xpath").unwrap_or_default();
+    let steps = xpath_steps(&xpath, &get("prefixMappings").unwrap_or_default())
+        .ok_or_else(|| {
+            DocxError::InvalidEdit(format!(
+                "{target}: the data binding XPath {xpath:?} is not a path of elements with at most a [1] index each; nothing written"
+            ))
+        })?;
+    let item_id = |s: &str| s.trim().trim_matches(['{', '}']).to_ascii_lowercase();
+    let mut stores = Vec::new();
+    for rel in batch.main_rels()? {
+        if !rel.rel_type.ends_with("/customXml") {
+            continue;
+        }
+        let item = resolve_rel_target(main, &rel.target)?;
+        let item_rels = rels_path_for(&item);
+        let Some(rels) = batch.read_part_pending(&item_rels)? else {
+            continue;
+        };
+        for p in parse_relationships(&item_rels, &rels)? {
+            if p.is_external() || !p.rel_type.ends_with("/customXmlProps") {
+                continue;
+            }
+            let props = resolve_rel_target(&item, &p.target)?;
+            let Some(bytes) = batch.read_part_pending(&props)? else {
+                continue;
+            };
+            let id = root_attr(&utf8(&props, &bytes)?.1, &props, "itemID")?;
+            if id.is_some_and(|id| item_id(&id) == item_id(&store)) && !stores.contains(&item) {
+                stores.push(item.clone());
+            }
+        }
+    }
+    let part = match stores.as_slice() {
+        [one] => one.clone(),
+        [] => return Err(DocxError::Unsupported(NO_STORE.to_string())),
+        many => {
+            return invalid(format!(
+                "{target}: custom XML store {store} is carried by {} parts ({}); nothing written",
+                many.len(),
+                many.join(", ")
+            ))
+        }
+    };
+    let bytes = batch.read_part_pending(&part)?.unwrap_or_default();
+    let (bom, item_xml) = utf8(&part, &bytes)?;
+    let (span, empty) = find_node(&item_xml, &part, &steps)?.ok_or_else(|| {
+        DocxError::InvalidEdit(format!(
+            "{target}: the data binding XPath {xpath:?} does not name exactly one element holding only text in {part}; nothing written"
+        ))
+    })?;
+    Ok(BoundNode {
+        part,
+        bom,
+        xml: item_xml,
+        span,
+        empty,
+    })
+}
+
+/// A part's bytes as text after its UTF-8 BOM, with the BOM's length.
+fn utf8(part: &str, bytes: &[u8]) -> Result<(usize, String), DocxError> {
+    let (body, bom) = strip_utf8_bom(bytes);
+    let text = String::from_utf8(body.to_vec()).map_err(|e| xml_err(part, e))?;
+    Ok((bom, text))
+}
+
+/// The attribute with local name `local` of the root element of `xml`.
+fn root_attr(xml: &str, part: &str, local: &str) -> Result<Option<String>, DocxError> {
+    let mut reader = xml_reader(xml);
+    loop {
+        match next(&mut reader, part)?.1 {
+            Event::Start(e) | Event::Empty(e) => return Ok(attr(&e, local)),
+            Event::Eof => return Ok(None),
+            _ => {}
+        }
+    }
+}
+
+/// One step of a binding XPath: namespace (`None`: no namespace), local name, and whether it
+/// picks the first of its siblings by that name (`[1]`).
+type Step = (Option<String>, String, bool);
+
+/// The steps of `xpath`, with the prefixes `mappings` (`xmlns:ns0='uri' ...`) declares;
+/// `None` for anything but `/a[1]/b[1]...` (predicates, functions, axes, wildcards).
+fn xpath_steps(xpath: &str, mappings: &str) -> Option<Vec<Step>> {
+    let mut prefixes = Vec::new();
+    for decl in mappings.split("xmlns:").skip(1) {
+        let (prefix, rest) = decl.split_once('=')?;
+        let rest = rest.trim_start();
+        let quote = rest.chars().next().filter(|q| matches!(q, '\'' | '"'))?;
+        let uri = rest[1..].split(quote).next()?;
+        prefixes.push((prefix.trim(), uri));
+    }
+    let name_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':');
+    let mut steps = Vec::new();
+    for step in xpath.trim().strip_prefix('/')?.split('/') {
+        let (name, first) = match step.strip_suffix("[1]") {
+            Some(name) => (name, true),
+            None => (step, false),
+        };
+        if name.is_empty() || !name.chars().all(name_char) {
+            return None;
+        }
+        let (ns, local) = match name.split_once(':') {
+            Some((prefix, local)) => {
+                let uri = prefixes.iter().find(|p| p.0 == prefix)?.1;
+                (Some(uri.to_string()), local)
+            }
+            None => (None, name),
+        };
+        if local.is_empty() || local.contains(':') {
+            return None;
+        }
+        steps.push((ns, local.to_string(), first));
+    }
+    Some(steps)
+}
+
+/// The span of the text the element `steps` names holds (the whole element when it is empty,
+/// with `true`). `None` when no element, or more than one, matches, or the one that does
+/// holds an element.
+fn find_node(
+    xml: &str,
+    part: &str,
+    steps: &[Step],
+) -> Result<Option<(Range<usize>, bool)>, DocxError> {
+    let mut reader = xml_reader(xml);
+    // open elements; the first `on` of them are the path so far
+    let (mut depth, mut on) = (0usize, 0usize);
+    let mut seen = vec![0usize; steps.len()];
+    let (mut inside, mut found) = (None, None);
+    loop {
+        let start = reader.buffer_position() as usize;
+        let (ns, event) = reader.read_resolved_event().map_err(|e| xml_err(part, e))?;
+        // `Some(None)` for no namespace, `None` for an undeclared prefix
+        let ns = match ns {
+            ResolveResult::Bound(Namespace(n)) => Some(Some(n.to_owned())),
+            ResolveResult::Unbound => Some(None),
+            ResolveResult::Unknown(_) => None,
+        };
+        let end = reader.buffer_position() as usize;
+        match &event {
+            Event::Start(e) | Event::Empty(e) => {
+                depth += 1;
+                let empty = matches!(event, Event::Empty(_));
+                if inside.is_some() {
+                    // the element holds an element, not only text
+                    return Ok(None);
+                }
+                if depth == on + 1 && depth <= steps.len() {
+                    let (want_ns, local, first) = &steps[depth - 1];
+                    if ns.as_ref() == Some(want_ns) && e.local_name().as_ref() == local {
+                        seen[depth - 1] += 1;
+                        match seen[depth - 1] {
+                            1 if depth == steps.len() && empty => found = Some((start..end, true)),
+                            1 if depth == steps.len() => inside = Some(end),
+                            1 => {}
+                            _ if *first => {}
+                            _ => return Ok(None),
+                        }
+                        if seen[depth - 1] == 1 && !empty {
+                            on = depth;
+                        }
+                    }
+                }
+                depth -= usize::from(empty);
+            }
+            Event::End(_) => {
+                if depth == on && on > 0 {
+                    if let Some(open) = inside.take() {
+                        found = Some((open..start, false));
+                    }
+                    on -= 1;
+                }
+                depth -= 1;
+            }
+            Event::Eof => return Ok(found),
+            _ => {}
+        }
+    }
 }

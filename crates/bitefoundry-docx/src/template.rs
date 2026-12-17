@@ -23,6 +23,15 @@ pub(crate) fn instantiate_bytes(
     keep_macros: bool,
     opts: &EditOptions,
 ) -> Result<Vec<u8>, DocxError> {
+    let patch = build_patch(doc, keep_macros, opts)?;
+    Ok(doc.package.save_patched_to_bytes(&patch)?)
+}
+
+pub(crate) fn build_patch(
+    doc: &DocxDocument,
+    keep_macros: bool,
+    opts: &EditOptions,
+) -> Result<PackagePatch, DocxError> {
     let mut patch = PackagePatch::default();
     let mut types = doc.package.read_part(CONTENT_TYPES)?;
     if !keep_macros {
@@ -41,7 +50,7 @@ pub(crate) fn instantiate_bytes(
         patch.strip_signatures();
     }
     crate::protection::strip_if_forced(doc, opts, &mut patch)?;
-    Ok(doc.package.save_patched_to_bytes(&patch)?)
+    Ok(patch)
 }
 
 /// Writes the instantiated document to `dst`, which must not exist yet; a `.docm` destination

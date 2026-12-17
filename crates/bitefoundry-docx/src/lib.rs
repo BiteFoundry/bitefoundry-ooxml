@@ -480,6 +480,28 @@ impl DocxDocument {
         merge::merge_bytes(self, vars, opts)
     }
 
+    /// Runs every check [`Self::merge_record_bytes`] runs (protection, the record's values,
+    /// missing values, and the OPC signature, part and package checks of the merged package)
+    /// without producing anything.
+    pub fn merge_record_validate(
+        &self,
+        vars: &BTreeMap<String, String>,
+        opts: &MergeOptions,
+    ) -> Result<MergeOutcome, DocxError> {
+        Ok(merge::merge_in_memory(self, vars, opts)?.1)
+    }
+
+    /// [`Self::merge_record_bytes`] applied in memory: the merged document, with this
+    /// document's OPC limits and no source path (it is a new document, not this one).
+    pub fn merge_record_in_memory(
+        &self,
+        vars: &BTreeMap<String, String>,
+        opts: &MergeOptions,
+    ) -> Result<(Self, MergeOutcome), DocxError> {
+        let (package, outcome) = merge::merge_in_memory(self, vars, opts)?;
+        Ok((reader::load_document(package, None)?, outcome))
+    }
+
     /// [`Self::merge_record_bytes`] written atomically to `dst`, which must not be the file this
     /// document was opened from. On any failure `dst` is left untouched.
     pub fn merge_record_save(
@@ -506,6 +528,21 @@ impl DocxDocument {
         opts: &EditOptions,
     ) -> Result<(Vec<u8>, usize), DocxError> {
         toc::update_bytes(self, entries, opts)
+    }
+
+    /// [`Self::update_toc_bytes`] applied in memory, returning the updated document (with the
+    /// same source path and OPC limits) and the number of entries written.
+    pub fn update_toc_in_memory(
+        &self,
+        entries: &[TocEntryInput],
+        opts: &EditOptions,
+    ) -> Result<(Self, usize), DocxError> {
+        let patch = toc::build_patch(self, entries, opts)?;
+        let package = self.package.apply_patch_in_memory(&patch)?;
+        Ok((
+            reader::load_document(package, self.source_path.clone())?,
+            entries.len(),
+        ))
     }
 
     /// [`Self::update_toc_bytes`] written atomically to `dst` (which may be the source file).
@@ -666,6 +703,17 @@ impl DocxDocument {
         opts: &EditOptions,
     ) -> Result<Vec<u8>, DocxError> {
         template::instantiate_bytes(self, keep_macros, opts)
+    }
+
+    /// [`Self::instantiate_template_bytes`] applied in memory: the new document, with this
+    /// template's OPC limits and no source path (saving it never overwrites the template).
+    pub fn instantiate_template_in_memory(
+        &self,
+        keep_macros: bool,
+        opts: &EditOptions,
+    ) -> Result<Self, DocxError> {
+        let patch = template::build_patch(self, keep_macros, opts)?;
+        reader::load_document(self.package.apply_patch_in_memory(&patch)?, None)
     }
 
     /// [`Self::instantiate_template_bytes`] written to `dst`, which must not exist yet (an

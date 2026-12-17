@@ -209,6 +209,7 @@ fn is_story_edit_allowed(edit: &DocEdit) -> bool {
         | DocEdit::EditNote { .. }
         | DocEdit::DeleteNote { .. }
         | DocEdit::SetSdtValue { .. }
+        | DocEdit::DeleteSdt { .. }
         | DocEdit::SetWatermark { .. }
         | DocEdit::SetSectionColumns { .. }
         | DocEdit::SetTextboxText { .. }
@@ -596,6 +597,7 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
         | DocEdit::DeleteComment { .. }
         | DocEdit::DeleteNote { .. }
         | DocEdit::SetSdtValue { .. }
+        | DocEdit::DeleteSdt { .. }
         | DocEdit::SetWatermark { .. }
         | DocEdit::SetTrackRevisions { .. }
         | DocEdit::SetDocumentProtection { .. } => return Ok(()),
@@ -3372,6 +3374,10 @@ impl Batch<'_> {
             DocEdit::SetSdtValue { selector, value } => {
                 crate::sdt::apply_set_sdt_value(self, xml, selector, value)
             }
+            DocEdit::DeleteSdt {
+                selector,
+                keep_content,
+            } => crate::sdt::apply_delete_sdt(self, xml, selector, *keep_content),
             DocEdit::SetWatermark {
                 section_index,
                 action,
@@ -4131,7 +4137,7 @@ pub(crate) const WP: &str =
     "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
 pub(crate) const DRAWING_MAIN: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 
-fn inline_drawing_xml(id: u64, rel_id: &str, cx: u64, cy: u64, name: &str) -> String {
+pub(crate) fn inline_drawing_xml(id: u64, rel_id: &str, cx: u64, cy: u64, name: &str) -> String {
     let name = escape(name);
     format!(
         r#"<w:drawing><wp:inline xmlns:wp="{WP}" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="{id}" name="{name}" descr="{name}"/><a:graphic xmlns:a="{DRAWING_MAIN}"><a:graphicData uri="{DML}/picture"><pic:pic xmlns:pic="{DML}/picture"><pic:nvPicPr><pic:cNvPr id="0" name="{name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip xmlns:r="{REL}" r:embed="{rel_id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>"#
@@ -4264,7 +4270,7 @@ const MAX_NATURAL_EMU: u64 = 5_715_000;
 
 /// The size in EMU a picture of `w_px` x `h_px` is shown at: as asked, with a missing side
 /// following the aspect ratio, or the 96 dpi natural size scaled down to fit the page width.
-fn image_extent(
+pub(crate) fn image_extent(
     w_px: u32,
     h_px: u32,
     width: Option<u64>,
@@ -4291,7 +4297,7 @@ fn image_extent(
 
 /// Pixel size and MIME type of an image, read from its header; `ext` (lowercase, no dot) has to
 /// name the format the bytes are in.
-fn image_size(bytes: &[u8], ext: &str) -> Result<(u32, u32, &'static str), DocxError> {
+pub(crate) fn image_size(bytes: &[u8], ext: &str) -> Result<(u32, u32, &'static str), DocxError> {
     let bad = |what: &str| DocxError::InvalidImage(format!(".{ext}: {what}"));
     let at = |range: Range<usize>| bytes.get(range).ok_or_else(|| bad("the header is cut off"));
     let be16 = |i: usize| at(i..i + 2).map(|b| u32::from(u16::from_be_bytes([b[0], b[1]])));

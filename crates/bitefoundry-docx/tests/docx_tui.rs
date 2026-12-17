@@ -1083,3 +1083,45 @@ fn from_document_wires_the_documents_blocks_comments_charts_and_notes() {
     render(viewer, &mut state, 20, 4);
     assert_eq!(state.total_lines, doc.blocks().len().max(1) * 2 - 1);
 }
+
+#[test]
+fn the_active_match_names_its_line_and_the_block_it_is_in() {
+    let theme = bitefoundry_theme::midnight_dark();
+    let cell = "/body/tbl[1]/tr[1]/tc[2]/p[1]";
+    let blocks = [
+        para("/body/p[1]", "alpha one"),
+        table(
+            "/body/tbl[1]",
+            vec![vec![
+                vec![para("/body/tbl[1]/tr[1]/tc[1]/p[1]", "x")],
+                vec![para(cell, "alpha cell")],
+            ]],
+        ),
+        para("/body/p[2]", "two alpha"),
+    ];
+    let mut state = DocViewState::new();
+    state.set_search_query("alpha");
+    draw(&blocks, &theme, &mut state, 40, 20);
+    assert_eq!(state.active_match_line(), None);
+    assert_eq!(state.active_match_path(), None);
+
+    assert!(state.jump_to_next_match());
+    assert_eq!(state.active_match_path(), Some("/body/p[1]"));
+    assert_eq!(state.active_match_line(), line_of(&state, "/body/p[1]"));
+    // a match in a table cell names the cell's paragraph, not the table
+    assert!(state.jump_to_next_match());
+    assert_eq!(state.active_match_path(), Some(cell));
+    let line = state.active_match_line().unwrap();
+    assert_eq!(state.search_match_lines[1], line);
+    assert!(line_of(&state, "/body/tbl[1]").is_some_and(|top| top < line));
+    assert!(state.jump_to_next_match());
+    assert_eq!(state.active_match_path(), Some("/body/p[2]"));
+    assert_eq!(state.active_match_line(), line_of(&state, "/body/p[2]"));
+
+    state.set_search_query("없음");
+    draw(&blocks, &theme, &mut state, 40, 20);
+    assert_eq!(
+        (state.active_match_line(), state.active_match_path()),
+        (None, None)
+    );
+}

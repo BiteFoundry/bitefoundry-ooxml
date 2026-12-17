@@ -26,7 +26,10 @@ fn clean(doc: &DocxDocument) -> String {
 }
 
 fn view(doc: &DocxDocument, revisions: MarkdownRevisionView) -> String {
-    doc.to_clean_markdown(&CleanMarkdownOptions { revisions })
+    doc.to_clean_markdown(&CleanMarkdownOptions {
+        revisions,
+        ..CleanMarkdownOptions::default()
+    })
 }
 
 /// A blank document whose body is `body` (WordprocessingML with the `w` and `r` prefixes).
@@ -57,7 +60,10 @@ fn para(inlines: Vec<MdInline>) -> MdBlock {
 }
 
 fn item(blocks: Vec<MdBlock>) -> MdListItem {
-    MdListItem { blocks }
+    MdListItem {
+        checked: None,
+        blocks,
+    }
 }
 
 fn list(ordered: bool, start: u64, items: Vec<MdListItem>) -> MdBlock {

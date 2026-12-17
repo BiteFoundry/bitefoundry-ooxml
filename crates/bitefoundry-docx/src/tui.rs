@@ -64,6 +64,8 @@ pub struct DocViewState {
     pub(crate) hit_rects: Vec<(Rect, DocHit)>,
     /// Wrapped line of each match's first character, by match ordinal.
     match_lines: Vec<usize>,
+    /// Path of the paragraph each match is in, by match ordinal; `None` in the notes appendix.
+    match_paths: Vec<Option<String>>,
     /// The query `active_match` counts in; a different `search_query` resets the cursor.
     matched_query: String,
     reveal: bool,
@@ -172,6 +174,17 @@ impl DocViewState {
         }
     }
 
+    /// Wrapped line of the active match's first character on the last render pass.
+    pub fn active_match_line(&self) -> Option<usize> {
+        self.match_lines.get(self.active_match?).copied()
+    }
+
+    /// Path of the paragraph the active match is in (a table cell's paragraph for a match in a
+    /// cell), which tells apart matches on one line in different cells.
+    pub fn active_match_path(&self) -> Option<&str> {
+        self.match_paths.get(self.active_match?)?.as_deref()
+    }
+
     pub fn hit_test(&self, x: u16, y: u16) -> Option<&DocHit> {
         self.hit_rects.iter().rev().find_map(|(r, h)| {
             if x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height {
@@ -272,6 +285,7 @@ impl StatefulWidget for DocViewer<'_> {
             state.active_match = None;
         }
         state.total_matches = doc.matches;
+        state.match_paths = mem::take(&mut doc.match_paths);
         state.active_match = state.active_match.filter(|&i| i < doc.matches);
         state.search_match_lines.clear();
         state.match_lines = vec![usize::MAX; doc.matches];
@@ -377,6 +391,8 @@ struct Layout<'q> {
     query: &'q [char],
     /// Matches numbered so far, across the whole document.
     matches: usize,
+    /// Path of the paragraph of each match numbered so far.
+    match_paths: Vec<Option<String>>,
     rows: Vec<Row>,
     blocks: Vec<(String, usize)>,
     headings: Vec<(String, usize)>,
@@ -613,6 +629,7 @@ impl DocViewer<'_> {
             let mut content = out.child();
             self.layout(&cell.blocks, width, false, &mut content);
             out.matches = content.matches;
+            out.match_paths.append(&mut content.match_paths);
             let struck = (markup && source.deleted).then(|| self.deleted_style());
             for c in content.rows.iter_mut().flat_map(|r| &mut r.cells) {
                 if source.tbl_header {
@@ -768,6 +785,11 @@ fn flow(mut cells: Vec<Cell>, hits: &[DocHit], block: DocHit, width: usize, out:
                 c.match_idx = Some(out.matches);
             }
             out.matches += 1;
+            let path = match &block {
+                DocHit::BlockPath(path) => Some(path.clone()),
+                _ => None,
+            };
+            out.match_paths.push(path);
             at += n;
         } else {
             at += 1;
