@@ -48,6 +48,7 @@ pub struct XlsxWorkbook {
     pub(crate) defined_names: Vec<DefinedNameInfo>,
     pub(crate) total_tabs: usize,
     pub(crate) tab_ids: std::collections::HashSet<u32>,
+    pub(crate) full_calc_on_load: bool,
 }
 
 /// What a set of written parts can invalidate in derived per-sheet state.
@@ -119,6 +120,7 @@ impl XlsxWorkbook {
             defined_names: self.defined_names.clone(),
             total_tabs: self.total_tabs,
             tab_ids: self.tab_ids.clone(),
+            full_calc_on_load: self.full_calc_on_load,
         };
         Ok((saved, bytes))
     }
@@ -138,7 +140,7 @@ impl XlsxWorkbook {
         ];
         let mut ids = BTreeSet::new();
         for name in parts.keys() {
-            if name == "_rels/.rels" || global.contains(&Some(name)) {
+            if name.eq_ignore_ascii_case("_rels/.rels") || global.contains(&Some(name)) {
                 return RefreshScope::Full;
             }
             for s in &self.info.sheets {

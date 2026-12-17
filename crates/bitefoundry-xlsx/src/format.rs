@@ -167,8 +167,8 @@ fn render_number(
         }
         return literal;
     }
-    if has("/") {
-        return general(n);
+    if let Some(slash) = toks.iter().position(|t| matches!(t, Tok::Bare('/'))) {
+        return fraction(n.abs(), toks, slash, minus).unwrap_or_else(|| general(n));
     }
     let exp_at = toks.windows(3).position(|w| {
         matches!(
@@ -335,6 +335,139 @@ fn section_color(name: &str) -> Option<StyleColor> {
     Some(StyleColor::Rgb(format!("FF{rgb}")))
 }
 
+fn text(toks: &[Tok]) -> String {
+    toks.iter()
+        .map(|t| match t {
+            Tok::Lit(s) => s.clone(),
+            Tok::Bare(c) => c.to_string(),
+        })
+        .collect()
+}
+
+/// `# ?/?`, `# ??/??`, `?/?` or a fixed denominator such as `# ?/8`, between literals.
+fn fraction(x: f64, toks: &[Tok], slash: usize, minus: bool) -> Option<String> {
+    let place = |t: &Tok| matches!(t, Tok::Bare('0' | '#' | '?'));
+    let run = |end: usize| {
+        toks[..end]
+            .iter()
+            .rposition(|t| !place(t))
+            .map_or(0, |i| i + 1)
+    };
+    let num = run(slash);
+    let den_end = slash
+        + 1
+        + toks[slash + 1..]
+            .iter()
+            .take_while(|t| matches!(t, Tok::Bare(c) if c.is_ascii_digit() || "#?".contains(*c)))
+            .count();
+    let den = text(&toks[slash + 1..den_end]);
+    // The integer part is the last placeholder run before the numerator.
+    let int = toks[..num]
+        .iter()
+        .rposition(place)
+        .map(|i| run(i + 1)..i + 1);
+    let head = int.as_ref().map_or(num, |r| r.start);
+    let fixed = den.parse::<u64>().ok().filter(|_| !den.starts_with('0'));
+    if num == slash
+        || den.is_empty()
+        || (fixed.is_none() && !den.chars().all(|c| "0#?".contains(c)))
+        || toks[..head].iter().chain(&toks[den_end..]).any(place)
+    {
+        return None;
+    }
+    let (mut whole, part) = match int {
+        Some(_) => (x.trunc(), x.fract()),
+        None => (0.0, x),
+    };
+    let (mut p, q) = match fixed {
+        Some(q) => ((part * q as f64).round() as u64, q),
+        None => closest(part, 10u64.saturating_pow(den.len() as u32) - 1),
+    };
+    if int.is_some() && p == q {
+        whole += 1.0;
+        p = 0;
+    }
+    let mut core = String::new();
+    if let Some(r) = int.clone() {
+        let digits = if whole == 0.0 {
+            String::new()
+        } else {
+            format!("{whole:.0}")
+        };
+        core += &pad(&digits, &text(&toks[r.clone()]), true);
+        if p != 0 {
+            core += &text(&toks[r.end..num]);
+        }
+    }
+    // A whole number blanks the fraction, as Excel does.
+    if p != 0 || int.is_none() {
+        core += &pad(&p.to_string(), &text(&toks[num..slash]), true);
+        core.push('/');
+        core += &fixed.map_or_else(|| pad(&q.to_string(), &den, false), |_| den.clone());
+    }
+    let core = match core.trim() {
+        "" => "0",
+        s => s,
+    };
+    let sign = if minus { "-" } else { "" };
+    Some(format!(
+        "{sign}{}{core}{}",
+        text(&toks[..head]),
+        text(&toks[den_end..])
+    ))
+}
+
+/// Pads `digits` to the width of placeholder `marks`: `?` adds a space, `0` a zero, `#` nothing.
+fn pad(digits: &str, marks: &str, left: bool) -> String {
+    let extra = marks.len().saturating_sub(digits.len());
+    let marks = if left {
+        &marks[..extra]
+    } else {
+        &marks[marks.len() - extra..]
+    };
+    let fill: String = marks
+        .chars()
+        .filter_map(|c| match c {
+            '?' => Some(' '),
+            '0' => Some('0'),
+            _ => None,
+        })
+        .collect();
+    if left {
+        fill + digits
+    } else {
+        format!("{digits}{fill}")
+    }
+}
+
+/// The closest `p/q` to `x` with `q <= max`: continued-fraction convergents, then the better of
+/// the last one and the best semiconvergent (a Stern-Brocot descent taken a run at a time).
+fn closest(x: f64, max: u64) -> (u64, u64) {
+    let (mut p0, mut q0, mut p1, mut q1) = (0u64, 1u64, 1u64, 0u64);
+    let mut r = x;
+    for _ in 0..128 {
+        let a = r.floor() as u64;
+        let q2 = a.saturating_mul(q1).saturating_add(q0);
+        if q2 > max {
+            let k = (max - q0) / q1;
+            let (p, q) = (k.saturating_mul(p1).saturating_add(p0), k * q1 + q0);
+            let off = |p: u64, q: u64| (x - p as f64 / q as f64).abs();
+            return if off(p, q) < off(p1, q1) {
+                (p, q)
+            } else {
+                (p1, q1)
+            };
+        }
+        (p0, q0, p1, q1) = (p1, q1, a.saturating_mul(p1).saturating_add(p0), q2);
+        let f = r - a as f64;
+        if f < 1e-9 {
+            break;
+        }
+        r = 1.0 / f;
+    }
+    (p1, q1)
+}
+
 fn tokenize(code: &str, n: f64) -> Vec<Section> {
     let mut sections = vec![Section::default()];
     let mut chars = code.chars();
@@ -479,6 +612,31 @@ mod tests {
             (0.000125, "##0.0E+0", "125.0E-6"),
             (999.99, "##0.0E+0", "1.0E+3"),
             (1250., "0.00E-00 ms", "1.25E03 ms"),
+        ] {
+            assert_eq!(format_number(n, code, false), expected, "{n} {code}");
+        }
+    }
+
+    #[test]
+    fn fractions() {
+        let pi = std::f64::consts::PI;
+        for (n, code, expected) in [
+            (1.5, "# ?/?", "1 1/2"),
+            (0.75, "# ?/?", "3/4"),
+            (0.3, "# ?/?", "2/7"),
+            (pi, "# ??/??", "3 14/99"),
+            (pi, "# ???/???", "3  16/113"),
+            (0.5, "# ?/8", "4/8"),
+            (1.25, "# ?/8", "1 2/8"),
+            (0.3, "# ??/16", "5/16"),
+            (-1.5, "# ?/?", "-1 1/2"),
+            (2.0, "# ?/?", "2"),
+            (0.0, "# ?/?", "0"),
+            (0.999, "# ?/?", "1"),
+            (1.5, "?/?", "3/2"),
+            (1.5, "# ??/??", "1  1/2"),
+            (1.5, r##""$"# ?/? "in""##, "$1 1/2 in"),
+            (1.5, "0/0/0", "1.5"),
         ] {
             assert_eq!(format_number(n, code, false), expected, "{n} {code}");
         }

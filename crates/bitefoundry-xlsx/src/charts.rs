@@ -348,7 +348,34 @@ pub(crate) fn external(n: Node) -> Option<String> {
     n.descendants()
         .filter(|v| v.e.uri == CHART && v.e.name == "f")
         .map(Node::text)
-        .find(|v| v.contains('[') && v.contains(']'))
+        .find(|v| external_ref(v))
+}
+
+/// Whether `f` names another workbook, as in `[1]Sheet!A1` or `'[1]Other'!B1`. String
+/// literals and structured references such as `Table1[Sales]` are local.
+fn external_ref(f: &str) -> bool {
+    let (mut string, mut sheet, mut depth, mut prev) = (false, false, 0u32, ' ');
+    for (i, c) in f.char_indices() {
+        match c {
+            '"' if !sheet && depth == 0 => string = !string,
+            '\'' if !string && depth == 0 => sheet = !sheet,
+            _ if string => {}
+            // Sheet names cannot contain brackets.
+            '[' if sheet => return true,
+            '[' if depth > 0
+                || prev.is_alphanumeric()
+                || "_.]".contains(prev)
+                || f[i + 1..].starts_with(['@', '#', '[']) =>
+            {
+                depth += 1
+            }
+            '[' => return true,
+            ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        prev = c;
+    }
+    false
 }
 
 /// Display flags stored separately from the frozen ChartInfo fields.
@@ -853,14 +880,6 @@ pub(crate) fn apply_chart_edit_with_display(
         .into_iter()
         .find(|(_, k, _)| k == id)
         .ok_or_else(|| invalid("missing chart"))?;
-    let body = w.xml(&path)?;
-    let ns = namespaced_elements(&body)?;
-    let area = Node::root(&body, &ns)?
-        .require("chart")?
-        .require("plotArea")?;
-    if unsupported(area).is_some() {
-        return Err(invalid("unsupported or mixed chart is read-only"));
-    }
     match edit {
         Move { anchor, .. } => {
             let [from, to] = markers(prefix(a.tag()), *anchor)?;
@@ -892,6 +911,14 @@ pub(crate) fn apply_chart_edit_with_display(
             }
         }
         Update { chart, .. } => {
+            let body = w.xml(&path)?;
+            let ns = namespaced_elements(&body)?;
+            let area = Node::root(&body, &ns)?
+                .require("chart")?
+                .require("plotArea")?;
+            if unsupported(area).is_some() {
+                return Err(invalid("unsupported or mixed chart is read-only"));
+            }
             w.refresh_charts.insert(path.clone());
             let live = reader::read_working(&wb.package, w)?;
             let y = write_chart(&body, &live, s, chart, display, false)?;
@@ -1967,6 +1994,49 @@ mod tests {
         w.parts.remove(SHEET);
         assert!(sync(&mut w, &wb, "B2"));
         assert_eq!(w.xml(&c.part_path).unwrap(), x);
+    }
+    #[test]
+    fn external_refs_skip_strings_and_structured_refs() {
+        for f in [
+            "[1]Sheet1!$A$1",
+            "'[1]Other'!B1:B3",
+            "SUM([2]S!A1)",
+            r#""x"&[1]S!A1"#,
+        ] {
+            assert!(external_ref(f), "{f}");
+        }
+        for f in [
+            "Sheet1!$A$1:$A$3",
+            r#""[1]"&Sheet1!A1"#,
+            "Table1[Sales]",
+            "Table1[[#Data],[Sales]]",
+            "Table1[@Sales]",
+            "'It''s'!A1",
+        ] {
+            assert!(!external_ref(f), "{f}");
+        }
+    }
+
+    #[test]
+    fn unsupported_charts_still_move_and_delete() {
+        let wb = fixture("budget_kr.xlsx");
+        let mut w = WorkingParts::new(&wb.package);
+        w.put(KR, w.xml(KR).unwrap().replace("barChart", "radarChart"));
+        let c = read_all(&w, sheet(&wb, 1).unwrap()).unwrap().remove(0).0;
+        assert!(c.is_3d_unsupported);
+        let anchor = TwoCellAnchor {
+            to_col: c.anchor.to_col + 1,
+            ..c.anchor
+        };
+        let id = c.id.clone();
+        let moved = ChartEdit::Move {
+            sheet_id: 1,
+            id: id.clone(),
+            anchor,
+        };
+        apply_chart_edit(&mut w, &wb, &moved).unwrap();
+        apply_chart_edit(&mut w, &wb, &ChartEdit::Delete { sheet_id: 1, id }).unwrap();
+        assert!(read_all(&w, sheet(&wb, 1).unwrap()).unwrap().is_empty());
     }
     #[test]
     fn unsupported_plots_never_flattened() {

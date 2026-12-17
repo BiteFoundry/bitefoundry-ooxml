@@ -5,7 +5,7 @@ use crate::styles::StylesTable;
 use crate::xml_util::{
     self as xml, attribute, elements, prefix, splice, xml_escape_attr, xml_escape_text, Element,
 };
-use crate::{types::*, XlsxWorkbook};
+use crate::{patch::MAX_FORMAT_CELLS, types::*, XlsxWorkbook};
 use bitefoundry_opc::{rels_path_for, resolve_rel_target};
 use quick_xml::events::BytesStart;
 use std::cmp::Ordering;
@@ -110,6 +110,17 @@ pub struct FindHit<'a> {
 }
 
 impl XlsxWorkbook {
+    /// The AutoFilter owner for `range`: the table it lies in with the table's range, even
+    /// a table without a filter, else the worksheet with `range`.
+    pub fn filter_owner(
+        &self,
+        sheet_id: u32,
+        range: CellRange,
+    ) -> Result<(FilterOwner, CellRange)> {
+        check_range(range)?;
+        Target::load(&WorkingParts::new(&self.package), self, sheet_id)?.owner(range)
+    }
+
     pub fn find_cells(&self, query: &FindQuery) -> Result<Vec<FindMatch>> {
         Ok(self
             .find_hits(query)?
@@ -336,6 +347,14 @@ impl FilterReader {
                     predicates.push((op, attr(part, e, "val")?.unwrap_or_default()));
                 }
             }
+            "/autoFilter/filterColumn/top10"
+            | "/autoFilter/filterColumn/dynamicFilter"
+            | "/autoFilter/filterColumn/colorFilter"
+            | "/autoFilter/filterColumn/iconFilter"
+            | "/autoFilter/filterColumn/filters/dateGroupItem" => {
+                let kind = path.rsplit('/').next().unwrap_or_default().into();
+                *rule.unwrap() = FilterColumnRule::Unsupported { kind };
+            }
             "/autoFilter/sortState" | "/sortState" => {
                 if let Some(range) = range()? {
                     self.sort = Some(SortStateMeta {
@@ -521,6 +540,7 @@ fn accepts(rule: &FilterColumnRule, cell: Option<&(CellValue, String)>) -> bool 
 /// A filter rule with its arguments lowercased and parsed once per column.
 enum CompiledRule {
     Clear,
+    Unsupported,
     Values {
         values: std::collections::HashSet<String>,
         include_blank: bool,
@@ -535,6 +555,7 @@ impl CompiledRule {
     fn new(rule: &FilterColumnRule) -> Self {
         match rule {
             FilterColumnRule::Clear => Self::Clear,
+            FilterColumnRule::Unsupported { .. } => Self::Unsupported,
             FilterColumnRule::Values {
                 values,
                 include_blank,
@@ -554,7 +575,7 @@ impl CompiledRule {
 
     fn accepts(&self, cell: Option<&(CellValue, String)>) -> bool {
         match self {
-            Self::Clear => true,
+            Self::Clear | Self::Unsupported => true,
             Self::Values {
                 values,
                 include_blank,
@@ -610,17 +631,23 @@ fn custom(v: &CellValue, text: &str, op: FilterOp, arg: &str, number: Option<f64
     }
 }
 
+/// Rows the filters hide. Inference (`stored: None`) tests only rows already `hidden`; a save
+/// tests every row and stops before hiding more than `MAX_FORMAT_CELLS` rows it must create.
+/// An unsupported rule cannot be re-evaluated, so the rows of its filter keep their state.
 pub(crate) fn evaluate_filter_hidden_rows(
     filters: &[AutoFilterMeta],
     cells: &Values,
-) -> BTreeSet<u32> {
-    let mut hidden = BTreeSet::new();
+    hidden: &BTreeSet<u32>,
+    stored: Option<&BTreeMap<u32, std::ops::Range<usize>>>,
+) -> Result<BTreeSet<u32>> {
+    let mut out = BTreeSet::new();
+    let mut created = 0;
     for f in filters {
-        if f.columns.is_empty() {
-            continue;
-        }
         let first = f.range.start.row.saturating_add(f.header_row_count);
         let last = f.range.end.row.saturating_sub(f.totals_row_count);
+        if f.columns.is_empty() || first > last {
+            continue;
+        }
         let rules: Vec<_> = f
             .columns
             .iter()
@@ -632,16 +659,35 @@ pub(crate) fn evaluate_filter_hidden_rows(
             })
             .filter(|(col, _)| *col <= f.range.end.col)
             .collect();
+        if rules
+            .iter()
+            .any(|(_, r)| matches!(r, CompiledRule::Unsupported))
+        {
+            out.extend(hidden.range(first..=last));
+            continue;
+        }
+        let rejects = |row| {
+            (rules.iter()).any(|(col, r)| !r.accepts(cells.get(&CellCoord { row, col: *col })))
+        };
+        let Some(stored) = stored else {
+            out.extend(hidden.range(first..=last).filter(|&&row| rejects(row)));
+            continue;
+        };
         for row in first..=last {
-            if rules
-                .iter()
-                .any(|(col, r)| !r.accepts(cells.get(&CellCoord { row, col: *col })))
-            {
-                hidden.insert(row);
+            if rejects(row) && !out.contains(&row) {
+                if !stored.contains_key(&row) {
+                    created += 1;
+                    if created > MAX_FORMAT_CELLS {
+                        return Err(unsupported(format!(
+                            "the filter would hide more than {MAX_FORMAT_CELLS} empty rows"
+                        )));
+                    }
+                }
+                out.insert(row);
             }
         }
     }
-    hidden
+    Ok(out)
 }
 
 /// Infer only on first open. Keep the result across subsequent edits, since
@@ -663,16 +709,15 @@ pub(crate) fn infer_working(
     let filter = if view.auto_filters.iter().all(|f| f.columns.is_empty()) {
         BTreeSet::new()
     } else if view.auto_filters.iter().any(|f| f.totals_row_count != 0) {
-        Target::load(w, wb, sheet_id)?.filtered(wb, d)?
+        Target::load(w, wb, sheet_id)?.filtered(wb, d, None)?
     } else {
         let cells = values(wb, &wb.styles, part, d, None, true)?;
-        evaluate_filter_hidden_rows(&view.auto_filters, &cells)
+        evaluate_filter_hidden_rows(&view.auto_filters, &cells, &view.hidden_rows, None)?
     };
     let mut reasons = HiddenRowReasons {
         filter,
         ..Default::default()
     };
-    reasons.filter.retain(|r| view.hidden_rows.contains(r));
     if !view.row_outline.is_empty() {
         for (&summary, &(level, collapsed)) in &view.row_outline {
             if !collapsed {
@@ -746,6 +791,9 @@ fn rule_xml(p: &str, rule: &FilterColumnRule) -> Result<String> {
     };
     match rule {
         FilterColumnRule::Clear => return Ok(body),
+        FilterColumnRule::Unsupported { kind } => {
+            return Err(unsupported(format!("{kind} filters are read-only")))
+        }
         FilterColumnRule::Values {
             values,
             include_blank,
@@ -963,6 +1011,36 @@ impl<'a> Target<'a> {
         )
     }
 
+    /// The worksheet with the AutoFilters of its tables.
+    fn view(&self) -> Result<ParsedSheet> {
+        let mut d = self.parse()?;
+        for t in &self.tables {
+            let mut f = FilterReader::default();
+            walk(&t.path, &t.xml, |path, n| {
+                if let Some(e) = n.tag {
+                    f.read(&t.path, path, e)?
+                }
+                Ok(())
+            })?;
+            f.finish(&mut d.view, t.owner.clone());
+        }
+        Ok(d)
+    }
+
+    /// The table that `range` lies in, with its range, else the worksheet.
+    fn owner(&self, range: CellRange) -> Result<(FilterOwner, CellRange)> {
+        match self.tables.iter().find(|t| intersects(range, t.range)) {
+            None => Ok((FilterOwner::Worksheet, range)),
+            Some(t) if contains(t.range, range.start) && contains(t.range, range.end) => {
+                Ok((t.owner.clone(), t.range))
+            }
+            Some(t) => Err(unsupported(format!(
+                "overlaps table {}",
+                range_text(t.range)
+            ))),
+        }
+    }
+
     fn edit_owner(
         &mut self,
         owner: &FilterOwner,
@@ -983,7 +1061,12 @@ impl<'a> Target<'a> {
         Ok(())
     }
 
-    fn filtered(&self, wb: &XlsxWorkbook, d: &ParsedSheet) -> Result<BTreeSet<u32>> {
+    fn filtered(
+        &self,
+        wb: &XlsxWorkbook,
+        d: &ParsedSheet,
+        stored: Option<&BTreeMap<u32, std::ops::Range<usize>>>,
+    ) -> Result<BTreeSet<u32>> {
         let cells = values(
             wb,
             self.styles.as_ref().unwrap_or(&wb.styles),
@@ -1000,7 +1083,7 @@ impl<'a> Target<'a> {
                 f.totals_row_count = f.range.end.row.saturating_sub(end);
             }
         }
-        Ok(evaluate_filter_hidden_rows(&filters, &cells))
+        evaluate_filter_hidden_rows(&filters, &cells, &d.view.hidden_rows, stored)
     }
 
     fn save(
@@ -1010,18 +1093,8 @@ impl<'a> Target<'a> {
         reasons: &mut HiddenRowReasons,
         opts: EditOptions,
     ) -> Result {
-        let mut d = self.parse()?;
-        for t in &self.tables {
-            let mut f = FilterReader::default();
-            walk(&t.path, &t.xml, |path, n| {
-                if let Some(e) = n.tag {
-                    f.read(&t.path, path, e)?
-                }
-                Ok(())
-            })?;
-            f.finish(&mut d.view, t.owner.clone());
-        }
-        let filter = self.filtered(wb, &d)?;
+        let d = self.view()?;
+        let filter = self.filtered(wb, &d, Some(&d.rows))?;
         let mut hidden = filter.clone();
         hidden.extend(&reasons.manual);
         hidden.extend(&reasons.outline);
@@ -1124,28 +1197,36 @@ pub(crate) fn apply_filter_edit(
         | FilterEdit::ClearAllColumns { sheet_id, owner } => (*sheet_id, owner),
     };
     let mut t = Target::load(w, wb, id)?;
-    let p = t.parse()?.protection;
+    let d = t.view()?;
+    let p = d.protection;
     if !opts.force_unprotect && p.protected && p.auto_filter {
         return Err(XlsxError::ProtectedSheet {
             sheet: t.info.name.clone(),
             coord: None,
         });
     }
-    let mut selected = owner.clone();
-    if let FilterEdit::Toggle {
-        owner: FilterOwner::Worksheet,
-        range,
-        ..
-    } = edit
-    {
-        if let Some(table) = t.tables.iter().find(|a| intersects(*range, a.range)) {
-            if !contains(table.range, range.start) || !contains(table.range, range.end) {
-                return Err(unsupported(format!(
-                    "overlaps table {}",
-                    range_text(table.range)
-                )));
+    let selected = match edit {
+        FilterEdit::Toggle {
+            owner: FilterOwner::Worksheet,
+            range,
+            ..
+        } => t.owner(*range)?.0,
+        _ => owner.clone(),
+    };
+    // Re-evaluating needs every rule, so an unsupported one can only be replaced or cleared.
+    let replaced = match edit {
+        FilterEdit::SetColumn { col_offset, .. } => Some(Some(*col_offset)),
+        FilterEdit::Reapply { .. } => Some(None),
+        _ => None,
+    };
+    if let Some(replaced) = replaced {
+        let columns = (d.view.auto_filters.iter())
+            .filter(|f| f.owner == selected)
+            .flat_map(|f| &f.columns);
+        for c in columns.filter(|c| Some(c.col_offset) != replaced) {
+            if let FilterColumnRule::Unsupported { kind } = &c.rule {
+                return Err(unsupported(format!("clear the {kind} filter first")));
             }
-            selected = table.owner.clone();
         }
     }
     t.edit_owner(&selected, |x| filter_xml(x, edit))?;
@@ -1575,15 +1656,11 @@ pub(crate) fn apply_sort_edit(
         )));
     }
     let mut t = Target::load(w, wb, e.sheet_id)?;
-    if let FilterOwner::Table { .. } = e.owner {
-        let table = t
-            .tables
-            .iter()
-            .find(|a| a.owner == e.owner)
-            .ok_or_else(|| unsupported("missing sort table"))?;
-        if !contains(table.range, r.start) || !contains(table.range, r.end) {
-            return Err(unsupported("sort outside table"));
-        }
+    let owner = t.owner(r)?.0;
+    if e.owner != FilterOwner::Worksheet && e.owner != owner {
+        return Err(unsupported("sort outside table"));
+    }
+    if let Some(table) = t.tables.iter().find(|a| a.owner == owner) {
         r.end.row = r
             .end
             .row
@@ -1659,7 +1736,7 @@ pub(crate) fn apply_sort_edit(
             }
         }
     }
-    t.edit_owner(&e.owner, |x| sort_state(x, e, r))?;
+    t.edit_owner(&owner, |x| sort_state(x, e, r))?;
     t.save(w, wb, reasons, opts)?;
     for (path, x) in linked {
         w.put(&path, x)
@@ -2330,5 +2407,113 @@ mod tests {
             wb.plan_replace(&q, "*2"),
             Err(XlsxError::CalcUnavailable)
         ));
+    }
+
+    #[test]
+    fn unsupported_rules_keep_their_rows_until_replaced_or_cleared() {
+        let wb = workbook(
+            r#"<sheetData>
+        <row r="1"><c r="A1" t="str"><v>H</v></c></row>
+        <row r="2" hidden="1"><c r="A2"><v>1</v></c><c r="B2"><v>1</v></c></row>
+        <row r="3"><c r="A3"><v>9</v></c><c r="B3"><v>2</v></c></row>
+        <row r="8" hidden="1"/>
+        </sheetData><autoFilter ref="A1:B4"><filterColumn colId="0"><top10 val="1"/></filterColumn></autoFilter>"#,
+            |_| {},
+        );
+        let rule = &wb.view_meta().sheets[0].auto_filters[0].columns[0].rule;
+        assert_eq!(
+            rule,
+            &FilterColumnRule::Unsupported {
+                kind: "top10".into()
+            }
+        );
+        let h = infer_hidden_reasons(&wb, 1).unwrap();
+        assert_eq!(
+            (h.filter, h.manual),
+            (BTreeSet::from([2]), BTreeSet::from([8]))
+        );
+        let run = |e: FilterEdit| {
+            let mut w = WorkingParts::new(&wb.package);
+            let mut h = infer_hidden_reasons(&wb, 1).unwrap();
+            apply_filter_edit(&mut w, &wb, &e, &mut h, EditOptions::default()).map(|()| hidden(&w))
+        };
+        let reapply = FilterEdit::Reapply {
+            sheet_id: 1,
+            owner: Worksheet,
+        };
+        assert!(run(reapply).is_err());
+        assert!(run(set(Worksheet, 1, custom(GreaterThan, "1"))).is_err());
+        let replaced = run(set(Worksheet, 0, custom(GreaterThan, "5"))).unwrap();
+        assert_eq!(replaced, BTreeSet::from([2, 4, 8]));
+        let clear = FilterEdit::ClearAllColumns {
+            sheet_id: 1,
+            owner: Worksheet,
+        };
+        assert_eq!(run(clear).unwrap(), BTreeSet::from([8]));
+        let toggle = FilterEdit::Toggle {
+            sheet_id: 1,
+            owner: Worksheet,
+            range: range("A1:B4"),
+        };
+        assert_eq!(run(toggle).unwrap(), BTreeSet::from([8]));
+    }
+
+    #[test]
+    fn hidden_row_budget_applies_to_new_rows_only() {
+        let rows: String = (2..=100_002)
+            .map(|r| format!(r#"<row r="{r}" hidden="1"/>"#))
+            .collect();
+        let filter = r#"<filterColumn colId="0"><customFilters><customFilter operator="greaterThan" val="5"/></customFilters></filterColumn>"#;
+        let wb = workbook(
+            &format!(
+                r#"<sheetData>{rows}</sheetData><autoFilter ref="A1:A100002">{filter}</autoFilter>"#
+            ),
+            |_| {},
+        );
+        assert_eq!(infer_hidden_reasons(&wb, 1).unwrap().filter.len(), 100_001);
+        let header_only = workbook(
+            &format!(
+                r#"<sheetData><row r="5" hidden="1"/></sheetData><autoFilter ref="A1:B1">{filter}</autoFilter>"#
+            ),
+            |_| {},
+        );
+        assert_eq!(
+            infer_hidden_reasons(&header_only, 1).unwrap().manual,
+            BTreeSet::from([5])
+        );
+        let empty = workbook(r#"<sheetData/><autoFilter ref="A1:A100003"/>"#, |_| {});
+        let mut w = WorkingParts::new(&empty.package);
+        let mut h = HiddenRowReasons::default();
+        let e = set(Worksheet, 0, custom(GreaterThan, "5"));
+        let err = apply_filter_edit(&mut w, &empty, &e, &mut h, EditOptions::default());
+        assert!(err.unwrap_err().to_string().contains("100000"));
+    }
+
+    #[test]
+    fn owner_resolves_filterless_tables_for_filters_and_sort() {
+        let wb = workbook(
+            r#"<sheetData>
+        <row r="2"><c r="B2"><v>3</v></c></row>
+        <row r="3"><c r="B3"><v>1</v></c></row>
+        <row r="4"><c r="B4"><v>2</v></c></row>
+        <row r="5"><c r="B5"><v>0</v></c></row>
+        </sheetData><tableParts count="1"><tablePart r:id="r0"/></tableParts>"#,
+            |w| {
+                rels(w, &[("table", "tables/one.xml")]);
+                w.put(T1,format!(r#"<table xmlns="{MAIN}" ref="B1:C5" totalsRowCount="1"><tableColumns/></table>"#));
+            },
+        );
+        let table = FilterOwner::Table {
+            rel_id: "r0".into(),
+        };
+        let owner = |s| wb.filter_owner(1, range(s));
+        assert_eq!(owner("B2:C3").unwrap(), (table, range("B1:C5")));
+        assert_eq!(owner("E1:E3").unwrap(), (Worksheet, range("E1:E3")));
+        assert!(owner("A1:B2").is_err());
+        let mut w = WorkingParts::new(&wb.package);
+        let mut h = HiddenRowReasons::default();
+        apply_sort_edit(&mut w, &wb, &sort("B1:C5"), &mut h, EditOptions::default()).unwrap();
+        assert!(w.xml(T1).unwrap().contains(r#"<sortState ref="B2:C4""#));
+        assert!(w.xml(S).unwrap().contains(r#"<c r="B5"><v>0</v>"#));
     }
 }
