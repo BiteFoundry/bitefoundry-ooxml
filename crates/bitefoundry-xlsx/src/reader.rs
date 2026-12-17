@@ -234,6 +234,15 @@ pub(crate) struct RawCell {
     pub(crate) f_span: Option<Range<usize>>,
 }
 
+impl RawCell {
+    /// The formula the engine evaluates; data tables keep their cached results.
+    #[cfg(feature = "calc")]
+    pub(crate) fn calc_formula(&self) -> Option<&str> {
+        let table = matches!(self.formula_kind, Some(FormulaKind::DataTable { .. }));
+        self.formula.as_deref().filter(|_| !table)
+    }
+}
+
 pub(crate) fn relationships(
     package: &OpcPackage,
     source: &str,
@@ -418,7 +427,10 @@ fn incompatible_layout(wb: &XlsxWorkbook) -> bool {
         })
 }
 
-fn dynamic_for(w: &WorkingParts, metadata: Option<&str>) -> Result<HashSet<u32>, XlsxError> {
+pub(crate) fn dynamic_for(
+    w: &WorkingParts,
+    metadata: Option<&str>,
+) -> Result<HashSet<u32>, XlsxError> {
     match metadata {
         Some(p) => dynamic_indices(p, &w.xml(p)?),
         None => Ok(HashSet::new()),
@@ -643,6 +655,8 @@ pub(crate) fn cell_value(
         (Some("str"), Some(v)) => CellValue::Text(v),
         (Some("b"), Some(v)) => CellValue::Bool(v == "1" || v.eq_ignore_ascii_case("true")),
         (Some("e"), Some(v)) => CellValue::Error(v),
+        (Some("d"), Some(v)) => crate::format::iso_serial(&v, wb.info.date1904)
+            .map_or(CellValue::Text(v), CellValue::Number),
         (_, Some(v)) => v
             .trim()
             .parse()
@@ -858,6 +872,10 @@ pub(crate) fn parse_sheet(
 ) -> Result<ParsedSheet, XlsxError> {
     let mut data = ParsedSheet {
         summary_below: true,
+        view: SheetViewMeta {
+            show_grid_lines: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let mut col_spans = Vec::new();
@@ -873,6 +891,11 @@ pub(crate) fn parse_sheet(
                 data.view.top_left = attr(part, e, "topLeftCell")?
                     .as_deref()
                     .and_then(CellCoord::from_a1);
+                data.view.show_grid_lines = flag(part, e, "showGridLines", true)?;
+            }
+            ("/worksheet/sheetFormatPr", Some(e)) => {
+                data.view.default_row_height = decimal(part, e, "defaultRowHeight")?;
+                data.view.default_col_width = decimal(part, e, "defaultColWidth")?;
             }
             ("/worksheet/sheetViews/sheetView", None) => first_view = false,
             ("/worksheet/sheetViews/sheetView/selection", Some(e))
@@ -1034,6 +1057,7 @@ pub(crate) fn parse_sheet(
                         })?;
                         FormulaKind::SharedMaster { si, ref_range }
                     }
+                    Some("dataTable") => FormulaKind::DataTable { ref_range },
                     _ if c.cm.is_some_and(|id| dynamic.contains(&id)) => {
                         data.incompatible |= c.cm != Some(1);
                         FormulaKind::DynamicArray {
@@ -1431,5 +1455,24 @@ mod tests {
             })
         );
         assert!(wb.has_importer_incompatible_layout());
+    }
+
+    #[test]
+    fn sheet_format_and_grid_lines_default_like_excel() {
+        let view = |body: &str| {
+            let xml = format!(r#"<worksheet xmlns="{MAIN}">{body}<sheetData/></worksheet>"#);
+            parse_sheet(SHEET1, &xml, "Sheet1", &HashSet::new())
+                .unwrap()
+                .view
+        };
+        let plain = view("");
+        assert!(plain.show_grid_lines && plain.default_row_height.is_none());
+        let v = view(
+            r#"<sheetViews><sheetView showGridLines="0" workbookViewId="0"/></sheetViews><sheetFormatPr defaultRowHeight="18" defaultColWidth="12.5"/>"#,
+        );
+        assert_eq!(
+            (v.show_grid_lines, v.default_row_height, v.default_col_width),
+            (false, Some(18.0), Some(12.5))
+        );
     }
 }

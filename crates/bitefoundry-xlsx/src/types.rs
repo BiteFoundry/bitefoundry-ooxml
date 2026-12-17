@@ -631,6 +631,13 @@ xlsx_types! {
         Warning { title: Option<String>, message: String },
         Stop { title: Option<String>, message: String },
     }
+    /// A Warning or Information alert a committed cell edit raised, by 1-based edit index.
+    pub struct ValidationNotice {
+        pub index: usize,
+        pub sheet: String,
+        pub coord: CellCoord,
+        pub result: ValidationResult,
+    }
     pub enum ValidationEdit {
         Upsert { sheet_id: u32, rule: DataValidationRule },
         Delete { sheet_id: u32, id: String },
@@ -732,6 +739,14 @@ xlsx_types! {
         pub unsupported_plot: Option<String>,
         pub external_source: Option<String>,
     }
+    /// Top-level drawing objects that are not charts.
+    #[derive(Copy, Default)]
+    pub struct DrawingObjectCounts {
+        pub pictures: usize,
+        pub shapes: usize,
+        pub connectors: usize,
+        pub groups: usize,
+    }
     pub enum ChartEdit {
         Add { sheet_id: u32, chart: ChartInfo },
         Update { sheet_id: u32, chart: ChartInfo },
@@ -775,6 +790,8 @@ xlsx_types! {
 xlsx_types! {
     #[derive(Copy, Default)]
     pub enum PageOrientation { #[default] Default, Portrait, Landscape }
+    #[derive(Copy, Default)]
+    pub enum PageOrder { #[default] DownThenOver, OverThenDown }
     /// All distances in inches.
     #[derive(Copy, Default)]
     pub struct PageMargins {
@@ -802,6 +819,7 @@ xlsx_types! {
         pub fit_to_page: bool,
         pub fit_to_width: Option<u32>,
         pub fit_to_height: Option<u32>,
+        pub page_order: PageOrder,
         pub horizontal_centered: bool,
         pub vertical_centered: bool,
         pub grid_lines: bool,
@@ -854,6 +872,19 @@ pub struct SheetViewMeta {
     pub tab_color: Option<StyleColor>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub workbook_tab_index: usize,
+    /// `sheetFormatPr` defaults: row height in points, column width in characters.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub default_row_height: Option<f64>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub default_col_width: Option<f64>,
+    /// `showGridLines` of the first sheet view; parsed sheets start from `true`.
+    #[cfg_attr(feature = "serde", serde(default = "default_true"))]
+    pub show_grid_lines: bool,
+}
+
+#[cfg(feature = "serde")]
+fn default_true() -> bool {
+    true
 }
 
 /// Saved worksheet views in tab order.
@@ -950,6 +981,11 @@ pub struct EditOutcome {
     pub recalculated: Vec<CellChange>,
     pub calc_chain_removed: bool,
     pub deferred_recalc: bool,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub validation_alerts: Vec<ValidationNotice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -996,6 +1032,10 @@ pub enum FormulaKind {
     DynamicArray {
         ref_range: Option<CellRange>,
         cm: Option<u32>,
+    },
+    /// `t="dataTable"`: a what-if table whose cached results the engine keeps.
+    DataTable {
+        ref_range: Option<CellRange>,
     },
 }
 
@@ -1074,6 +1114,11 @@ pub struct SetCellOutcome {
     pub edited: CellChange,
     pub recalculated: Vec<CellChange>,
     pub calc_chain_removed: bool,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub validation_alerts: Vec<ValidationNotice>,
 }
 
 /// Errors produced by `bitefoundry-xlsx`.

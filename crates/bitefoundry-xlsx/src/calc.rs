@@ -125,7 +125,7 @@ impl CalcSession {
             let expected = wb.parsed[&s.part_path]
                 .cells
                 .iter()
-                .filter(|v| v.formula.is_some())
+                .filter(|v| v.calc_formula().is_some())
                 .map(|v| v.coord)
                 .collect();
             if actual != expected {
@@ -140,7 +140,7 @@ impl CalcSession {
         for info in &wb.info().sheets {
             let id = info.sheet_id;
             let cells = &wb.parsed[&info.part_path].cells;
-            for raw in cells.iter().filter(|c| c.formula.is_some()) {
+            for raw in cells.iter().filter(|c| c.calc_formula().is_some()) {
                 let value = reader::cell_value(wb, &info.part_path, raw)?;
                 self.cached.insert((id, raw.coord), (value, None));
             }
@@ -621,6 +621,73 @@ pub(crate) fn eval_boolean_formulas_working(
     Ok(result)
 }
 
+/// Values of each formula entered past the sheet's used columns of the uncommitted parts in
+/// `w`, with `overrides`: one for a scalar, row-major for a spill. A formula IronCalc cannot
+/// really compute is `UncomputableFormula`.
+pub(crate) fn eval_formula_values_working(
+    wb: &XlsxWorkbook,
+    w: &WorkingParts,
+    sheet_id: u32,
+    overrides: &[(u32, CellCoord, EditValue)],
+    formulas: &[String],
+) -> Result<Vec<Result<Vec<CellValue>, XlsxError>>, XlsxError> {
+    if wb.info.date1904 {
+        return Err(XlsxError::Date1904RecalcUnsupported);
+    }
+    let mut session = CalcSession::from_model(wb, from_reader(wb, w)?)?;
+    let index = session.index(sheet_id)?;
+    for (id, at, value) in overrides {
+        session.set_candidate(*id, *at, value)?;
+    }
+    let ws = &session.model.workbook.worksheets[index as usize];
+    let first = ws.sheet_data.cells().map(|(_, c, _)| c).max().unwrap_or(0) as u32 + 1;
+    // Diagonal anchors keep row and column spills apart.
+    let anchors = (0..formulas.len() as u32)
+        .map(|i| CellCoord::new(i + 1, first + i))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(XlsxError::CalcUnavailable)?;
+    for (&at, f) in anchors.iter().zip(formulas) {
+        let (row, col) = position(at);
+        (session.model)
+            .update_cell_with_formula(index, row, col, with_equals(f))
+            .map_err(engine_error)?;
+    }
+    session.model.evaluate();
+    let ws = &session.model.workbook.worksheets[index as usize];
+    let value = |at: CellCoord| -> Result<CellValue, String> {
+        let (row, col) = position(at);
+        match ws.cell(row, col).as_deref() {
+            Some(Cell::CellFormula { v, .. } | Cell::ArrayFormula { v, .. }) => excel_value(wb, v),
+            Some(Cell::SpillCell { v, .. }) => spill_value(v),
+            _ => Ok(CellValue::Empty),
+        }
+    };
+    let result = |at: CellCoord| {
+        let (row, col) = position(at);
+        let range = match ws.cell(row, col).as_deref() {
+            Some(Cell::ArrayFormula { r, .. }) => rectangle(at, *r),
+            _ => CellRange::single(at),
+        };
+        (range.start.row..=range.end.row)
+            .flat_map(|row| {
+                (range.start.col..=range.end.col).map(move |col| CellCoord { row, col })
+            })
+            .map(value)
+            .collect::<Result<Vec<_>, String>>()
+    };
+    Ok(anchors
+        .iter()
+        .zip(formulas)
+        .map(|(&at, f)| {
+            result(at).map_err(|detail| XlsxError::UncomputableFormula {
+                sheet: ws.name.clone(),
+                coord: at.to_a1(),
+                detail: format!("{f}: {detail}"),
+            })
+        })
+        .collect())
+}
+
 fn context(ws: &Worksheet, coord: CellCoord) -> CellReferenceRC {
     CellReferenceRC {
         sheet: ws.name.clone(),
@@ -962,7 +1029,7 @@ fn from_reader(wb: &XlsxWorkbook, w: &WorkingParts) -> Result<Model<'static>, Xl
         let d = &wb.parsed[&sheet.part_path];
         for c in &d.cells {
             let (row, col) = position(c.coord);
-            if c.formula.is_some() {
+            if c.calc_formula().is_some() {
                 continue;
             }
             match &reader::cell_value(wb, &sheet.part_path, c)? {
@@ -981,7 +1048,7 @@ fn from_reader(wb: &XlsxWorkbook, w: &WorkingParts) -> Result<Model<'static>, Xl
         }
         for raw in &d.cells {
             let at = raw.coord;
-            let Some(f) = &raw.formula else {
+            let Some(f) = raw.calc_formula() else {
                 continue;
             };
             let (row, col) = position(at);
@@ -1075,7 +1142,7 @@ pub(crate) fn evaluate_working(
                 .map(|c| (c.coord, &c.formula))
                 .collect();
             for c in &wb.parsed[&s.part_path].cells {
-                if c.formula.is_some()
+                if c.calc_formula().is_some()
                     && c.v.is_none()
                     && !existing.contains(&(c.coord, &c.formula))
                 {

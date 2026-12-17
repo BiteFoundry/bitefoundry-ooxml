@@ -57,7 +57,10 @@ fn flag(tag: &str, k: &str, default: bool) -> bool {
     attr(tag, k).map_or(default, |s| matches!(s, "true" | "1" | "on"))
 }
 fn ranges(tag: &str) -> Result<Vec<CellRange>> {
-    let raw = text(attr(tag, "sqref").unwrap_or_default())?;
+    sqrefs(attr(tag, "sqref").unwrap_or_default())
+}
+fn sqrefs(escaped: &str) -> Result<Vec<CellRange>> {
+    let raw = text(escaped)?;
     let rs = raw
         .split_whitespace()
         .map(|s| CellRange::parse(s).ok_or_else(|| XlsxError::InvalidAddress(s.into())))
@@ -341,19 +344,36 @@ fn read_dv(
     redact: bool,
 ) -> Result<Vec<DataValidationRule>> {
     let ns = nodes(x)?;
+    let main = entries(&ns, DV, "dataValidation")
+        .into_iter()
+        .map(|(_, n)| (n, false));
+    // Read-only `dvx:N` rules from `extLst/ext/x14:dataValidations`.
+    let ext = (ns[0].children(&ns, "extLst"))
+        .flat_map(|l| l.children(&ns, "ext"))
+        .flat_map(|e| e.children(&ns, "x14:dataValidations"))
+        .flat_map(|g| g.children(&ns, "x14:dataValidation"))
+        .map(|n| (n, true));
     let mut out = vec![];
-    for (i, (_, n)) in entries(&ns, DV, "dataValidation").into_iter().enumerate() {
+    let mut counts = [0, 0];
+    for (n, x14) in main.chain(ext) {
         let tag = n.open(x);
         let get = |k| attr(tag, k).map(text).transpose();
-        let formula = |k| {
-            n.children(&ns, k)
-                .next()
-                .map(|c| text(&x[c.body..c.close]))
-                .transpose()
+        let body = |c: &Element| text(&x[c.body..c.close]);
+        let formula = |k: &str| match x14 {
+            true => (n.children(&ns, &format!("x14:{k}")).next())
+                .and_then(|c| c.children(&ns, "xm:f").next())
+                .map(body)
+                .transpose(),
+            false => n.children(&ns, k).next().map(body).transpose(),
         };
+        let k = usize::from(x14);
+        counts[k] += 1;
         let mut rule = DataValidationRule {
-            id: format!("dv:{}", i + 1),
-            ranges: ranges(tag)?,
+            id: format!("{}:{}", ["dv", "dvx"][k], counts[k]),
+            ranges: match n.children(&ns, "xm:sqref").next() {
+                Some(s) if x14 => sqrefs(&x[s.body..s.close])?,
+                _ => ranges(tag)?,
+            },
             kind: ValidationKind::parse(attr(tag, "type").unwrap_or("none"))
                 .ok_or_else(|| invalid("validation type"))?,
             operator: attr(tag, "operator").and_then(ValidationOp::parse),
@@ -647,20 +667,39 @@ pub(crate) fn apply_rule_edit(
         Upsert { rule, .. } => (&rule.id, Some(rule)),
         Delete { id, .. } => (id, None),
         Reorder { ids, .. } => {
+            // Listed rules trade their priority slots; unsupported ones keep theirs.
+            let tag = |i: usize| items[i].1.open(&x);
+            let listed: BTreeSet<_> = (0..len)
+                .filter(|&i| attr(tag(i), "type").and_then(CfRuleKind::parse).is_some())
+                .collect();
+            let mut slots: Vec<u32> = (listed.iter())
+                .map(|&i| {
+                    attr(tag(i), "priority")
+                        .and_then(|p| p.parse().ok())
+                        .unwrap_or(0)
+                })
+                .collect();
+            slots.sort_unstable();
+            // Duplicate or missing priorities become distinct increasing slots.
+            let mut next = 1;
+            for slot in &mut slots {
+                *slot = (*slot).max(next);
+                next = *slot + 1;
+            }
             let mut seen = BTreeSet::new();
             let mut edits = vec![];
-            for (rank, id) in ids.iter().enumerate() {
+            for (id, slot) in ids.iter().zip(&slots) {
                 let i = index(id, "cf:", len)?;
-                if !seen.insert(i) {
-                    return Err(invalid("duplicate rule ID"));
+                if !listed.contains(&i) || !seen.insert(i) {
+                    return Err(invalid("duplicate or unsupported rule ID"));
                 }
                 let n = items[i].1;
                 edits.push((
                     n.start..n.body,
-                    attribute(n.open(&x), "priority", Some(&(rank + 1).to_string())),
+                    attribute(n.open(&x), "priority", Some(&slot.to_string())),
                 ));
             }
-            if seen.len() != len {
+            if ids.len() != listed.len() {
                 return Err(invalid("incomplete rule order"));
             }
             w.put(&s.part_path, splice(&x, edits));
@@ -839,13 +878,59 @@ pub fn resolve_list_options(
     sheet_id: u32,
     rule: &DataValidationRule,
 ) -> Result<Vec<String>> {
-    list(wb, sheet(wb, sheet_id)?, rule, &[])
+    let s = sheet(wb, sheet_id)?;
+    let w = WorkingParts::new(&wb.package);
+    let fs = rule.formula1.iter().map(|f| raw(f).to_owned());
+    let values = engine_values(wb, &w, s, &[], fs.filter(|f| !plain(wb, s, f)).collect())?;
+    list(wb, s, rule, &[], &values)
+}
+type Values = BTreeMap<String, Vec<CellValue>>;
+/// Whether the reader resolves `f` without the engine: a literal or a reference.
+fn plain(wb: &XlsxWorkbook, s: &SheetInfo, f: &str) -> bool {
+    f.parse::<f64>().is_ok()
+        || literal(f).is_some()
+        || ["TRUE", "FALSE"].iter().any(|b| same(f, b))
+        || target(wb, s, f).is_ok()
+}
+/// One engine pass over `fs`, each `Err` where IronCalc cannot compute it.
+fn engine(
+    wb: &XlsxWorkbook,
+    w: &WorkingParts,
+    s: &SheetInfo,
+    overrides: &[Override],
+    fs: Vec<String>,
+) -> Result<Vec<(String, Result<Vec<CellValue>>)>> {
+    if fs.is_empty() {
+        return Ok(vec![]);
+    }
+    #[cfg(feature = "calc")]
+    {
+        let values = crate::calc::eval_formula_values_working(wb, w, s.sheet_id, overrides, &fs)?;
+        Ok(fs.into_iter().zip(values).collect())
+    }
+    #[cfg(not(feature = "calc"))]
+    {
+        let _ = (wb, w, s, overrides);
+        Err(XlsxError::CalcUnavailable)
+    }
+}
+fn engine_values(
+    wb: &XlsxWorkbook,
+    w: &WorkingParts,
+    s: &SheetInfo,
+    overrides: &[Override],
+    fs: Vec<String>,
+) -> Result<Values> {
+    (engine(wb, w, s, overrides, fs)?.into_iter())
+        .map(|(f, v)| Ok((f, v?)))
+        .collect()
 }
 fn list(
     wb: &XlsxWorkbook,
     s: &SheetInfo,
     r: &DataValidationRule,
     overrides: &[Override],
+    computed: &Values,
 ) -> Result<Vec<String>> {
     let f = raw(r
         .formula1
@@ -853,6 +938,13 @@ fn list(
         .ok_or_else(|| invalid("missing list source"))?);
     if let Some(s) = literal(f) {
         return Ok(s.split(',').map(str::to_owned).collect());
+    }
+    if let Some(v) = computed.get(f) {
+        return Ok(v
+            .iter()
+            .filter(|v| **v != CellValue::Empty)
+            .map(display)
+            .collect());
     }
     let t = target(wb, s, f)?;
     let (info, cells) = reader::sheet_cells(wb, &t.sheet)?;
@@ -883,8 +975,17 @@ fn scalar_edit(v: &EditValue) -> Option<CellValue> {
         EditValue::Formula(_) => return None,
     })
 }
-fn scalar(wb: &XlsxWorkbook, s: &SheetInfo, f: &str, overrides: &[Override]) -> Result<CellValue> {
+fn scalar(
+    wb: &XlsxWorkbook,
+    s: &SheetInfo,
+    f: &str,
+    overrides: &[Override],
+    computed: &Values,
+) -> Result<CellValue> {
     let f = raw(f);
+    if let Some(v) = computed.get(f) {
+        return Ok(v.first().cloned().unwrap_or(CellValue::Empty));
+    }
     if let Ok(n) = f.parse::<f64>() {
         return Ok(CellValue::Number(n));
     }
@@ -937,12 +1038,13 @@ fn static_validation(
     v: &CellValue,
     r: &DataValidationRule,
     overrides: &[Override],
+    computed: &Values,
 ) -> Result<bool> {
     use ValidationKind::*;
     let x = match r.kind {
         Any => return Ok(true),
         List => {
-            return Ok(list(wb, s, r, overrides)?
+            return Ok(list(wb, s, r, overrides, computed)?
                 .iter()
                 .any(|t| same(t, &display(v))))
         }
@@ -961,7 +1063,7 @@ fn static_validation(
     };
     let bound = |f: &String| -> Result<f64> {
         let f = shift_formula(f, origin(&r.ranges), c);
-        number(&scalar(wb, s, &f, overrides)?)
+        number(&scalar(wb, s, &f, overrides, computed)?)
             .ok_or_else(|| invalid("non-numeric validation bound"))
     };
     let op = r.operator.unwrap_or(ValidationOp::Between);
@@ -1050,7 +1152,7 @@ fn validate_sheet(
 ) -> Result<BTreeMap<CellCoord, ValidationResult>> {
     let mut fs = vec![];
     let mut pending = vec![];
-    let mut failures = vec![];
+    let mut checks = vec![];
     for &(c, v) in cells {
         if !c.is_valid() {
             return Err(XlsxError::InvalidAddress(c.to_a1()));
@@ -1069,9 +1171,26 @@ fn validate_sheet(
                     .ok_or_else(|| invalid("missing custom predicate"))?;
                 fs.push((CellRange::single(c), predicate(f, origin(&r.ranges), c)));
                 pending.push((c, r));
-            } else if !static_validation(wb, s, c, v, r, overrides)? {
-                failures.push((c, r));
+            } else {
+                checks.push((c, v, r));
             }
+        }
+    }
+    // Bounds and list sources that are not literals or references take one engine pass.
+    let operands = checks.iter().flat_map(|&(c, _, r)| {
+        let shift = move |f: &String| raw(&shift_formula(f, origin(&r.ranges), c)).to_owned();
+        match r.kind {
+            ValidationKind::Any => vec![],
+            ValidationKind::List => r.formula1.iter().map(|f| raw(f).to_owned()).collect(),
+            _ => r.formula1.iter().chain(&r.formula2).map(shift).collect(),
+        }
+    });
+    let needed: BTreeSet<_> = operands.filter(|f| !plain(wb, s, f)).collect();
+    let computed = engine_values(wb, w, s, overrides, needed.into_iter().collect())?;
+    let mut failures = vec![];
+    for (c, v, r) in checks {
+        if !static_validation(wb, s, c, v, r, overrides, &computed)? {
+            failures.push((c, r));
         }
     }
     let hits = predicates(wb, w, s.sheet_id, overrides, &fs)?;
@@ -1096,12 +1215,11 @@ fn validate_sheet(
 /// Pass the final parsed workbook and overlay after recalculation, with the
 /// original 1-based edit index, sheet ID and coordinate of each changed cell.
 /// Stop is atomic. Other alerts are returned to the caller in edit order.
-#[allow(dead_code)] // Stage 4B pre-commit hook.
 pub(crate) fn validate_batch(
     w: &WorkingParts,
     wb: &XlsxWorkbook,
     changes: &[(usize, u32, CellCoord)],
-) -> Result<Vec<(usize, ValidationResult)>> {
+) -> Result<Vec<ValidationNotice>> {
     let mut alerts = vec![];
     for id in changes.iter().map(|e| e.1).collect::<BTreeSet<_>>() {
         let s = sheet(wb, id)?;
@@ -1131,16 +1249,24 @@ pub(crate) fn validate_batch(
     alerts.sort_by_key(|a| a.0);
     alerts
         .into_iter()
-        .map(|(index, id, c, v)| match v {
-            ValidationResult::Stop { title, message } => Err(XlsxError::ValidationFailed {
-                index,
-                sheet: sheet(wb, id)?.name.clone(),
-                coord: c.to_a1(),
-                style: ValidationAlert::Stop,
-                title,
-                message,
-            }),
-            _ => Ok((index, v)),
+        .map(|(index, id, coord, result)| {
+            let sheet = sheet(wb, id)?.name.clone();
+            match result {
+                ValidationResult::Stop { title, message } => Err(XlsxError::ValidationFailed {
+                    index,
+                    sheet,
+                    coord: coord.to_a1(),
+                    style: ValidationAlert::Stop,
+                    title,
+                    message,
+                }),
+                result => Ok(ValidationNotice {
+                    index,
+                    sheet,
+                    coord,
+                    result,
+                }),
+            }
         })
         .collect()
 }
@@ -1170,9 +1296,31 @@ fn overlay(style: &mut ResolvedStyle, d: &DxfStyle) {
     }
     if let Some(f) = &d.fill {
         let base = &mut style.fill;
-        base.pattern = f.pattern.clone().or(base.pattern.take());
-        base.fg_color = f.fg_color.clone().or(base.fg_color.take());
-        base.bg_color = f.bg_color.clone().or(base.bg_color.take());
+        match f.pattern.as_deref() {
+            // A DXF solid fill, including one with its pattern omitted, shows bgColor.
+            p @ (None | Some("solid")) => {
+                if let Some(c) = f.bg_color.as_ref().or(f.fg_color.as_ref()) {
+                    *base = FillStyle {
+                        pattern: Some("solid".into()),
+                        fg_color: Some(c.clone()),
+                        bg_color: None,
+                    };
+                } else if p.is_some() {
+                    base.pattern = Some("solid".into());
+                }
+            }
+            Some("none") => {
+                *base = FillStyle {
+                    pattern: Some("none".into()),
+                    ..Default::default()
+                }
+            }
+            Some(p) => {
+                base.pattern = Some(p.into());
+                base.fg_color = f.fg_color.clone().or(base.fg_color.take());
+                base.bg_color = f.bg_color.clone().or(base.bg_color.take());
+            }
+        }
     }
     if let Some(b) = &d.border {
         let dest = &mut style.border;
@@ -1194,7 +1342,7 @@ fn overlay(style: &mut ResolvedStyle, d: &DxfStyle) {
         style.num_fmt.clone_from(&d.num_fmt);
     }
 }
-fn threshold(t: &CfValueObject, sorted: &[f64]) -> Option<f64> {
+fn threshold(t: &CfValueObject, sorted: &[f64], computed: &Values) -> Option<f64> {
     use CfValueType::*;
     let (lo, hi) = (*sorted.first()?, *sorted.last()?);
     let value = || {
@@ -1214,7 +1362,7 @@ fn threshold(t: &CfValueObject, sorted: &[f64]) -> Option<f64> {
             let a = sorted[pos.floor() as usize];
             a + (sorted[pos.ceil() as usize] - a) * pos.fract()
         }
-        Formula => return None,
+        Formula => number(computed.get(raw(t.value.as_deref()?))?.first()?)?,
     })
 }
 fn interpolate(colors: &[StyleColor], stops: &[f64], x: f64) -> Option<StyleColor> {
@@ -1256,6 +1404,7 @@ fn cell_is(
             s,
             &shift_formula(r.formulas.get(i)?.as_str(), origin(&r.ranges), c),
             &[],
+            &Values::new(),
         )
         .ok()
     };
@@ -1344,6 +1493,14 @@ pub fn evaluate_conditional_formats(
         }
     }
     let w = WorkingParts::new(&wb.package);
+    // Formula thresholds take one engine pass; one IronCalc cannot compute skips its rule.
+    let cfvo: BTreeSet<_> = (rules.iter().flat_map(|r| &r.thresholds))
+        .filter(|t| cfg!(feature = "calc") && t.kind == CfValueType::Formula)
+        .filter_map(|t| Some(raw(t.value.as_deref()?).to_owned()))
+        .collect();
+    let cfvo: Values = (engine(wb, &w, s, &[], cfvo.into_iter().collect())?.into_iter())
+        .filter_map(|(f, v)| Some((f, v.ok()?)))
+        .collect();
     let matches: BTreeSet<_> = predicates(wb, &w, sheet_id, &[], &fs)?
         .into_iter()
         .filter_map(|((i, c), yes)| yes.then_some((hits[i], c)))
@@ -1391,7 +1548,7 @@ pub fn evaluate_conditional_formats(
             let Some(bounds) = r
                 .thresholds
                 .iter()
-                .map(|t| threshold(t, &values))
+                .map(|t| threshold(t, &values, &cfvo))
                 .collect::<Option<Vec<_>>>()
             else {
                 continue;
@@ -1640,7 +1797,7 @@ mod tests {
         let mut rules = reopen(&w).conditional_formats(1).unwrap();
         assert_eq!(
             rules.iter().map(|r| r.priority).collect::<Vec<_>>(),
-            [3, 2, 1]
+            [9, 8, 7]
         );
         rules[0].formulas = vec!["A1<8".into()];
         apply_rule_edit(&mut w, &wb, &upsert(rules.remove(0))).unwrap();
@@ -1774,6 +1931,55 @@ mod tests {
         assert_eq!(reopen(&w).conditional_formats(1).unwrap().len(), 2);
     }
     #[test]
+    fn dxf_fills_distinguish_omitted_and_none_patterns() {
+        let solid = |c| FillStyle {
+            pattern: Some("solid".into()),
+            fg_color: Some(rgb(c)),
+            bg_color: None,
+        };
+        let wb = fixture(
+            DATA,
+            r#"<conditionalFormatting sqref="B1:B3"><cfRule type="cellIs" operator="equal" priority="1" dxfId="0"><formula>5</formula></cfRule><cfRule type="cellIs" operator="equal" priority="2" dxfId="1"><formula>7</formula></cfRule></conditionalFormatting>"#,
+            r#"<dxf><fill><patternFill><bgColor rgb="FFFF0000"/></patternFill></fill></dxf><dxf><fill><patternFill patternType="none"/></fill></dxf>"#,
+        );
+        let out = evaluate_conditional_formats(&wb, 1).unwrap();
+        assert_eq!(out[&at("B1")].style.fill, solid("FFFF0000"));
+        assert_eq!(out[&at("B3")].style.fill.pattern.as_deref(), Some("none"));
+        // A bgColor-only DXF replaces the cell's own fgColor instead of letting it show.
+        let cell = FillStyle {
+            pattern: Some("solid".into()),
+            fg_color: Some(rgb("FF00FF00")),
+            bg_color: Some(rgb("FF0000FF")),
+        };
+        let fill = |pattern: Option<&str>, fg: Option<&str>, bg: Option<&str>| {
+            let mut style = ResolvedStyle {
+                fill: cell.clone(),
+                ..Default::default()
+            };
+            let d = DxfStyle {
+                fill: Some(FillStyle {
+                    pattern: pattern.map(Into::into),
+                    fg_color: fg.map(rgb),
+                    bg_color: bg.map(rgb),
+                }),
+                ..Default::default()
+            };
+            overlay(&mut style, &d);
+            style.fill
+        };
+        assert_eq!(fill(None, None, Some("FFFF0000")), solid("FFFF0000"));
+        assert_eq!(
+            fill(Some("solid"), None, Some("FFFF0000")),
+            solid("FFFF0000")
+        );
+        assert_eq!(fill(None, Some("FF112233"), None), solid("FF112233"));
+        assert_eq!(fill(None, None, None), cell);
+        assert_eq!(fill(Some("none"), None, None).fg_color, None);
+        let gray = fill(Some("gray125"), Some("FF112233"), None);
+        assert_eq!(gray.pattern.as_deref(), Some("gray125"));
+        assert_eq!(gray.bg_color, Some(rgb("FF0000FF")));
+    }
+    #[test]
     fn sheet_priority_merges_properties_until_stop() {
         let wb = fixture(
             DATA,
@@ -1861,7 +2067,10 @@ mod tests {
         assert_eq!(out[&at("A2")].style.fill.fg_color, Some(rgb("FF808080")));
         assert_eq!(out[&at("B3")].style.fill.fg_color, Some(rgb("FF0000FF")));
         let r = &wb.conditional_formats(1).unwrap()[3];
-        assert_eq!(threshold(&r.thresholds[1], &[5., 5., 7.]), Some(6.));
+        assert_eq!(
+            threshold(&r.thresholds[1], &[5., 5., 7.], &Values::new()),
+            Some(6.)
+        );
         assert_eq!(
             interpolate(&r.colors, &[5., 6., 7.], 5.5),
             Some(rgb("FF808000"))
@@ -2013,7 +2222,18 @@ mod tests {
         let mut edits = vec![(2, 1, at("A2")), (3, 1, at("A3"))];
         assert!(matches!(
             validate_batch(&w, &wb, &edits).unwrap().as_slice(),
-            [(2, Info { .. }), (3, Warning { .. })]
+            [
+                ValidationNotice {
+                    index: 2,
+                    result: Info { .. },
+                    ..
+                },
+                ValidationNotice {
+                    index: 3,
+                    result: Warning { .. },
+                    ..
+                }
+            ]
         ));
         edits.push((5, 1, at("A1")));
         assert!(
@@ -2062,5 +2282,99 @@ mod tests {
         let wb = reopen(&w);
         assert!(wb.conditional_formats(1).unwrap()[0].formulas.is_empty());
         assert_eq!(wb.data_validations(1).unwrap()[0].formula1, None);
+    }
+    #[test]
+    fn reorder_trades_slots_around_unsupported_rules() {
+        let wb = fixture(
+            "",
+            r#"<conditionalFormatting sqref="A1"><cfRule type="expression" priority="1"><formula>TRUE</formula></cfRule><cfRule type="top10" priority="2" rank="1"/><cfRule type="uniqueValues" priority="3"/></conditionalFormatting>"#,
+            "",
+        );
+        let mut w = WorkingParts::new(&wb.package);
+        let ids = vec!["cf:3".into(), "cf:1".into()];
+        apply_rule_edit(&mut w, &wb, &RuleEdit::Reorder { sheet_id: 1, ids }).unwrap();
+        assert!(w
+            .xml(PATH)
+            .unwrap()
+            .contains(r#"type="top10" priority="2""#));
+        let rules = reopen(&w).conditional_formats(1).unwrap();
+        let order: Vec<_> = rules.iter().map(|r| (r.id.as_str(), r.priority)).collect();
+        assert_eq!(order, [("cf:1", 3), ("cf:3", 1)]);
+    }
+    #[test]
+    fn x14_validations_are_read_and_enforced_but_read_only() {
+        let ext = r#"<extLst><ext uri="{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:dataValidations count="1" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:dataValidation type="list" allowBlank="1"><x14:formula1><xm:f>$B$1:$B$2</xm:f></x14:formula1><xm:sqref>A1:A3</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst>"#;
+        let wb = fixture(
+            DATA,
+            &format!(
+                r#"<dataValidations count="1"><dataValidation type="whole" sqref="C1"><formula1>1</formula1></dataValidation></dataValidations>{ext}"#
+            ),
+            "",
+        );
+        let rules = wb.data_validations(1).unwrap();
+        let ids: Vec<_> = rules.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["dv:1", "dvx:1"]);
+        assert_eq!(rules[1].ranges, [range("A1:A3")]);
+        assert_eq!(rules[1].formula1.as_deref(), Some("$B$1:$B$2"));
+        let check = |n| validate_cell_value(&wb, 1, at("A2"), &CellValue::Number(n), &[]);
+        assert_eq!(check(5.).unwrap(), Valid);
+        assert!(matches!(check(6.).unwrap(), Stop { .. }));
+        let mut w = WorkingParts::new(&wb.package);
+        let delete = ValidationEdit::Delete {
+            sheet_id: 1,
+            id: "dvx:1".into(),
+        };
+        assert!(apply_validation_edit(&mut w, &wb, &delete).is_err());
+    }
+    #[test]
+    fn computed_bounds_lists_and_thresholds_use_the_engine() {
+        let body = r#"<conditionalFormatting sqref="A1:A3"><cfRule type="colorScale" priority="1"><colorScale><cfvo type="formula" val="MIN($A$1:$A$3)"/><cfvo type="formula" val="$A$3*1"/><color rgb="FF000000"/><color rgb="FFFFFFFF"/></colorScale></cfRule></conditionalFormatting><dataValidations count="3"><dataValidation type="decimal" operator="lessThanOrEqual" sqref="C1"><formula1>SUM($B$1:$B$2)</formula1></dataValidation><dataValidation type="list" sqref="C2"><formula1>OFFSET($B$2,0,0,2,1)</formula1></dataValidation><dataValidation type="whole" operator="greaterThan" sqref="C3"><formula1>NOSUCHFN(1)</formula1></dataValidation></dataValidations>"#;
+        let wb = fixture(DATA, body, "");
+        let check = |c, n| validate_cell_value(&wb, 1, at(c), &CellValue::Number(n), &[]);
+        #[cfg(feature = "calc")]
+        {
+            assert_eq!(check("C1", 10.).unwrap(), Valid);
+            assert!(matches!(check("C1", 11.).unwrap(), Stop { .. }));
+            assert_eq!(check("C2", 7.).unwrap(), Valid);
+            assert!(matches!(check("C2", 6.).unwrap(), Stop { .. }));
+            assert!(matches!(
+                check("C3", 1.),
+                Err(XlsxError::UncomputableFormula { .. })
+            ));
+            let out = evaluate_conditional_formats(&wb, 1).unwrap();
+            assert_eq!(out[&at("A3")].style.fill.fg_color, Some(rgb("FFFFFFFF")));
+        }
+        #[cfg(not(feature = "calc"))]
+        {
+            assert!(matches!(check("C1", 10.), Err(XlsxError::CalcUnavailable)));
+            assert!(evaluate_conditional_formats(&wb, 1).unwrap().is_empty());
+        }
+    }
+    #[test]
+    fn warning_alerts_reach_edit_and_set_cell_outcomes() {
+        let wb = fixture(
+            "",
+            r#"<dataValidations count="1"><dataValidation type="whole" operator="lessThan" errorStyle="warning" sqref="A1"><formula1>5</formula1></dataValidation></dataValidations>"#,
+            "",
+        );
+        let value = EditValue::Number(7.);
+        let (_, out) = wb
+            .set_cell_bytes("Sheet1", at("A1"), value.clone())
+            .unwrap();
+        assert!(matches!(
+            out.validation_alerts.as_slice(),
+            [ValidationNotice {
+                index: 1,
+                result: Warning { .. },
+                ..
+            }]
+        ));
+        let set = XlsxEdit::Set {
+            sheet_id: 1,
+            coord: at("A1"),
+            value,
+        };
+        let (_, out) = wb.apply_edits_bytes(&[set], Default::default()).unwrap();
+        assert_eq!(out.validation_alerts[0].coord, at("A1"));
     }
 }

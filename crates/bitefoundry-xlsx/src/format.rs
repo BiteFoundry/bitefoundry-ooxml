@@ -578,6 +578,32 @@ fn group_thousands(digits: &str) -> String {
     out
 }
 
+/// The serial of an ISO 8601 `t="d"` value, `YYYY-MM-DD` with an optional `THH:MM[:SS]`.
+pub(crate) fn iso_serial(s: &str, date1904: bool) -> Option<f64> {
+    let (date, time) = s.trim().split_once('T').unwrap_or((s.trim(), ""));
+    let mut ymd = date.splitn(3, '-').map(str::parse::<i64>);
+    let (y, m, d) = (ymd.next()?.ok()?, ymd.next()?.ok()?, ymd.next()?.ok()?);
+    let (yy, mm) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let (era, yoe) = (yy.div_euclid(400), yy.rem_euclid(400));
+    let day = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * mm + 2) / 5 + d - 719_469;
+    if civil_from_days(day) != (y, m, d) {
+        return None;
+    }
+    let mut fraction = 0.0;
+    if !time.is_empty() {
+        let parts = time.trim_end_matches('Z').split(':');
+        for (part, per_day) in parts.zip([24.0, 1440.0, 86_400.0]) {
+            fraction += part.parse::<f64>().ok()? / per_day;
+        }
+    }
+    let serial = match date1904 {
+        true => day - DAY_1904_01_01,
+        // Serials before 1900-03-01 skip Excel's fictitious 1900-02-29.
+        false => day - DAY_1899_12_30 - i64::from(day - DAY_1899_12_30 < 61),
+    };
+    Some(serial as f64 + fraction)
+}
+
 /// (year, month, day) of a day number counted from 1970-01-01 (proleptic Gregorian).
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
@@ -758,5 +784,16 @@ mod tests {
         assert_eq!(text("0.00").text, "x");
         let red = format_cell_styled(&CellValue::Number(3.0), Some("[Red][DBNum1]0"), false);
         assert_eq!((red.text.as_str(), red.color), ("3", section_color("red")));
+    }
+
+    #[test]
+    fn iso_dates_map_to_serials() {
+        assert_eq!(iso_serial("2024-01-15", false), Some(45306.0));
+        assert_eq!(iso_serial("2024-01-15T12:00:00Z", false), Some(45306.5));
+        assert_eq!(iso_serial("2024-01-15", true), Some(43844.0));
+        assert_eq!(iso_serial("1900-02-28", false), Some(59.0));
+        assert_eq!(iso_serial("1900-03-01", false), Some(61.0));
+        assert_eq!(iso_serial("2024-02-30", false), None);
+        assert_eq!(iso_serial("15/01/2024", false), None);
     }
 }

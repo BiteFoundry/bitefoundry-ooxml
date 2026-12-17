@@ -47,6 +47,9 @@ pub fn page_setup(wb: &XlsxWorkbook, sheet_id: u32) -> Result<PageSetupInfo> {
         p.paper_size = n.num("paperSize");
         p.fit_to_width = n.num("fitToWidth");
         p.fit_to_height = n.num("fitToHeight");
+        if n.get("pageOrder") == Some("overThenDown") {
+            p.page_order = PageOrder::OverThenDown;
+        }
     }
     if let Some(n) = root.child("pageMargins") {
         let get = |k| n.num(k).unwrap_or_default();
@@ -350,6 +353,10 @@ pub(crate) fn apply_page_edit(
             ("paperSize", num(p.paper_size)),
             ("fitToWidth", num(p.fit_to_width)),
             ("fitToHeight", num(p.fit_to_height)),
+            (
+                "pageOrder",
+                matches!(p.page_order, PageOrder::OverThenDown).then(|| "overThenDown".into()),
+            ),
         ],
         None,
     );
@@ -484,6 +491,7 @@ mod tests {
             fit_to_page: true,
             fit_to_width: Some(1),
             fit_to_height: Some(0),
+            page_order: PageOrder::OverThenDown,
             grid_lines: true,
             headings: true,
             horizontal_centered: true,
@@ -532,6 +540,7 @@ mod tests {
         assert!(x.contains(r#"<brk id="3" min="0" max="16383" man="1"/>"#));
         assert!(x.contains(r#"<brk id="7" min="0" max="1048575" man="1"/>"#));
         assert!(x.contains(auto) && x.contains("custom=\"keep\""));
+        assert!(x.contains(r#"pageOrder="overThenDown""#));
         let ns = elements(&x)?;
         let order: Vec<_> = ns
             .iter()

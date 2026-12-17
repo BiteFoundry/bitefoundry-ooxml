@@ -241,6 +241,11 @@ impl XlsxWorkbook {
         charts::charts(self, sheet_id)
     }
 
+    /// Pictures, shapes, connectors and groups on the sheet's drawing.
+    pub fn drawing_object_counts(&self, sheet_id: u32) -> Result<DrawingObjectCounts, XlsxError> {
+        charts::drawing_object_counts(self, sheet_id)
+    }
+
     pub fn sparklines(&self, sheet_id: u32) -> Result<Vec<SparklineGroupInfo>, XlsxError> {
         charts::sparklines(self, sheet_id)
     }

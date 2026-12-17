@@ -18,7 +18,7 @@ use crate::reader::{self, ParsedSheet, MAIN, REL, STRICT, STRICT_REL};
 use crate::types::*;
 use crate::xml_util::*;
 use bitefoundry_opc::{self as opc, rels_path_for, resolve_rel_target, OpcPackage, Relationship};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use TransformKind::*;
 
 type Result<T = ()> = std::result::Result<T, XlsxError>;
@@ -178,13 +178,14 @@ struct Tab {
     rid: String,
     path: String,
     xml: String,
+    dynamic: std::sync::Arc<HashSet<u32>>,
 }
 impl Tab {
     fn visible(&self) -> bool {
         !matches!(attr(&self.xml, "state"), Some("hidden" | "veryHidden"))
     }
     fn parse(&self, x: &str) -> Result<ParsedSheet> {
-        reader::parse_sheet(&self.path, x, &self.name, &Default::default())
+        reader::parse_sheet(&self.path, x, &self.name, &self.dynamic)
     }
 }
 
@@ -269,9 +270,28 @@ impl<'a> WorkingParts<'a> {
         rels.retain(|r| !r.target_mode.as_ref().is_some_and(|m| same(m, "External")));
         Ok(rels)
     }
+    /// A part the staged workbook relationships name as `kind`.
+    fn book_part(&self, kind: &str) -> Result<Option<String>> {
+        let rel = (self.rels(BOOK)?.into_iter()).find(|r| reader::rel_kind(r) == Some(kind));
+        let path = rel
+            .map(|r| resolve_rel_target(BOOK, &r.target))
+            .transpose()?;
+        Ok(path.filter(|p| self.has(p)))
+    }
+    /// Dynamic-array cell metadata indices of the staged `sheetMetadata` part.
+    pub(crate) fn dynamic(&self) -> Result<HashSet<u32>> {
+        reader::dynamic_for(self, self.book_part("sheetMetadata")?.as_deref())
+    }
+    pub(crate) fn styles(&self) -> Result<crate::styles::StylesTable> {
+        match self.book_part("styles")? {
+            Some(p) => crate::styles::parse_styles(&p, &self.xml(&p)?),
+            None => Ok(Default::default()),
+        }
+    }
     fn tabs(&self) -> Result<Vec<Tab>> {
         let book = self.xml(BOOK)?;
         let rels = self.rels(BOOK)?;
+        let dynamic = std::sync::Arc::new(self.dynamic()?);
         let mut tabs = Vec::<Tab>::new();
         reader::walk(BOOK, &book, |path, n| {
             if path == "/workbook/sheets/sheet" {
@@ -287,6 +307,7 @@ impl<'a> WorkingParts<'a> {
                         rid,
                         path: resolve_rel_target(BOOK, &rel.target)?,
                         xml: String::new(),
+                        dynamic: dynamic.clone(),
                     });
                 } else {
                     tabs.last_mut().unwrap().xml = book[n.span].into()
@@ -364,11 +385,7 @@ fn check_arrays(t: &Tab, d: &ParsedSheet, r: CellRange, insert: bool) -> Result 
 
 fn check_locks(w: &WorkingParts, t: &Tab, d: &ParsedSheet, area: CellRange, force: bool) -> Result {
     if !force && d.protection.protected {
-        let styles = if w.has(reader::STYLES) {
-            crate::styles::parse_styles(reader::STYLES, &w.xml(reader::STYLES)?)?
-        } else {
-            Default::default()
-        };
+        let styles = w.styles()?;
         for cell in d.cells_in(area) {
             let s = d.effective_style(cell.coord, cell.s);
             if styles.locked(s) || styles.hidden(s) && cell.formula.is_some() {
@@ -1004,6 +1021,7 @@ fn shift_parts(w: &mut WorkingParts, tabs: &[Tab], k: &TransformKind) -> Result 
     let all = names(tabs);
     let mut seen = BTreeSet::new();
     let mut parts = vec![(BOOK.into(), String::new())];
+    let dynamic = w.dynamic()?;
     for t in tabs {
         let mut paths = BTreeSet::new();
         graph(w, &t.path, &mut paths)?;
@@ -1019,7 +1037,7 @@ fn shift_parts(w: &mut WorkingParts, tabs: &[Tab], k: &TransformKind) -> Result 
         if matches!(k, AxisInsert { .. } | AxisDelete { .. } | MoveRange { .. })
             && x.contains("sheetData")
         {
-            let d = reader::parse_sheet(&path, &x, &sheet, &Default::default())?;
+            let d = reader::parse_sheet(&path, &x, &sheet, &dynamic)?;
             let target = match k {
                 AxisInsert { target_sheet, .. } | AxisDelete { target_sheet, .. } => {
                     target_sheet == &sheet
@@ -1875,6 +1893,7 @@ pub(crate) fn apply_sheet_edit(w: &mut WorkingParts, e: &SheetEdit, force: bool)
                 rid,
                 path,
                 xml,
+                dynamic: old.first().map(|t| t.dynamic.clone()).unwrap_or_default(),
             };
             let pos = match *e {
                 Duplicate {
@@ -1912,7 +1931,7 @@ pub(crate) fn apply_sheet_edit(w: &mut WorkingParts, e: &SheetEdit, force: bool)
                     links.as_bytes(),
                     &tab.rid,
                     &format!("{rel}/worksheet"),
-                    &tab.path[3..],
+                    &format!("/{}", tab.path),
                 )?,
             );
             tabs.insert(pos, tab);

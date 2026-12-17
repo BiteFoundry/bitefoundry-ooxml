@@ -984,14 +984,7 @@ impl<'a> Target<'a> {
         } else {
             None
         };
-        let dynamic = wb.parsed[path]
-            .cells
-            .iter()
-            .filter_map(|c| match c.formula_kind {
-                Some(FormulaKind::DynamicArray { cm, .. }) => cm,
-                _ => None,
-            })
-            .collect();
+        let dynamic = w.dynamic()?;
         Ok(Self {
             info,
             xml: w.xml(path)?,
