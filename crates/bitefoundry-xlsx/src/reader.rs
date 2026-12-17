@@ -238,7 +238,11 @@ pub(crate) fn relationships(
     package: &OpcPackage,
     source: &str,
 ) -> Result<Vec<Relationship>, XlsxError> {
-    let part = rels_path_for(source);
+    let mut part = rels_path_for(source);
+    // Some producers store the root relationships as `_RELS/.RELS`.
+    if !package.has_part(&part) {
+        part = package.find_part_ci(&part).map_or(part, str::to_owned);
+    }
     let bytes = package.read_part(&part)?;
     let mut rels = parse_relationships(&part, strip_utf8_bom(&bytes).0)?;
     rels.retain(|r| {
@@ -308,6 +312,7 @@ pub(crate) fn read_working(
     let dynamic = dynamic_for(w, metadata_path.as_deref())?;
     let mut protection = WorkbookProtection::default();
     let mut date1904 = false;
+    let mut full_calc_on_load = false;
     let mut active_tab = None;
     let mut defined_names = Vec::<DefinedNameInfo>::new();
     let mut total_tabs = 0;
@@ -326,6 +331,7 @@ pub(crate) fn read_working(
                 active_tab = Some(number(part, e, "activeTab")?.unwrap_or(0) as usize);
             }
             "/workbook/workbookPr" => date1904 = flag(part, e, "date1904", false)?,
+            "/workbook/calcPr" => full_calc_on_load = flag(part, e, "fullCalcOnLoad", false)?,
             "/workbook/workbookProtection" => {
                 protection = WorkbookProtection {
                     lock_structure: flag(part, e, "lockStructure", false)?,
@@ -395,6 +401,7 @@ pub(crate) fn read_working(
         protection,
         parsed,
         has_importer_incompatible_layout: false,
+        full_calc_on_load,
     };
     wb.has_importer_incompatible_layout = incompatible_layout(&wb);
     Ok(wb)
@@ -456,10 +463,9 @@ pub(crate) fn reload_working(
     sst_items_changed: bool,
 ) -> Result<XlsxWorkbook, XlsxError> {
     let book_rels = rels_path_for(&prev.workbook_part);
-    if dirty
-        .iter()
-        .any(|p| *p == prev.workbook_part || *p == book_rels || p == "_rels/.rels")
-    {
+    if dirty.iter().any(|p| {
+        *p == prev.workbook_part || *p == book_rels || p.eq_ignore_ascii_case("_rels/.rels")
+    }) {
         return read_working(&prev.package, w);
     }
     let mut next = XlsxWorkbook {
@@ -479,6 +485,7 @@ pub(crate) fn reload_working(
         defined_names: prev.defined_names.clone(),
         total_tabs: prev.total_tabs,
         tab_ids: prev.tab_ids.clone(),
+        full_calc_on_load: prev.full_calc_on_load,
     };
     if next.styles_part.is_none() {
         // The relationship can predate its part.

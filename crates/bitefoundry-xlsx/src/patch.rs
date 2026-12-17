@@ -18,6 +18,7 @@ use bitefoundry_opc::{
 };
 use quick_xml::events::Event;
 use quick_xml::Reader;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::Path;
@@ -95,7 +96,7 @@ type Writes = BTreeMap<CellCoord, Write>;
 type Plan = BTreeMap<u32, Writes>;
 
 /// The most blank cells one format or clear may write.
-const MAX_FORMAT_CELLS: u64 = 100_000;
+pub(crate) const MAX_FORMAT_CELLS: u64 = 100_000;
 
 /// How an edit changes row or column styles.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -268,6 +269,47 @@ fn address(r: CellRange) -> String {
 
 fn contains(r: CellRange, c: CellCoord) -> bool {
     (r.start.row..=r.end.row).contains(&c.row) && (r.start.col..=r.end.col).contains(&c.col)
+}
+
+/// A spill as `(sheet_id, anchor, range)`.
+type Spill = (u32, CellCoord, CellRange);
+
+/// The spill of each anchor an engine diff writes.
+fn spill_ranges(diff: &CalcDiff) -> Vec<Spill> {
+    (diff.updates.iter())
+        .filter(|u| u.owner_anchor.is_none())
+        .filter_map(|u| Some((u.sheet_id, u.coord, u.array_range?)))
+        .collect()
+}
+
+/// `r` without its top-left `anchor`, as at most two rectangles.
+fn beside(r: CellRange, anchor: CellCoord) -> Vec<CellRange> {
+    if r.start != anchor {
+        return vec![r];
+    }
+    let mut parts = Vec::new();
+    if r.end.col > r.start.col {
+        parts.push(CellRange {
+            start: CellCoord {
+                col: r.start.col + 1,
+                ..r.start
+            },
+            end: CellCoord {
+                row: r.start.row,
+                ..r.end
+            },
+        });
+    }
+    if r.end.row > r.start.row {
+        parts.push(CellRange {
+            start: CellCoord {
+                row: r.start.row + 1,
+                ..r.start
+            },
+            end: r.end,
+        });
+    }
+    parts
 }
 
 fn target(edit: &XlsxEdit) -> Result<(u32, CellRange), XlsxError> {
@@ -602,7 +644,7 @@ impl XlsxWorkbook {
             targets.cells(&plan, 0);
             (targets, plan)
         };
-        self.write_plan(w, plan, diff, opts, false, false)?;
+        self.write_plan(w, plan, diff, opts, false, false, Some(&spill_ranges(diff)))?;
         if !plan_staged {
             for e in edits {
                 clear_links(w, self, e, opts.force_unprotect)?;
@@ -612,16 +654,19 @@ impl XlsxWorkbook {
     }
 
     /// Without a `supplied` diff, `defer` clears dependent caches instead of evaluating.
-    fn execute(
+    /// `clear_defer` completes an explicit full recalculation, so open no longer needs one.
+    /// Also returns the diff that was applied.
+    fn execute<'d>(
         &self,
         edits: &[XlsxEdit],
-        supplied: Option<&CalcDiff>,
+        supplied: Option<&'d CalcDiff>,
         defer: bool,
+        clear_defer: bool,
         opts: EditOptions,
         inverse: bool,
-    ) -> Result<(PackagePatch, AppliedBatch), XlsxError> {
+    ) -> Result<(PackagePatch, AppliedBatch, Cow<'d, CalcDiff>), XlsxError> {
         let mut w = WorkingParts::new(&self.package);
-        if !edits.is_empty() {
+        if !edits.is_empty() || (clear_defer && self.full_calc_on_load) {
             self.check_signature(opts)?;
         }
         let mut sequential = edits
@@ -643,17 +688,19 @@ impl XlsxWorkbook {
         let mut targets;
         let mut axis_cleared = false;
         let mut staged_live = None;
-        let mut batch = if sequential {
+        let (mut batch, diff) = if sequential {
             let (live, staged, changes) =
                 self.stage(&mut w, edits, opts, inverse || edits.len() > 1)?;
             targets = changes;
             let live = &*staged_live.insert(live);
             let policy = batch_calc_policy(edits, live);
-            let auto;
-            let diff =
-                if let Some(diff) = supplied.filter(|d| !inverse || **d != CalcDiff::default()) {
-                    diff
-                } else {
+            let (diff, trusted) = match supplied.filter(|d| !inverse || **d != CalcDiff::default())
+            {
+                Some(d) => (
+                    Cow::Borrowed(d),
+                    self.verified_spills(live, &w, edits, d, opts, true)?,
+                ),
+                None => {
                     #[cfg(feature = "calc")]
                     let d = if defer {
                         self.deferred(live, edits, policy, None)
@@ -662,52 +709,135 @@ impl XlsxWorkbook {
                     };
                     #[cfg(not(feature = "calc"))]
                     let d = self.deferred(live, edits, policy, None);
-                    auto = d;
-                    &auto
-                };
+                    let trusted = Some(spill_ranges(&d));
+                    (Cow::Owned(d), trusted)
+                }
+            };
             let mut batch = live.write_plan(
                 &mut w,
                 Plan::new(),
-                diff,
+                &diff,
                 opts,
                 false,
                 policy != CalcPolicy::None,
+                trusted.as_deref(),
             )?;
             batch.outcome.edited = staged.edited;
             batch.outcome.objects = staged.objects;
             batch.outcome.recalculated.extend(staged.recalculated);
             batch.outcome.calc_chain_removed |= staged.calc_chain_removed;
-            batch
+            (batch, diff)
         } else {
             let plan = self.plan(edits, opts, inverse)?;
             targets = Targets::default();
             targets.cells(&plan, 0);
-            let auto;
-            let diff = if let Some(diff) = supplied {
-                diff
-            } else {
-                auto = self.calculate(edits, &plan, defer)?;
-                &auto
+            let (diff, trusted) = match supplied {
+                Some(d) => (
+                    Cow::Borrowed(d),
+                    self.verified_spills(self, &w, edits, d, opts, false)?,
+                ),
+                None => {
+                    let d = self.calculate(edits, &plan, defer)?;
+                    let trusted = Some(spill_ranges(&d));
+                    (Cow::Owned(d), trusted)
+                }
             };
-            let batch = self.write_plan(&mut w, plan, diff, opts, inverse, false)?;
+            let batch = self.write_plan(
+                &mut w,
+                plan,
+                &diff,
+                opts,
+                inverse,
+                false,
+                trusted.as_deref(),
+            )?;
             // Row and column styles have no cell-edit inverse, so replay restores the parts.
             axis_cleared = self.clear_axes(&mut w, edits)?;
-            batch
+            (batch, diff)
         };
+        if clear_defer {
+            let xml = w.xml(&self.workbook_part)?;
+            let updated = calc_on_load(&xml, false)?;
+            if xml != updated {
+                w.put(&self.workbook_part, updated);
+            }
+        }
+        // Cell edits write the workbook part only to set or clear `fullCalcOnLoad`.
+        let calc_pr_changed = w.parts.contains_key(&self.workbook_part);
         let live = staged_live.as_ref().unwrap_or(self);
         let charts_changed = targets.finish(&mut w, self, live, &batch.outcome)?;
         let mut patch = self.part_patch(&w.parts)?;
         if opts.strip_signatures && self.info.digitally_signed {
             patch.strip_signatures();
         }
-        if sequential || axis_cleared || charts_changed || patch.strip_signatures {
+        if sequential || axis_cleared || charts_changed || calc_pr_changed || patch.strip_signatures
+        {
             batch.replay = BatchReplay::PartDelta {
                 before: BTreeMap::new(),
                 after: BTreeMap::new(),
                 stripped_signatures: patch.strip_signatures,
             };
         }
-        Ok((patch, batch))
+        Ok((patch, batch, diff))
+    }
+
+    /// Spill ranges a supplied diff may use to claim locked cells, from an independent
+    /// evaluation; `None` when it claims nothing beyond the stored arrays.
+    fn verified_spills(
+        &self,
+        live: &Self,
+        w: &WorkingParts,
+        edits: &[XlsxEdit],
+        diff: &CalcDiff,
+        opts: EditOptions,
+        sequential: bool,
+    ) -> Result<Option<Vec<Spill>>, XlsxError> {
+        if opts.force_unprotect || !live.claims_spill(diff) {
+            return Ok(None);
+        }
+        #[cfg(feature = "calc")]
+        let engine = if edits.is_empty() {
+            // `batch_calc_policy([])` is `None`; an empty batch with a diff commits an F9 result.
+            crate::calc::CalcSession::open(live)?.recalculate_all(live)?
+        } else if sequential {
+            let policy = batch_calc_policy(edits, live);
+            crate::calc::evaluate_working(self, live, w, edits, policy, false)?.0
+        } else {
+            crate::calc::evaluate_batch(self, edits)?
+        };
+        #[cfg(not(feature = "calc"))]
+        let engine = {
+            let _ = (w, edits, sequential);
+            CalcDiff::default()
+        };
+        Ok(Some(spill_ranges(&engine)))
+    }
+
+    /// Whether `diff` grows an anchor or writes a follower outside the stored arrays of a
+    /// protected sheet.
+    fn claims_spill(&self, diff: &CalcDiff) -> bool {
+        let mut arrays = BTreeMap::new();
+        diff.updates.iter().any(|u| {
+            let Ok(s) = self.sheet(u.sheet_id) else {
+                return false;
+            };
+            if !self.parsed[&s.part_path].protection.protected {
+                return false;
+            }
+            let stored: &Vec<_> = arrays
+                .entry(u.sheet_id)
+                .or_insert_with(|| self.array_ranges(u.sheet_id));
+            match u.owner_anchor.filter(|a| *a != u.coord) {
+                Some(_) => !stored
+                    .iter()
+                    .any(|(a, r, _)| *a != u.coord && contains(*r, u.coord)),
+                None => u.array_range.is_some_and(|r| {
+                    !stored.iter().any(|(a, e, _)| {
+                        *a == u.coord && contains(*e, r.start) && contains(*e, r.end)
+                    })
+                }),
+            }
+        })
     }
 
     // Keep the ZIP immutable. Only the overlay and its parsed offsets advance between edits.
@@ -755,7 +885,7 @@ impl XlsxWorkbook {
                     })?;
                     targets.cells(&plan, i);
                     let out = live
-                        .write_plan(w, plan, &CalcDiff::default(), opts, false, false)?
+                        .write_plan(w, plan, &CalcDiff::default(), opts, false, false, None)?
                         .outcome;
                     outcome.calc_chain_removed |= out.calc_chain_removed;
                     outcome.edited.extend(out.edited);
@@ -787,7 +917,7 @@ impl XlsxWorkbook {
                         }
                         targets.cells(&plan, i);
                         let out = live
-                            .write_plan(w, plan, &CalcDiff::default(), opts, false, false)?
+                            .write_plan(w, plan, &CalcDiff::default(), opts, false, false, None)?
                             .outcome;
                         outcome.calc_chain_removed |= out.calc_chain_removed;
                         outcome.edited.extend(out.edited);
@@ -1349,30 +1479,48 @@ impl XlsxWorkbook {
         plan: &mut Plan,
         diff: &CalcDiff,
         opts: EditOptions,
+        trusted: Option<&[Spill]>,
     ) -> Result<(), XlsxError> {
-        let check = |id, at: CellCoord, cache: bool| -> Result<(), XlsxError> {
+        let trusted = trusted.unwrap_or_default();
+        // The stored arrays of each protected sheet the diff writes.
+        let protected: BTreeSet<u32> = (diff.updates.iter().map(|u| u.sheet_id))
+            .chain(diff.cleared_spills.iter().map(|c| c.0))
+            .filter(|&id| {
+                !opts.force_unprotect
+                    && (self.sheet(id))
+                        .is_ok_and(|s| self.parsed[&s.part_path].protection.protected)
+            })
+            .collect();
+        let arrays: BTreeMap<_, _> = (protected.into_iter())
+            .map(|id| (id, self.array_ranges(id)))
+            .collect();
+        let check = |id, at: CellCoord, cache: bool, owner: Option<CellCoord>| {
             let data = &self.parsed[&self.sheet(id)?.part_path];
             if !at.is_valid() {
                 return Err(XlsxError::InvalidAddress(at.to_a1()));
             }
-            if data.protection.protected && !opts.force_unprotect {
-                let formula = cache
-                    && data
-                        .cells
-                        .iter()
-                        .any(|c| c.coord == at && c.formula.is_some());
-                let spill = self
-                    .array_ranges(id)
-                    .iter()
-                    .any(|(a, r, _)| *a != at && contains(*r, at));
-                if !formula && !spill {
+            if let Some(stored) = arrays.get(&id) {
+                let formula = data.cell(at).is_some_and(|c| c.formula.is_some());
+                let member = stored.iter().any(|(a, r, _)| *a != at && contains(*r, at));
+                let allowed = match owner {
+                    // A follower write drops the formula, so it may only claim a stored
+                    // member or a verified spill.
+                    Some(a) => {
+                        !formula
+                            && (member
+                                || (trusted.iter())
+                                    .any(|&(i, b, r)| i == id && b == a && contains(r, at)))
+                    }
+                    None => (cache && formula) || member,
+                };
+                if !allowed {
                     self.check_target(id, CellRange::single(at), opts, ClearKind::Contents)?;
                 }
             }
             Ok(())
         };
         for &(id, c) in &diff.cleared_spills {
-            check(id, c, false)?;
+            check(id, c, false, None)?;
             let w = plan.entry(id).or_default().entry(c).or_default();
             if !w.replace {
                 w.replace = true;
@@ -1380,10 +1528,12 @@ impl XlsxWorkbook {
             }
         }
         for u in &diff.updates {
+            let owner = u.owner_anchor.filter(|a| *a != u.coord);
             check(
                 u.sheet_id,
                 u.coord,
                 matches!(u.formula_write, FormulaWriteMode::PreserveExisting),
+                owner,
             )?;
             if let Some(anchor) = u.owner_anchor {
                 if !anchor.is_valid() {
@@ -1394,6 +1544,17 @@ impl XlsxWorkbook {
                 if !r.is_valid() {
                     return Err(XlsxError::InvalidAddress(address(r)));
                 }
+                // A grown anchor claims its whole range for later follower writes.
+                let grown = arrays.get(&u.sheet_id).is_some_and(|s| {
+                    !s.iter().any(|(a, e, _)| {
+                        *a == u.coord && contains(*e, r.start) && contains(*e, r.end)
+                    })
+                });
+                if owner.is_none() && grown && !trusted.contains(&(u.sheet_id, u.coord, r)) {
+                    for part in beside(r, u.coord) {
+                        self.check_target(u.sheet_id, part, opts, ClearKind::Contents)?;
+                    }
+                }
             }
             if let Some(v) = &u.value {
                 validate(v, u.coord)?;
@@ -1403,7 +1564,7 @@ impl XlsxWorkbook {
                 .or_default()
                 .entry(u.coord)
                 .or_default();
-            let follower = u.owner_anchor.is_some_and(|a| a != u.coord);
+            let follower = owner.is_some();
             if let FormulaWriteMode::WriteNormalized(s) = &u.formula_write {
                 validate_xml10_str(&u.coord.to_a1(), s)?;
                 if w.edit.is_some() && s.starts_with("<inverse ") {
@@ -1639,7 +1800,7 @@ impl XlsxWorkbook {
         diff: &CalcDiff,
         opts: EditOptions,
     ) -> Result<(Vec<u8>, EditOutcome), XlsxError> {
-        let (patch, batch) = self.execute(edits, Some(diff), false, opts, false)?;
+        let (patch, batch, _) = self.execute(edits, Some(diff), false, false, opts, false)?;
         Ok((self.bytes(&patch)?, batch.outcome))
     }
 
@@ -1650,7 +1811,7 @@ impl XlsxWorkbook {
         edits: &[XlsxEdit],
         opts: EditOptions,
     ) -> Result<(Vec<u8>, EditOutcome), XlsxError> {
-        let (patch, batch) = self.execute(edits, None, true, opts, false)?;
+        let (patch, batch, _) = self.execute(edits, None, true, false, opts, false)?;
         Ok((self.bytes(&patch)?, batch.outcome))
     }
 
@@ -1676,7 +1837,7 @@ impl XlsxWorkbook {
         edits: &[XlsxEdit],
         opts: EditOptions,
     ) -> Result<(PackagePatch, EditOutcome), XlsxError> {
-        let (patch, batch) = self.execute(edits, None, false, opts, false)?;
+        let (patch, batch, _) = self.execute(edits, None, false, false, opts, false)?;
         Ok((patch, batch.outcome))
     }
 
@@ -1701,7 +1862,47 @@ impl XlsxWorkbook {
         diff: &CalcDiff,
         opts: EditOptions,
     ) -> Result<AppliedBatch, XlsxError> {
-        let (patch, mut batch) = self.execute(edits, Some(diff), false, opts, true)?;
+        let (patch, batch, _) = self.execute(edits, Some(diff), false, false, opts, true)?;
+        self.commit(patch, batch)
+    }
+
+    /// [`Self::apply_in_memory`] without evaluation: dependent caches are cleared and the
+    /// workbook recalculates on open. Returns the applied diff for the caller's own model.
+    pub fn apply_in_memory_deferred(
+        &mut self,
+        edits: &[XlsxEdit],
+        opts: EditOptions,
+    ) -> Result<(AppliedBatch, CalcDiff), XlsxError> {
+        let (patch, batch, diff) = self.execute(edits, None, true, false, opts, true)?;
+        let diff = diff.into_owned();
+        Ok((self.commit(patch, batch)?, diff))
+    }
+
+    /// Commits an explicit full recalculation such as F9 and clears `fullCalcOnLoad`.
+    pub fn apply_in_memory_recalc(
+        &mut self,
+        diff: &CalcDiff,
+        opts: EditOptions,
+    ) -> Result<AppliedBatch, XlsxError> {
+        let (patch, batch, _) = self.execute(&[], Some(diff), false, true, opts, true)?;
+        self.commit(patch, batch)
+    }
+
+    /// Whether the workbook asks to be recalculated when opened.
+    pub fn full_calc_on_load(&self) -> bool {
+        self.full_calc_on_load
+    }
+
+    /// Whether committing a full recalculation that produced `diff` would change nothing.
+    pub fn is_calc_noop(&self, diff: &CalcDiff) -> bool {
+        diff.updates.is_empty() && diff.cleared_spills.is_empty() && !self.full_calc_on_load
+    }
+
+    fn commit(
+        &mut self,
+        patch: PackagePatch,
+        mut batch: AppliedBatch,
+    ) -> Result<AppliedBatch, XlsxError> {
         if patch != PackagePatch::default() {
             let fresh = self.reload(&patch)?;
             if let BatchReplay::PartDelta {
@@ -1717,9 +1918,12 @@ impl XlsxWorkbook {
                     .chain(patch.added.keys())
                     .collect();
                 if *stripped_signatures {
+                    // Stripping rewrites content types and any relationship part, whatever
+                    // case the package stores their names in.
                     names.extend(self.package.entry_names().iter().filter(|n| {
                         !fresh.package.has_part(n)
-                            || matches!(n.as_str(), CONTENT_TYPES | "_rels/.rels")
+                            || n.eq_ignore_ascii_case(CONTENT_TYPES)
+                            || n.to_ascii_lowercase().ends_with(".rels")
                     }));
                 }
                 for name in names {
@@ -1861,6 +2065,8 @@ impl XlsxWorkbook {
         Ok(patch)
     }
 
+    /// `trusted` lists the engine spills the diff's followers may claim on protected sheets.
+    #[allow(clippy::too_many_arguments)]
     fn write_plan(
         &self,
         w: &mut WorkingParts,
@@ -1869,13 +2075,14 @@ impl XlsxWorkbook {
         opts: EditOptions,
         inverse: bool,
         structural: bool,
+        trusted: Option<&[Spill]>,
     ) -> Result<AppliedBatch, XlsxError> {
         if plan.is_empty() && (!diff.updates.is_empty() || !diff.cleared_spills.is_empty()) {
             self.check_signature(opts)?;
         }
         // Recalculation may also touch protected sheets that the user didn't select.
         let targets: BTreeSet<_> = plan.keys().copied().collect();
-        self.merge_diff(&mut plan, diff, opts)?;
+        self.merge_diff(&mut plan, diff, opts, trusted)?;
         let changed = structural
             || plan
                 .values()
@@ -1900,7 +2107,7 @@ impl XlsxWorkbook {
         };
         if batch.outcome.deferred_recalc {
             let xml = w.xml(&self.workbook_part)?;
-            let updated = defer(&xml)?;
+            let updated = calc_on_load(&xml, true)?;
             if xml != updated {
                 w.put(&self.workbook_part, updated);
             }
@@ -2147,7 +2354,7 @@ impl XlsxWorkbook {
         let mut w = WorkingParts::new(&self.package);
         let mut targets = Targets::default();
         targets.cells(&plan, 0);
-        let batch = self.write_plan(&mut w, plan, &diff, opts, false, false)?;
+        let batch = self.write_plan(&mut w, plan, &diff, opts, false, false, None)?;
         targets.finish(&mut w, self, self, &batch.outcome)?;
         let patch = self.part_patch(&w.parts)?;
         let EditOutcome {
@@ -2731,16 +2938,17 @@ fn write_rows(
     Ok(splice(xml, changes))
 }
 
-fn defer(xml: &str) -> Result<String, XlsxError> {
+/// Sets or clears `calcPr@fullCalcOnLoad`.
+fn calc_on_load(xml: &str, on: bool) -> Result<String, XlsxError> {
     let nodes = elements(xml)?;
     let root = &nodes[0];
     let mut result = xml.to_owned();
     if let Some(n) = root.children(&nodes, "calcPr").next() {
         result.replace_range(
             n.start..n.body,
-            &attribute(n.open(xml), "fullCalcOnLoad", Some("1")),
+            &attribute(n.open(xml), "fullCalcOnLoad", on.then_some("1")),
         );
-    } else {
+    } else if on {
         let at = nodes
             .iter()
             .find(|n| {
@@ -3005,6 +3213,189 @@ mod tests {
         for name in original.entry_names() {
             let (restored, signed) = (wb.package.read_part(name), original.read_part(name));
             assert_eq!(restored.unwrap(), signed.unwrap(), "{name}");
+        }
+    }
+
+    fn protected_book(rows: &str) -> XlsxWorkbook {
+        let package = crate::reader::create_blank_package().unwrap();
+        let mut patch = PackagePatch::default();
+        patch.replace(
+            "xl/worksheets/sheet1.xml",
+            format!(
+                r#"<worksheet xmlns="{}"><sheetData>{rows}</sheetData><sheetProtection sheet="1"/></worksheet>"#,
+                crate::reader::MAIN
+            ),
+        );
+        let bytes = package.save_patched_to_bytes(&patch).unwrap();
+        XlsxWorkbook::from_bytes(bytes, Default::default()).unwrap()
+    }
+
+    fn at(s: &str) -> CellCoord {
+        CellCoord::from_a1(s).unwrap()
+    }
+
+    fn update(s: &str, owner: Option<&str>, range: Option<&str>) -> CalcCellUpdate {
+        CalcCellUpdate {
+            sheet_id: 1,
+            coord: at(s),
+            value: Some(CellValue::Number(1.0)),
+            owner_anchor: owner.map(at),
+            array_range: range.map(|r| CellRange::parse(r).unwrap()),
+            dynamic_array: false,
+            formula_write: FormulaWriteMode::PreserveExisting,
+        }
+    }
+
+    #[test]
+    fn supplied_spills_claim_only_stored_or_verified_locked_cells() {
+        let wb = protected_book(
+            r#"<row r="1"><c r="A1"><f t="array" ref="A1:A2">ROW(A1:A2)</f><v>1</v></c></row><row r="2"><c r="A2"><v>2</v></c></row><row r="4"><c r="A4"><f>1+1</f><v>2</v></c></row>"#,
+        );
+        let run = |updates: Vec<CalcCellUpdate>, cleared: Vec<(u32, CellCoord)>| {
+            let diff = CalcDiff {
+                updates,
+                cleared_spills: cleared,
+                deferred: false,
+            };
+            wb.apply_edits_with_diff(&[], &diff, EditOptions::default())
+        };
+        let locked = |r: Result<_, XlsxError>| matches!(r, Err(XlsxError::ProtectedSheet { .. }));
+        run(
+            vec![
+                update("A1", None, Some("A1:A2")),
+                update("A2", Some("A1"), None),
+            ],
+            vec![],
+        )
+        .unwrap();
+        run(vec![], vec![(1, at("A2"))]).unwrap();
+        // Growing the anchor alone would let a later diff claim A3.
+        assert!(locked(run(vec![update("A1", None, Some("A1:A3"))], vec![])));
+        assert!(locked(run(vec![update("A5", Some("A1"), None)], vec![])));
+        // A follower write never replaces a stored formula.
+        assert!(locked(run(vec![update("A4", Some("A1"), None)], vec![])));
+        let force = EditOptions {
+            force_unprotect: true,
+            ..Default::default()
+        };
+        let diff = CalcDiff {
+            updates: vec![update("A5", Some("A1"), None)],
+            ..Default::default()
+        };
+        wb.apply_edits_with_diff(&[], &diff, force).unwrap();
+    }
+
+    #[cfg(feature = "calc")]
+    #[test]
+    fn engine_spills_verify_a_supplied_full_recalculation() {
+        let blank = XlsxWorkbook::create_blank().unwrap();
+        let edit = XlsxEdit::Set {
+            sheet_id: 1,
+            coord: at("A1"),
+            value: EditValue::Formula("=SEQUENCE(2)".into()),
+        };
+        let (bytes, _) = blank
+            .apply_edits_bytes(&[edit], EditOptions::default())
+            .unwrap();
+        let stored = XlsxWorkbook::from_bytes(bytes, Default::default()).unwrap();
+        let path = "xl/worksheets/sheet1.xml";
+        let xml = stored.package.read_part_xml_utf8(path).unwrap();
+        assert!(xml.contains("SEQUENCE(2)"));
+        let xml = (xml.replace("SEQUENCE(2)", "SEQUENCE(3)")).replace(
+            "</sheetData>",
+            r#"</sheetData><sheetProtection sheet="1"/>"#,
+        );
+        let mut patch = PackagePatch::default();
+        patch.replace(path, xml);
+        let bytes = stored.package.save_patched_to_bytes(&patch).unwrap();
+        let wb = XlsxWorkbook::from_bytes(bytes, Default::default()).unwrap();
+        let diff = crate::calc::CalcSession::open(&wb)
+            .unwrap()
+            .recalculate_all(&wb)
+            .unwrap();
+        assert!(diff.updates.iter().any(|u| u.coord == at("A3")));
+        wb.apply_edits_with_diff(&[], &diff, EditOptions::default())
+            .unwrap();
+        let mut forged = diff.clone();
+        for u in &mut forged.updates {
+            if u.coord == at("A1") {
+                u.array_range = CellRange::parse("A1:A4");
+            }
+        }
+        forged.updates.push(update("A4", Some("A1"), None));
+        assert!(matches!(
+            wb.apply_edits_with_diff(&[], &forged, EditOptions::default()),
+            Err(XlsxError::ProtectedSheet { .. })
+        ));
+    }
+
+    #[test]
+    fn deferred_commits_request_and_explicit_recalc_clears_full_calc_on_load() {
+        let mut wb = protected_book(r#"<row r="1"><c r="B1"><f>A1*2</f><v>4</v></c></row>"#);
+        let opts = EditOptions {
+            force_unprotect: true,
+            ..Default::default()
+        };
+        let book = |wb: &XlsxWorkbook| wb.package.read_part_xml_utf8(&wb.workbook_part).unwrap();
+        assert!(!wb.full_calc_on_load() && wb.is_calc_noop(&CalcDiff::default()));
+        let set = XlsxEdit::Set {
+            sheet_id: 1,
+            coord: at("A1"),
+            value: EditValue::Number(3.0),
+        };
+        let (batch, diff) = wb.apply_in_memory_deferred(&[set], opts).unwrap();
+        assert!(diff
+            .updates
+            .iter()
+            .any(|u| u.coord == at("B1") && u.value.is_none()));
+        assert!(wb.full_calc_on_load() && book(&wb).contains(r#"fullCalcOnLoad="1""#));
+        assert!(!wb.is_calc_noop(&CalcDiff::default()));
+        let BatchReplay::PartDelta { before, after, .. } = batch.replay else {
+            panic!("expected part delta")
+        };
+        // An ordinary empty batch keeps the request.
+        let (bytes, _) = wb.apply_edits_bytes(&[], opts).unwrap();
+        assert!(XlsxWorkbook::from_bytes(bytes, Default::default())
+            .unwrap()
+            .full_calc_on_load());
+        wb.apply_part_delta(&before, false).unwrap();
+        assert!(!wb.full_calc_on_load());
+        wb.apply_part_delta(&after, false).unwrap();
+        assert!(wb.full_calc_on_load());
+        let batch = wb
+            .apply_in_memory_recalc(&CalcDiff::default(), opts)
+            .unwrap();
+        assert!(matches!(batch.replay, BatchReplay::PartDelta { .. }));
+        assert!(!wb.full_calc_on_load() && !book(&wb).contains("fullCalcOnLoad"));
+        assert!(wb.is_calc_noop(&CalcDiff::default()));
+    }
+
+    #[test]
+    fn uppercase_root_relationships_open_and_undo() {
+        let package = crate::reader::create_blank_package().unwrap();
+        let rels = package.read_part("_rels/.rels").unwrap();
+        let mut patch = PackagePatch::default();
+        patch.remove("_rels/.rels").add("_RELS/.RELS", rels);
+        let bytes = package.save_patched_to_bytes(&patch).unwrap();
+        let mut wb = XlsxWorkbook::from_bytes(bytes, Default::default()).unwrap();
+        assert_eq!(wb.info().sheets.len(), 1);
+        let original = std::sync::Arc::clone(&wb.package);
+        let freeze = XlsxEdit::Freeze(PaneEdit::Freeze {
+            sheet_id: 1,
+            rows: 1,
+            cols: 0,
+        });
+        let batch = wb
+            .apply_in_memory(&[freeze], &CalcDiff::default(), EditOptions::default())
+            .unwrap();
+        let BatchReplay::PartDelta { before, .. } = batch.replay else {
+            panic!("expected part delta")
+        };
+        assert!(wb.package.has_part("_RELS/.RELS"));
+        wb.apply_part_delta(&before, false).unwrap();
+        for name in original.entry_names() {
+            let (restored, old) = (wb.package.read_part(name), original.read_part(name));
+            assert_eq!(restored.unwrap(), old.unwrap(), "{name}");
         }
     }
 }

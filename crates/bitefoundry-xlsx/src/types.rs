@@ -267,6 +267,21 @@ macro_rules! xlsx_types {
     )*};
 }
 
+/// Normalizes `RRGGBB` or `AARRGGBB`, optionally `#`-prefixed, to uppercase `AARRGGBB`.
+pub fn normalize_argb(s: &str) -> Result<String, XlsxError> {
+    let hex = s.strip_prefix('#').unwrap_or(s).to_ascii_uppercase();
+    match hex.len() {
+        _ if !hex.bytes().all(|b| b.is_ascii_hexdigit()) => {}
+        6 => return Ok(format!("FF{hex}")),
+        8 => return Ok(hex),
+        _ => {}
+    }
+    Err(XlsxError::Xml {
+        part: "color".into(),
+        message: format!("expected RRGGBB or AARRGGBB, got {s:?}"),
+    })
+}
+
 xlsx_types! {
     #[derive(Default)]
     pub enum PatchField<T> {
@@ -453,6 +468,8 @@ xlsx_types! {
         Clear,
         Values { values: Vec<String>, include_blank: bool },
         Custom { and: bool, predicates: Vec<(FilterOp, String)> },
+        /// A stored rule the engine cannot evaluate, such as `top10`; it can only be replaced or cleared.
+        Unsupported { kind: String },
     }
     pub enum FilterEdit {
         Toggle { sheet_id: u32, owner: FilterOwner, range: CellRange },
@@ -1180,6 +1197,15 @@ impl From<OpcError> for XlsxError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn argb_colors_normalize() {
+        assert_eq!(normalize_argb("#ff0000").unwrap(), "FFFF0000");
+        assert_eq!(normalize_argb("80a0B0c0").unwrap(), "80A0B0C0");
+        for bad in ["", "FFF", "GG0000", "#FF00000", "FF0000FF00", "#"] {
+            assert!(normalize_argb(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn e2_addresses_and_grid_bounds() {

@@ -593,16 +593,33 @@ const RELS: &str = "xl/_rels/workbook.xml.rels";
 const BOOK: &str = "xl/workbook.xml";
 const TYPES: &str = "[Content_Types].xml";
 
-fn replay(wb: &mut XlsxWorkbook, replay: BatchReplay, opts: EditOptions) -> AppliedBatch {
-    let BatchReplay::Edits {
-        inverse_edits,
-        inverse_calc_diff,
-    } = replay
-    else {
-        panic!("expected cell edits");
-    };
-    wb.apply_in_memory(&inverse_edits, &inverse_calc_diff, opts)
-        .unwrap()
+/// Undoes `batch`, returning the batch that redoes it.
+fn replay(wb: &mut XlsxWorkbook, batch: AppliedBatch, opts: EditOptions) -> AppliedBatch {
+    match batch.replay {
+        BatchReplay::Edits {
+            inverse_edits,
+            inverse_calc_diff,
+        } => wb
+            .apply_in_memory(&inverse_edits, &inverse_calc_diff, opts)
+            .unwrap(),
+        // Without an engine, the edit that first requests recalculation on open replays parts.
+        BatchReplay::PartDelta {
+            before,
+            after,
+            stripped_signatures,
+        } if cfg!(not(feature = "calc")) => {
+            wb.apply_part_delta(&before, stripped_signatures).unwrap();
+            AppliedBatch {
+                outcome: batch.outcome,
+                replay: BatchReplay::PartDelta {
+                    before: after,
+                    after: before,
+                    stripped_signatures,
+                },
+            }
+        }
+        _ => panic!("expected cell edits"),
+    }
 }
 
 fn set(a: &str, value: EditValue) -> XlsxEdit {
@@ -751,7 +768,7 @@ fn e3_shared_group_splits_on_master_middle_or_end_and_cache_only_keeps_group() {
             Default::default(),
         )
         .unwrap();
-    replay(&mut working, b.replay, Default::default());
+    replay(&mut working, b, Default::default());
     assert!(part(&working.to_zip_bytes().unwrap(), SHEET1).contains(group));
 }
 
@@ -1107,9 +1124,9 @@ fn dynamic_array_appends_to_existing_metadata_without_renumbering() {
     assert!(meta.contains(r#"<metadataTypes count="2"><metadataType name="OTHER"/>"#));
     assert!(meta.contains(r#"<cellMetadata count="2"><bk><rc t="1" v="9"/></bk><bk><rc t="2" v="0"/></bk></cellMetadata><extLst/>"#));
     assert!(part(&edited, SHEET1).contains(r#"cm="2""#));
-    let redo = replay(&mut wb, undo.replay, opts);
+    let redo = replay(&mut wb, undo, opts);
     assert_eq!(wb.info().sheets[0].cell_count, 0);
-    replay(&mut wb, redo.replay, opts);
+    replay(&mut wb, redo, opts);
     let redone = wb.to_zip_bytes().unwrap();
     assert_eq!(meta, part(&redone, "xl/other.xml"));
     assert!(part(&redone, SHEET1).contains(r#"cm="2""#));
@@ -1214,11 +1231,11 @@ fn inline_runs_survive_overwrite_clear_undo_redo_and_save() {
             .unwrap();
         let after = wb.get_cell("Sheet1", c("A1")).unwrap().value;
         assert!(!part(&wb.to_zip_bytes().unwrap(), SHEET1).contains(inline));
-        let redo = replay(&mut wb, undo.replay, opts);
+        let redo = replay(&mut wb, undo, opts);
         assert!(part(&wb.to_zip_bytes().unwrap(), SHEET1).contains(inline));
-        let undo = replay(&mut wb, redo.replay, opts);
+        let undo = replay(&mut wb, redo, opts);
         assert_eq!(wb.get_cell("Sheet1", c("A1")).unwrap().value, after);
-        replay(&mut wb, undo.replay, opts);
+        replay(&mut wb, undo, opts);
         wb.apply_in_memory(
             &[set("B1", EditValue::Bool(true))],
             &CalcDiff::default(),
@@ -1275,7 +1292,7 @@ fn format_only_undo_preserves_inline_runs_and_chain() {
         .unwrap();
     assert!(!undo.outcome.calc_chain_removed);
     assert!(part(&wb.to_zip_bytes().unwrap(), SHEET1).contains("<b/>"));
-    let redo = replay(&mut wb, undo.replay, Default::default());
+    let redo = replay(&mut wb, undo, Default::default());
     assert!(!redo.outcome.calc_chain_removed);
     let restored = wb.to_zip_bytes().unwrap();
     assert_eq!(part(&restored, SHEET1), part(&src, SHEET1));
@@ -1388,9 +1405,9 @@ fn cse_clear_undo_redo_covers_unstored_followers() {
             opts,
         )
         .unwrap();
-    let redo = replay(&mut wb, undo.replay, opts);
+    let redo = replay(&mut wb, undo, opts);
     assert_eq!(part(&wb.to_zip_bytes().unwrap(), SHEET1), original);
-    replay(&mut wb, redo.replay, opts);
+    replay(&mut wb, redo, opts);
     assert_eq!(wb.info().sheets[0].cell_count, 0);
 }
 
@@ -1669,7 +1686,7 @@ fn error_edits_survive_replay_and_invalid_pane_edits_are_atomic() {
     let undo = wb
         .apply_in_memory(&[set("A1", EditValue::Empty)], &CalcDiff::default(), opts)
         .unwrap();
-    replay(&mut wb, undo.replay, opts);
+    replay(&mut wb, undo, opts);
     assert_eq!(
         wb.get_cell("Sheet1", c("A1")).unwrap().value,
         CellValue::Error("#DIV/0!".into())
@@ -2904,7 +2921,9 @@ mod wave3 {
             let mut wb = open("budget_kr.xlsx");
             let before = wb.source_bytes().to_vec();
             let batch = apply_batch(&mut wb, &[set("D99", EditValue::Number(7.))]);
-            assert!(matches!(batch.replay, BatchReplay::Edits { .. }));
+            // Without an engine, the first edit also sets `fullCalcOnLoad`, which only parts undo.
+            let edits = matches!(batch.replay, BatchReplay::Edits { .. });
+            assert_eq!(edits, cfg!(feature = "calc"));
             let chart = |bytes: &[u8]| {
                 raw_entries(bytes)
                     .into_iter()
