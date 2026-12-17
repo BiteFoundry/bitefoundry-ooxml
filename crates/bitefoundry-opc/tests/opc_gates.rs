@@ -641,6 +641,26 @@ fn compressed_budget_rejects_oversized_bytes_before_zip_parsing() {
 }
 
 #[test]
+fn ole2_compound_files_are_refused_with_an_actionable_error() {
+    // Password-encrypted OOXML and legacy .doc/.xls/.ppt files share this container header.
+    let mut cfb = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1".to_vec();
+    cfb.resize(4096, 0);
+    let path = scratch("ole2").join("encrypted.docx");
+    fs::write(&path, &cfb).unwrap();
+    for opened in [
+        OpcPackage::open(&path),
+        OpcPackage::from_bytes(cfb, OpcConfig::default()),
+    ] {
+        let err = open_err(opened);
+        assert!(matches!(err, OpcError::UnsupportedOle2Container), "{err}");
+        let message = err.to_string();
+        for named in ["MS-OFFCRYPTO", ".doc/.xls/.ppt", "password"] {
+            assert!(message.contains(named), "{message}");
+        }
+    }
+}
+
+#[test]
 fn compressed_budget_accepts_exact_limit_on_disk_and_in_memory() {
     assert_eq!(DEFAULT_MAX_COMPRESSED_BYTES, 512 * 1024 * 1024);
     assert_eq!(
