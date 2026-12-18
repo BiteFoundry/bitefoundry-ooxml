@@ -1125,3 +1125,102 @@ fn the_active_match_names_its_line_and_the_block_it_is_in() {
         (None, None)
     );
 }
+
+#[test]
+fn revealing_a_merged_cell_refills_the_whole_window_and_keeps_document_order() {
+    let theme = bitefoundry_theme::midnight_dark();
+    let mut table = merged_table();
+    let rows = &mut rows_mut(&mut table).rows;
+    rows[1].cells[0].blocks = vec![para("left", "A\nAAA\nA")];
+    rows[1].cells[1].blocks = vec![heading("right", 1, "A")];
+    rows[2].cells[1].blocks = vec![para("bottom", "AA")];
+    let blocks = [para("before", "A"), table, para("after", "A")];
+    let mut state = DocViewState::new();
+    state.set_search_query("A");
+    state.scroll = 4;
+    state.reveal_selected();
+    let viewer = DocViewer::new(&blocks, &theme).selected_path(Some("/body/tbl[1]/tr[2]/tc[1]"));
+    let buf = render(viewer, &mut state, 22, 3);
+    assert_eq!((state.scroll, state.total_lines), (5, 11));
+    assert_eq!(
+        screen(&buf),
+        [
+            "│A     │# A   │E     │",
+            "│AAA   ├──────┼──────┤",
+            "│A     │AA    │G     │",
+        ]
+    );
+    assert_eq!(
+        state.hit_test(8, 2),
+        Some(&DocHit::BlockPath("bottom".into()))
+    );
+    assert_eq!(state.total_matches, 11);
+    assert_eq!(state.search_match_lines, [0, 3, 5, 6, 7, 10]);
+    assert_eq!(state.heading_lines, [("right".into(), 5)]);
+    assert_eq!(line_of(&state, "bottom"), Some(7));
+
+    state.active_match = Some(6);
+    assert_eq!(state.active_match_path(), Some("left"));
+    assert_eq!(state.active_match_line(), Some(7));
+    assert!(state.jump_to_next_match());
+    assert_eq!(state.active_match_path(), Some("right"));
+    assert_eq!(state.active_match_line(), Some(5));
+    state.scroll = 8;
+    let buf = draw(&blocks, &theme, &mut state, 22, 3);
+    assert_eq!(state.scroll, 5);
+    assert!(buf[(10, 0)].modifier.contains(Modifier::UNDERLINED));
+    assert_eq!(state.total_matches, 11);
+}
+
+#[test]
+fn clipped_matches_keep_their_path_and_the_preceding_match_line() {
+    let theme = bitefoundry_theme::midnight_dark();
+    let blocks = [
+        para("before", "한"),
+        table("table", vec![vec![vec![para("narrow", "한한")]]]),
+        para("after", "한"),
+    ];
+    let mut state = DocViewState::new();
+    state.set_search_query("한");
+    draw(&blocks, &theme, &mut state, 3, 2);
+    assert_eq!(state.total_matches, 4);
+    assert_eq!(state.search_match_lines, [0, 7]);
+    for (i, line, path) in [
+        (0, 0, "before"),
+        (1, 0, "narrow"),
+        (2, 0, "narrow"),
+        (3, 7, "after"),
+    ] {
+        assert!(state.jump_to_next_match());
+        assert_eq!(state.active_match, Some(i));
+        assert_eq!(state.active_match_line(), Some(line));
+        assert_eq!(state.active_match_path(), Some(path));
+    }
+}
+
+#[test]
+fn clamping_past_the_appendix_renders_notes_without_duplicate_matches() {
+    let theme = bitefoundry_theme::midnight_dark();
+    let blocks = [para("body", "AA")];
+    let notes = [NoteKind::Footnote, NoteKind::Endnote].map(|kind| NoteItem {
+        kind,
+        id: 1,
+        display_mark: "1".into(),
+        text: "AA".into(),
+        blocks: Vec::new(),
+        anchor_path: None,
+    });
+    let mut state = DocViewState::new();
+    state.scroll = usize::MAX;
+    state.set_search_query("A");
+    let viewer = DocViewer::new(&blocks, &theme).notes(&notes);
+    let buf = render(viewer, &mut state, 16, 3);
+    assert_eq!(screen(&buf), ["─── Notes ───", "[fn1] AA", "[en1] AA"]);
+    assert_eq!((state.scroll, state.total_lines), (2, 5));
+    assert_eq!(state.total_matches, 6);
+    assert_eq!(state.search_match_lines, [0, 3, 4]);
+    assert!(state.jump_to_next_match());
+    assert_eq!(state.active_match, Some(2));
+    assert_eq!(state.active_match_path(), None);
+    assert_eq!(state.active_match_line(), Some(3));
+}

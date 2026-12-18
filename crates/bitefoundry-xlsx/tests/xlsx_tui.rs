@@ -89,6 +89,37 @@ fn line(buf: &Buffer, y: u16) -> String {
 }
 
 #[test]
+fn manual_scroll_survives_repeated_frames_until_tracking_resumes() {
+    let sheet = sheet("scroll", 100, 20, vec![]);
+    let mut state = GridState::default();
+    assert!(state.follow_cursor());
+    let cursor = CellCoord { row: 2, col: 12 };
+    state.cursor = cursor;
+    state.set_follow_cursor(false);
+    assert!(!state.follow_cursor());
+    state.top_row = 40;
+    for _ in 0..2 {
+        draw(&sheet, &mut state, None, 35, 5);
+        assert_eq!(state.cursor, cursor);
+        assert_eq!((state.top_row, state.left_col), (40, 1));
+        assert_eq!(
+            state.hit_test(5, 1),
+            Some(GridHit::Cell(CellCoord { row: 40, col: 1 }))
+        );
+    }
+    state.set_follow_cursor(true);
+    draw(&sheet, &mut state, None, 35, 5);
+    assert_eq!(state.cursor, cursor);
+    assert_eq!((state.top_row, state.left_col), (2, 11));
+    assert_eq!(state.hit_test(20, 1), Some(GridHit::Cell(cursor)));
+
+    state.set_follow_cursor(false);
+    state.top_row = 0;
+    draw(&sheet, &mut state, None, 35, 5);
+    assert_eq!(state.top_row, 1);
+}
+
+#[test]
 fn korean_sheet_renders_aligned_headers_truncation_and_styles() {
     let theme = bitefoundry_theme::midnight_dark();
     let mut state = GridState::new();
