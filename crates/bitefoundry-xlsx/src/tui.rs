@@ -31,6 +31,7 @@ pub struct GridState {
     pub last_viewport_rows: u32,
     pub last_viewport_cols: u32,
     pub(crate) hit_rects: Vec<(Rect, GridHit)>,
+    follow_cursor: bool,
 }
 
 impl Default for GridState {
@@ -51,7 +52,18 @@ impl GridState {
             last_viewport_rows: 1,
             last_viewport_cols: 1,
             hit_rects: Vec::new(),
+            follow_cursor: true,
         }
+    }
+
+    /// Whether rendering scrolls the viewport to keep the cursor visible (on by default).
+    pub fn follow_cursor(&self) -> bool {
+        self.follow_cursor
+    }
+
+    /// Disable tracking to scroll the viewport independently of the cursor.
+    pub fn set_follow_cursor(&mut self, follow: bool) {
+        self.follow_cursor = follow;
     }
 
     pub fn col_width(&self, col: u32) -> u16 {
@@ -155,18 +167,25 @@ impl StatefulWidget for SpreadsheetGrid<'_> {
 
         // Scroll rows first (a column span that already reaches the cursor leaves columns
         // alone): the row-header width depends on the largest visible row number.
-        let reach_cursor = state.cursor.col.saturating_sub(state.left_col) + 1;
-        state.ensure_visible(rows, reach_cursor);
+        if state.follow_cursor {
+            let reach_cursor = state.cursor.col.saturating_sub(state.left_col) + 1;
+            state.ensure_visible(rows, reach_cursor);
+        } else {
+            state.top_row = state.top_row.max(1);
+        }
         let last_row = state.top_row + rows.max(1) - 1;
         let header_w = (last_row.ilog10() as u16 + 1).max(4) + 1;
         let avail = area.width.saturating_sub(header_w);
 
-        state.ensure_visible(rows, full_cols(state, avail));
-        // Columns differ in width, so step right until the cursor column fits completely.
         let mut cols = full_cols(state, avail);
-        while state.cursor.col >= state.left_col + cols {
-            state.left_col += 1;
+        if state.follow_cursor {
+            state.ensure_visible(rows, cols);
+            // Columns differ in width, so step right until the cursor column fits completely.
             cols = full_cols(state, avail);
+            while state.cursor.col >= state.left_col + cols {
+                state.left_col += 1;
+                cols = full_cols(state, avail);
+            }
         }
         state.last_viewport_rows = rows;
         state.last_viewport_cols = cols;

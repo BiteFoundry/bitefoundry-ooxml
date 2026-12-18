@@ -44,11 +44,44 @@ impl Widget for SlideDeckOutline<'_> {
                 let title = s
                     .title
                     .as_deref()
-                    .or(s.layout_name.as_deref())
+                    .or_else(|| {
+                        s.layout_name
+                            .as_deref()
+                            .filter(|name| !name.trim().eq_ignore_ascii_case("Blank"))
+                    })
                     .unwrap_or("Slide")
                     .replace(['\r', '\n'], " ");
                 buf.set_stringn(area.x + used as u16, y, title, width - used, style);
             }
         }
+    }
+}
+
+#[test]
+fn outline_prefers_titles_and_skips_blank_layout_names() {
+    let slide = |index, title: Option<&str>, layout: &str| SlideInfo {
+        slide_id: index as u32 + 1,
+        rel_id: String::new(),
+        part_path: String::new(),
+        index,
+        hidden: false,
+        layout_part: None,
+        layout_name: Some(layout.into()),
+        notes_part: None,
+        section: None,
+        title: title.map(String::from),
+    };
+    let slides = [
+        slide(0, Some("Blank"), "Title Slide"),
+        slide(1, None, "Blank"),
+        slide(2, None, "  bLaNk "),
+        slide(3, None, "Title Slide"),
+    ];
+    let area = Rect::new(0, 0, 16, 4);
+    let mut buf = Buffer::empty(area);
+    SlideDeckOutline::new(&slides, &bitefoundry_theme::midnight_dark()).render(area, &mut buf);
+    for (y, expected) in (0..).zip(["1 Blank", "2 Slide", "3 Slide", "4 Title Slide"]) {
+        let line: String = (0..area.width).map(|x| buf[(x, y)].symbol()).collect();
+        assert_eq!(line.trim_end(), expected);
     }
 }

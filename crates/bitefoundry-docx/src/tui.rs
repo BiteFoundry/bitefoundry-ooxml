@@ -3,7 +3,7 @@
 use crate::table_ops::resolve_table_footprints;
 use crate::types::{
     BodyBlock, ChartSummary, CommentItem, InlineSegment, NoteItem, NoteKind, PageFieldKind,
-    ParagraphData, TableData,
+    ParagraphData, TableCellData, TableData, TableRowData,
 };
 use crate::DocxDocument;
 use bitefoundry_theme::ThemeTokens;
@@ -62,10 +62,8 @@ pub struct DocViewState {
     /// Number of `search_query` occurrences found on the last render pass.
     pub total_matches: usize,
     pub(crate) hit_rects: Vec<(Rect, DocHit)>,
-    /// Wrapped line of each match's first character, by match ordinal.
-    match_lines: Vec<usize>,
-    /// Path of the paragraph each match is in, by match ordinal; `None` in the notes appendix.
-    match_paths: Vec<Option<String>>,
+    match_runs: Vec<MatchRun>,
+    match_paths: Vec<String>,
     /// The query `active_match` counts in; a different `search_query` resets the cursor.
     matched_query: String,
     reveal: bool,
@@ -145,44 +143,57 @@ impl DocViewState {
     }
 
     fn step_match(&mut self, forward: bool) -> bool {
-        let n = self.match_lines.len();
-        if n == 0 {
+        let Some(n) = self.match_runs.last().map(|r| r.end) else {
             return false;
-        }
-        let lines = self.match_lines.iter();
+        };
+        // Table cells are searched in document order, even when their lines overlap.
+        let runs = self.match_runs.iter();
         let i = match (self.active_match.filter(|&i| i < n), forward) {
             (Some(i), true) => (i + 1) % n,
             (Some(i), false) => (i + n - 1) % n,
-            (None, true) => lines.clone().position(|&l| l >= self.scroll).unwrap_or(0),
-            (None, false) => lines
-                .clone()
-                .rposition(|&l| l < self.scroll)
-                .unwrap_or(n - 1),
+            (None, true) => {
+                runs.take_while(|r| r.line < self.scroll)
+                    .last()
+                    .map_or(0, |r| r.end)
+                    % n
+            }
+            (None, false) => {
+                runs.rev()
+                    .find(|r| r.line < self.scroll)
+                    .map_or(n, |r| r.end)
+                    - 1
+            }
         };
         self.active_match = Some(i);
         // The next render reveals it again, in case the layout changes before then.
         self.reveal_match = true;
-        self.show_line(self.match_lines[i]);
+        self.show_line(self.active_match_line().unwrap());
         true
     }
 
     /// Scrolls so `line` is on screen; the last page stays full.
     fn show_line(&mut self, line: usize) {
         let height = self.last_viewport_height.max(1);
-        if line < self.scroll || line >= self.scroll + height {
+        if line < self.scroll || line >= self.scroll.saturating_add(height) {
             self.scroll = line.min(self.total_lines.saturating_sub(height));
         }
     }
 
+    fn active_run(&self) -> Option<&MatchRun> {
+        let i = self.active_match?;
+        self.match_runs
+            .get(self.match_runs.partition_point(|r| r.end <= i))
+    }
+
     /// Wrapped line of the active match's first character on the last render pass.
     pub fn active_match_line(&self) -> Option<usize> {
-        self.match_lines.get(self.active_match?).copied()
+        Some(self.active_run()?.line)
     }
 
     /// Path of the paragraph the active match is in (a table cell's paragraph for a match in a
     /// cell), which tells apart matches on one line in different cells.
     pub fn active_match_path(&self) -> Option<&str> {
-        self.match_paths.get(self.active_match?)?.as_deref()
+        Some(&self.match_paths[self.active_run()?.para_idx?])
     }
 
     pub fn hit_test(&self, x: u16, y: u16) -> Option<&DocHit> {
@@ -269,83 +280,24 @@ impl StatefulWidget for DocViewer<'_> {
             return;
         }
         let width = usize::from(area.width);
-        let query: Vec<char> = state.search_query.chars().map(fold).collect();
-        let mut doc = Layout {
-            query: &query,
-            ..Layout::default()
-        };
-        self.layout(self.blocks, width, true, &mut doc);
-        if !self.notes.is_empty() {
-            self.appendix(width, &mut doc);
-        }
-
-        // Matches were numbered on the unwrapped text; here they only get their style and line.
-        if state.search_query != state.matched_query {
-            state.matched_query.clone_from(&state.search_query);
-            state.active_match = None;
-        }
-        state.total_matches = doc.matches;
-        state.match_paths = mem::take(&mut doc.match_paths);
-        state.active_match = state.active_match.filter(|&i| i < doc.matches);
-        state.search_match_lines.clear();
-        state.match_lines = vec![usize::MAX; doc.matches];
+        let mut visible = self.visible_rows(width, state);
         let mark = self.theme.accent_style().add_modifier(Modifier::REVERSED);
         let cursor = Style::default()
             .fg(self.theme.warning)
             .add_modifier(Modifier::REVERSED | Modifier::BOLD | Modifier::UNDERLINED);
-        for (i, row) in doc.rows.iter_mut().enumerate() {
-            for c in &mut row.cells {
-                let Some(m) = c.match_idx else { continue };
-                let on = state.active_match == Some(m);
-                c.style = c.style.patch(if on { cursor } else { mark });
-                state.match_lines[m] = state.match_lines[m].min(i);
-                if state.search_match_lines.last() != Some(&i) {
-                    state.search_match_lines.push(i);
-                }
-            }
-        }
-        // A match with no character left on screen (clipped by a narrow cell) sits with the one
-        // before it.
-        let mut last = 0;
-        for line in &mut state.match_lines {
-            last = if *line == usize::MAX { last } else { *line };
-            *line = last;
-        }
-
-        state.total_lines = doc.rows.len();
-        state.heading_lines = doc.headings;
-        state.block_lines = doc.blocks;
-        let height = usize::from(area.height);
         let selected =
             |h: &DocHit| matches!(h, DocHit::BlockPath(p) if Some(p.as_str()) == self.selected);
-        if mem::take(&mut state.reveal) {
-            let on = |row: &Row| row.hits.iter().any(|(.., h)| selected(h));
-            let ends = doc
-                .rows
-                .iter()
-                .position(on)
-                .zip(doc.rows.iter().rposition(on));
-            if let Some((first, last)) = ends {
-                if first < state.scroll || last - first >= height {
-                    state.scroll = first;
-                } else if last >= state.scroll + height {
-                    state.scroll = last + 1 - height;
-                }
-            }
-        }
-        if mem::take(&mut state.reveal_match) {
-            if let Some(line) = state.active_match.map(|i| state.match_lines[i]) {
-                state.show_line(line);
-            }
-        }
-        state.scroll = state.scroll.min(state.total_lines.saturating_sub(height));
 
         for pos in area.positions() {
             buf[pos].reset();
         }
         buf.set_style(area, self.theme.canvas_style());
-        let visible = doc.rows.iter().skip(state.scroll).take(height);
-        for (y, row) in (area.y..).zip(visible) {
+        for (y, row) in (area.y..).zip(&mut visible) {
+            for c in &mut row.cells {
+                let Some(m) = c.match_idx else { continue };
+                let on = state.active_match == Some(m);
+                c.style = c.style.patch(if on { cursor } else { mark });
+            }
             let mut x = area.x;
             for run in row.cells.chunk_by(|a, b| a.style == b.style) {
                 let text: String = run.iter().map(|c| c.ch).collect();
@@ -384,18 +336,78 @@ struct Row {
     hits: Vec<(usize, usize, DocHit)>,
 }
 
-/// Wrapped lines and `(path, line)` marks for one width; nested table cells get their own.
+/// The previous run's exclusive end (or zero) is this run's first match ordinal.
+#[derive(Debug, Clone)]
+struct MatchRun {
+    end: usize,
+    line: usize,
+    para_idx: Option<usize>,
+}
+
+#[derive(Default)]
+struct Index {
+    blocks: Vec<(String, usize)>,
+    headings: Vec<(String, usize)>,
+    selected: Option<(usize, usize)>,
+    runs: Vec<MatchRun>,
+    paths: Vec<String>,
+    lines: Vec<usize>,
+}
+
+impl Index {
+    fn select(&mut self, first: usize, last: usize) {
+        let (lo, hi) = self.selected.get_or_insert((first, last));
+        *lo = (*lo).min(first);
+        *hi = (*hi).max(last);
+    }
+
+    fn append_cell(&mut self, cell: Self, at: usize) {
+        self.blocks
+            .extend(cell.blocks.into_iter().map(|(p, i)| (p, at + i)));
+        self.headings
+            .extend(cell.headings.into_iter().map(|(p, i)| (p, at + i)));
+        if let Some((first, last)) = cell.selected {
+            self.select(at + first, at + last);
+        }
+        self.lines.extend(cell.lines.into_iter().map(|i| at + i));
+        for mut run in cell.runs {
+            run.line = run.line.saturating_add(at);
+            run.para_idx = run.para_idx.map(|i| self.paths.len() + i);
+            self.runs.push(run);
+        }
+        self.paths.extend(cell.paths);
+    }
+}
+
+/// A full line count with only the rows in [win_start, win_end) materialized.
 #[derive(Default)]
 struct Layout<'q> {
     /// Case-folded search query; empty when there is no search.
     query: &'q [char],
     /// Matches numbered so far, across the whole document.
     matches: usize,
-    /// Path of the paragraph of each match numbered so far.
-    match_paths: Vec<Option<String>>,
-    rows: Vec<Row>,
-    blocks: Vec<(String, usize)>,
-    headings: Vec<(String, usize)>,
+    total_lines: usize,
+    win_start: usize,
+    win_end: usize,
+    win_rows: Vec<Row>,
+    /// Width remaining inside enclosing table cells, before terminal clipping.
+    clip: Option<usize>,
+    /// Absent when refilling a window from an already indexed document.
+    index: Option<Index>,
+}
+
+impl Layout<'_> {
+    fn next_visible(&mut self) -> bool {
+        let line = self.total_lines;
+        self.total_lines += 1;
+        (self.win_start..self.win_end).contains(&line)
+    }
+
+    fn blank(&mut self) {
+        if self.next_visible() {
+            self.win_rows.push(Row::default());
+        }
+    }
 }
 
 /// One table cell on screen with the cells merged into it.
@@ -407,7 +419,9 @@ struct Span<'a> {
     cols: usize,
     /// Inner width, the borders between its columns included.
     width: usize,
-    path: &'a str,
+    source: &'a TableRowData,
+    cell: &'a TableCellData,
+    first_match: usize,
     content: Layout<'a>,
 }
 
@@ -421,16 +435,98 @@ const HEADER_JOINTS: [char; 16] = [
 ];
 
 impl DocViewer<'_> {
-    /// Lays out `blocks` at `width`; top-level blocks get a blank separator line between them.
-    fn layout(&self, blocks: &[BodyBlock], width: usize, spaced: bool, out: &mut Layout) {
-        for (i, block) in blocks.iter().enumerate() {
-            if spaced && i > 0 {
-                out.rows.push(Row::default());
+    fn visible_rows(&self, width: usize, state: &mut DocViewState) -> Vec<Row> {
+        let height = state.last_viewport_height;
+        let query: Vec<char> = state.search_query.chars().map(fold).collect();
+        // Record the line and match ordinal before each body block's separator.
+        // A refill can then restart at the first intersecting block.
+        let mut starts = vec![(0, 0)];
+        let mut window = |win_start: usize, index| {
+            let mut doc = Layout {
+                query: &query,
+                win_start,
+                win_end: win_start.saturating_add(height),
+                index,
+                ..Layout::default()
+            };
+            let first = starts.partition_point(|&(line, _)| line <= win_start) - 1;
+            (doc.total_lines, doc.matches) = starts[first];
+            for (i, block) in self.blocks.iter().enumerate().skip(first) {
+                if doc.index.is_none() && doc.total_lines >= doc.win_end {
+                    return doc;
+                }
+                if i > 0 {
+                    doc.blank();
+                }
+                self.block(block, width, &mut doc);
+                if doc.index.is_some() {
+                    starts.push((doc.total_lines, doc.matches));
+                }
             }
-            match block {
-                BodyBlock::Paragraph(p) => self.paragraph(p, width, out),
-                BodyBlock::Table(t) => self.table(t, width, out),
+            if !self.notes.is_empty() {
+                self.appendix(width, &mut doc);
             }
+            doc
+        };
+        let doc = window(state.scroll, Some(Index::default()));
+        let mut index = doc.index.unwrap();
+        if state.search_query != state.matched_query {
+            state.matched_query.clone_from(&state.search_query);
+            state.active_match = None;
+        }
+        // Only now are all cell-local coordinates global. Fully clipped matches
+        // (including dropped wrap spaces) follow their predecessor in document order.
+        let mut last = 0;
+        for run in &mut index.runs {
+            if run.line == usize::MAX {
+                run.line = last;
+            }
+            last = run.line;
+        }
+        index.runs.dedup_by(|run, prev| {
+            let same = (run.line, run.para_idx) == (prev.line, prev.para_idx);
+            if same {
+                prev.end = run.end;
+            }
+            same
+        });
+        index.lines.sort_unstable();
+        index.lines.dedup();
+        state.total_matches = doc.matches;
+        state.active_match = state.active_match.filter(|&i| i < doc.matches);
+        state.match_runs = index.runs;
+        state.match_paths = index.paths;
+        state.search_match_lines = index.lines;
+        state.total_lines = doc.total_lines;
+        state.heading_lines = index.headings;
+        state.block_lines = index.blocks;
+        if mem::take(&mut state.reveal) {
+            if let Some((first, last)) = index.selected {
+                if first < state.scroll || last - first >= height {
+                    state.scroll = first;
+                } else if last >= state.scroll + height {
+                    state.scroll = last + 1 - height;
+                }
+            }
+        }
+        if mem::take(&mut state.reveal_match) {
+            if let Some(line) = state.active_match_line() {
+                state.show_line(line);
+            }
+        }
+        state.scroll = state.scroll.min(state.total_lines.saturating_sub(height));
+        let end = (state.scroll + height).min(state.total_lines);
+        if state.scroll < doc.win_start || end > doc.win_start + doc.win_rows.len() {
+            drop(doc.win_rows);
+            return window(state.scroll, None).win_rows;
+        }
+        doc.win_rows
+    }
+
+    fn block(&self, block: &BodyBlock, width: usize, out: &mut Layout) {
+        match block {
+            BodyBlock::Paragraph(p) => self.paragraph(p, width, out),
+            BodyBlock::Table(t) => self.table(t, width, out),
         }
     }
 
@@ -571,20 +667,28 @@ impl DocViewer<'_> {
             push(&mut cells, &label, t.muted_style(), None);
         }
 
-        let start = out.rows.len();
-        out.blocks.push((p.path.clone(), start));
-        if p.heading_level.is_some() {
-            out.headings.push((p.path.clone(), start));
-        }
+        let start = out.total_lines;
         flow(cells, &hits, DocHit::BlockPath(p.path.clone()), width, out);
+        if let Some(index) = &mut out.index {
+            index.blocks.push((p.path.clone(), start));
+            if p.heading_level.is_some() {
+                index.headings.push((p.path.clone(), start));
+            }
+            if self.selected == Some(&p.path) && out.clip != Some(0) {
+                index.select(start, out.total_lines - 1);
+            }
+        }
     }
 
     /// Footnotes and endnotes after the body, one entry each.
     fn appendix(&self, width: usize, out: &mut Layout) {
         let t = self.theme;
-        let mut title = Row::default();
-        push(&mut title.cells, "─── Notes ───", t.muted_style(), None);
-        out.rows.extend([Row::default(), title]);
+        out.blank();
+        if out.next_visible() {
+            let mut title = Row::default();
+            push(&mut title.cells, "─── Notes ───", t.muted_style(), None);
+            out.win_rows.push(title);
+        }
         for note in self.notes {
             let mut cells = Vec::new();
             let label = note_label(note.kind, &note.display_mark);
@@ -612,6 +716,8 @@ impl DocViewer<'_> {
         let inner = width.saturating_sub(ncols + 1).max(ncols);
         let widths = column_widths(&tbl.grid_cols_dxa, ncols, inner);
 
+        // Measure each cell with an empty window. Match ordinals are global from
+        // the start, but line numbers stay local until all merge heights are known.
         // owner[shown row][grid column]: the span drawn there, `None` where the row has no cell.
         let mut owner = vec![vec![None; ncols]; shown.len()];
         let mut spans: Vec<Span> = Vec::new();
@@ -626,19 +732,22 @@ impl DocViewer<'_> {
             let source = &tbl.rows[f.physical_row];
             let cell = &source.cells[f.physical_col];
             let width = widths[cols.clone()].iter().sum::<usize>() + f.col_span - 1;
-            let mut content = out.child();
-            self.layout(&cell.blocks, width, false, &mut content);
-            out.matches = content.matches;
-            out.match_paths.append(&mut content.match_paths);
-            let struck = (markup && source.deleted).then(|| self.deleted_style());
-            for c in content.rows.iter_mut().flat_map(|r| &mut r.cells) {
-                if source.tbl_header {
-                    c.style = c.style.add_modifier(Modifier::BOLD);
-                }
-                if let Some(del) = struck {
-                    c.style = c.style.patch(del);
-                }
+            let first_match = out.matches;
+            let clip = out.clip.map_or(width, |limit| {
+                let x = 1 + cols.start + widths[..cols.start].iter().sum::<usize>();
+                width.min(limit.saturating_sub(x))
+            });
+            let mut content = Layout {
+                query: out.query,
+                matches: first_match,
+                index: out.index.as_ref().map(|_| Index::default()),
+                clip: Some(clip),
+                ..Layout::default()
+            };
+            for block in &cell.blocks {
+                self.block(block, width, &mut content);
             }
+            out.matches = content.matches;
             for line in &mut owner[row..row + rows] {
                 line[cols.clone()].fill(Some(spans.len()));
             }
@@ -647,7 +756,9 @@ impl DocViewer<'_> {
                 rows,
                 cols: f.col_span,
                 width,
-                path: &cell.path,
+                source,
+                cell,
+                first_match,
                 content,
             });
         }
@@ -656,41 +767,80 @@ impl DocViewer<'_> {
         // between its rows to write on, and stretches its last row when that is not enough.
         let mut heights = vec![1; shown.len()];
         for s in spans.iter().filter(|s| s.rows == 1) {
-            heights[s.row] = heights[s.row].max(s.content.rows.len());
+            heights[s.row] = heights[s.row].max(s.content.total_lines);
         }
         for s in spans.iter().filter(|s| s.rows > 1) {
             let have = heights[s.row..s.row + s.rows].iter().sum::<usize>() + s.rows - 1;
-            heights[s.row + s.rows - 1] += s.content.rows.len().saturating_sub(have);
+            heights[s.row + s.rows - 1] += s.content.total_lines.saturating_sub(have);
         }
-        // Every screen line lies between two shown rows; a content line has the same row on
-        // both sides, the top and bottom borders have none on one.
-        let mut lines = Vec::new();
-        let mut tops = Vec::new();
-        for (v, &h) in heights.iter().enumerate() {
-            lines.push((v.checked_sub(1), Some(v)));
-            tops.push(lines.len());
-            lines.extend(repeat_n((Some(v), Some(v)), h));
+        let start = out.total_lines;
+        if let Some(index) = &mut out.index {
+            index.blocks.push((tbl.path.clone(), start));
         }
-        lines.push((shown.len().checked_sub(1), None));
-
-        let start = out.rows.len();
-        out.blocks.push((tbl.path.clone(), start));
         if shown.is_empty() {
             return;
         }
+        // One leading rule and one rule after each row, including the bottom border.
+        let mut tops = vec![1];
+        for h in heights {
+            tops.push(tops.last().unwrap() + h + 1);
+        }
+        out.total_lines += tops[shown.len()];
+        if let Some(index) = &mut out.index {
+            if self.selected == Some(&tbl.path) && out.clip != Some(0) {
+                index.select(start, out.total_lines - 1);
+            }
+        }
+
+        // Translate the marks, then refill just the intersecting part of each cell.
         for s in &mut spans {
             let at = start + tops[s.row];
-            out.blocks.push((s.path.to_string(), at));
-            let marks = s.content.blocks.drain(..);
-            out.blocks.extend(marks.map(|(p, i)| (p, at + i)));
-            let marks = s.content.headings.drain(..);
-            out.headings.extend(marks.map(|(p, i)| (p, at + i)));
+            if let Some(index) = &mut out.index {
+                index.blocks.push((s.cell.path.clone(), at));
+                if self.selected == Some(&s.cell.path) && s.content.clip != Some(0) {
+                    index.select(at, start + tops[s.row + s.rows] - 2);
+                }
+                index.append_cell(s.content.index.take().unwrap(), at);
+            }
+            if at >= out.win_end || at + s.content.total_lines <= out.win_start {
+                continue;
+            }
+            s.content = Layout {
+                query: out.query,
+                matches: s.first_match,
+                win_start: out.win_start.saturating_sub(at),
+                win_end: out.win_end - at,
+                ..Layout::default()
+            };
+            for block in &s.cell.blocks {
+                if s.content.total_lines >= s.content.win_end {
+                    break;
+                }
+                self.block(block, s.width, &mut s.content);
+            }
+            let struck = (markup && s.source.deleted).then(|| self.deleted_style());
+            for c in s.content.win_rows.iter_mut().flat_map(|r| &mut r.cells) {
+                if s.source.tbl_header {
+                    c.style = c.style.add_modifier(Modifier::BOLD);
+                }
+                if let Some(del) = struck {
+                    c.style = c.style.patch(del);
+                }
+            }
         }
 
         let rule = self.theme.divider_style();
         let own = |row: Option<usize>, c: usize| row.and_then(|r| owner[r].get(c).copied()?);
         let header = |row: Option<usize>| row.is_some_and(|r| tbl.rows[shown[r]].tbl_header);
-        for (y, &(above, below)) in lines.iter().enumerate() {
+        for line in start.max(out.win_start)..out.total_lines.min(out.win_end) {
+            let y = line - start;
+            let next = tops.partition_point(|&top| top <= y);
+            let above = next.checked_sub(1);
+            let below = if y + 1 == tops[next] {
+                (next < shown.len()).then_some(next)
+            } else {
+                above
+            };
             let seam = above != below;
             // A rule runs wherever the cells above and below differ, a border wherever the
             // cells left and right do.
@@ -729,16 +879,14 @@ impl DocViewer<'_> {
                     continue;
                 };
                 let w = s.width;
-                row.hits.push((x, w, DocHit::BlockPath(s.path.to_string())));
+                row.hits
+                    .push((x, w, DocHit::BlockPath(s.cell.path.clone())));
                 let mut used = 0;
-                if let Some(text) = s.content.rows.get(y.wrapping_sub(tops[s.row])) {
-                    for cell in &text.cells {
-                        if used + cw(cell.ch) > w {
-                            break;
-                        }
-                        used += cw(cell.ch);
-                        row.cells.push(cell.clone());
-                    }
+                let local = y - tops[s.row] - s.content.win_start;
+                if let Some(text) = s.content.win_rows.get(local) {
+                    let (shown, columns) = clipped(&text.cells, w);
+                    used = columns;
+                    row.cells.extend_from_slice(shown);
                     let inside = text.hits.iter().filter(|(hx, ..)| *hx < w);
                     row.hits
                         .extend(inside.map(|(hx, hw, h)| (x + hx, (*hw).min(w - hx), h.clone())));
@@ -755,20 +903,22 @@ impl DocViewer<'_> {
                     row.hits.push((0, x, DocHit::Revision(path)));
                 }
             }
-            out.rows.push(row);
+            out.win_rows.push(row);
         }
     }
 }
 
-impl<'q> Layout<'q> {
-    /// An empty layout that goes on numbering this one's search matches.
-    fn child(&self) -> Layout<'q> {
-        Layout {
-            query: self.query,
-            matches: self.matches,
-            ..Layout::default()
+/// The same prefix must be indexed and drawn when a table clips a wide glyph.
+fn clipped(line: &[Cell], width: usize) -> (&[Cell], usize) {
+    let mut used = 0;
+    for (i, c) in line.iter().enumerate() {
+        let w = cw(c.ch);
+        if used + w > width {
+            return (&line[..i], used);
         }
+        used += w;
     }
+    (line, used)
 }
 
 /// Numbers the search matches in one block's unwrapped `cells`, wraps them to `width` and
@@ -777,6 +927,7 @@ impl<'q> Layout<'q> {
 /// pushed after it, win in `hit_test`.
 fn flow(mut cells: Vec<Cell>, hits: &[DocHit], block: DocHit, width: usize, out: &mut Layout) {
     let n = out.query.len();
+    let mut next = out.matches;
     let mut at = 0;
     while n > 0 && at + n <= cells.len() {
         let folded = cells[at..at + n].iter().map(|c| fold(c.ch));
@@ -785,20 +936,49 @@ fn flow(mut cells: Vec<Cell>, hits: &[DocHit], block: DocHit, width: usize, out:
                 c.match_idx = Some(out.matches);
             }
             out.matches += 1;
-            let path = match &block {
-                DocHit::BlockPath(path) => Some(path.clone()),
-                _ => None,
-            };
-            out.match_paths.push(path);
             at += n;
         } else {
             at += 1;
         }
     }
-    for line in wrap(cells, width) {
+    let matched = next != out.matches;
+    let para_idx = match (&mut out.index, &block) {
+        (Some(index), DocHit::BlockPath(path)) if matched => {
+            index.paths.push(path.clone());
+            Some(index.paths.len() - 1)
+        }
+        _ => None,
+    };
+    wrap(&cells, width, |line| {
+        if let Some(index) = out.index.as_mut().filter(|_| matched) {
+            let shown = out.clip.map_or(line, |w| clipped(line, w).0);
+            let mut ordinals = shown.iter().filter_map(|c| c.match_idx);
+            if let Some(first) = ordinals.next() {
+                index.lines.push(out.total_lines);
+                if next < first {
+                    index.runs.push(MatchRun {
+                        end: first,
+                        line: usize::MAX,
+                        para_idx,
+                    });
+                }
+                let end = ordinals.next_back().unwrap_or(first) + 1;
+                if next < end {
+                    index.runs.push(MatchRun {
+                        end,
+                        line: out.total_lines,
+                        para_idx,
+                    });
+                    next = end;
+                }
+            }
+        }
+        if !out.next_visible() {
+            return;
+        }
         let mut row_hits = vec![(0, width, block.clone())];
         let (mut x, mut open) = (0, None);
-        for c in &line {
+        for c in line {
             match (c.hit, row_hits.last_mut()) {
                 (Some(_), Some(last)) if c.hit == open => last.1 += cw(c.ch),
                 (Some(i), _) => row_hits.push((x, cw(c.ch), hits[i].clone())),
@@ -807,8 +987,17 @@ fn flow(mut cells: Vec<Cell>, hits: &[DocHit], block: DocHit, width: usize, out:
             open = c.hit;
             x += cw(c.ch);
         }
-        let hits = row_hits;
-        out.rows.push(Row { cells: line, hits });
+        out.win_rows.push(Row {
+            cells: line.to_vec(),
+            hits: row_hits,
+        });
+    });
+    if let Some(index) = out.index.as_mut().filter(|_| next < out.matches) {
+        index.runs.push(MatchRun {
+            end: out.matches,
+            line: usize::MAX,
+            para_idx,
+        });
     }
 }
 
@@ -879,30 +1068,95 @@ fn redline(sign: char, author: &Option<String>, text: &str) -> String {
 
 /// Greedy wrap by display width: breaks after the last space when one exists, otherwise
 /// between characters, so wide Hangul/CJK glyphs are never split. `'\n'` forces a break.
-fn wrap(cells: Vec<Cell>, width: usize) -> Vec<Vec<Cell>> {
-    let mut rows = Vec::new();
-    let (mut cur, mut used) = (Vec::new(), 0);
-    for c in cells {
+fn wrap(cells: &[Cell], width: usize, mut emit: impl FnMut(&[Cell])) {
+    let (mut start, mut used) = (0, 0);
+    for (i, c) in cells.iter().enumerate() {
         if c.ch == '\n' {
-            rows.push(mem::take(&mut cur));
+            emit(&cells[start..i]);
+            start = i + 1;
             used = 0;
             continue;
         }
         let w = cw(c.ch);
-        if used + w > width && !cur.is_empty() {
-            let carry = match cur.iter().rposition(|c: &Cell| c.ch == ' ') {
-                Some(i) if c.ch != ' ' && i > 0 => cur.split_off(i + 1),
-                _ => Vec::new(),
+        if used + w > width && start < i {
+            let end = match cells[start..i].iter().rposition(|c| c.ch == ' ') {
+                Some(j) if c.ch != ' ' && j > 0 => start + j + 1,
+                _ => i,
             };
-            rows.push(mem::replace(&mut cur, carry));
-            used = cur.iter().map(|c| cw(c.ch)).sum();
+            emit(&cells[start..end]);
+            start = end;
+            used = cells[start..i].iter().map(|c| cw(c.ch)).sum();
             if c.ch == ' ' {
+                start += 1;
                 continue;
             }
         }
         used += w;
-        cur.push(c);
     }
-    rows.push(cur);
-    rows
+    emit(&cells[start..]);
+}
+
+#[test]
+fn fifty_million_matches_share_lines_and_paths_in_a_window() {
+    let paragraph = format!("<w:p><w:r><w:t>{}</w:t></w:r></w:p>", "A".repeat(1_000));
+    let ns = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+    let body = paragraph.repeat(50_000);
+    let mut patch = bitefoundry_opc::PackagePatch::default();
+    patch.replace(
+        "word/document.xml",
+        format!("<w:document {ns}><w:body>{body}</w:body></w:document>"),
+    );
+    drop(body);
+    let blank = DocxDocument::create_blank().unwrap();
+    let bytes = blank.package.save_patched_to_bytes(&patch).unwrap();
+    drop(patch);
+    let doc = DocxDocument::from_bytes(bytes, Default::default()).unwrap();
+    let theme = bitefoundry_theme::midnight_dark();
+    let viewer = || DocViewer::from_document(&doc, &theme);
+    let mut state = DocViewState::new();
+    let area = Rect::new(0, 0, 250, 6);
+    let mut buf = Buffer::empty(area);
+    viewer().render(area, &mut buf, &mut state);
+    assert_eq!(state.total_lines, 249_999); // four lines per paragraph and 49,999 separators
+    assert_eq!(buf[(249, 5)].symbol(), "A");
+
+    state.scroll_down(6);
+    state.set_search_query("A");
+    state.reveal_selected();
+    let last = "/body/p[50000]";
+    let win_rows = viewer()
+        .selected_path(Some(last))
+        .visible_rows(250, &mut state);
+    assert_eq!(win_rows.len(), usize::from(area.height));
+    assert_eq!(state.scroll, 249_993);
+    assert_eq!(win_rows[5].cells[249].match_idx, Some(49_999_999));
+    assert_eq!(state.total_matches, 50_000_000);
+    assert_eq!(state.match_runs.len(), 200_000);
+    assert_eq!(state.match_paths.len(), 50_000);
+    assert_eq!(state.block_lines.len(), 50_000);
+    assert_eq!(state.search_match_lines.len(), 200_000);
+    assert_eq!(state.search_match_lines[199_999], 249_998);
+
+    assert!(state.jump_to_next_match());
+    assert_eq!(state.active_match, Some(49_998_750));
+    assert!(state.jump_to_prev_match());
+    assert_eq!(state.active_match_line(), Some(249_992));
+    assert_eq!(state.active_match_path(), Some("/body/p[49999]"));
+    state.scroll_up(usize::MAX);
+    state.active_match = None;
+    assert!(state.jump_to_prev_match());
+    assert_eq!(state.active_match, Some(49_999_999));
+    assert_eq!(state.active_match_line(), Some(249_998));
+    assert_eq!(state.active_match_path(), Some(last));
+    assert!(state.jump_to_next_match());
+    assert_eq!((state.active_match, state.scroll), (Some(0), 0));
+    assert!(state.jump_to_next_match());
+    assert_eq!(state.active_match, Some(1));
+    state.scroll_down(usize::MAX);
+    assert_eq!(state.scroll, 249_993);
+    viewer().render(area, &mut buf, &mut state);
+    assert_eq!(state.scroll, 0);
+    assert_eq!(state.total_matches, 50_000_000);
+    assert!(buf[(1, 0)].modifier.contains(Modifier::UNDERLINED));
+    assert!(!buf[(0, 0)].modifier.contains(Modifier::UNDERLINED));
 }
