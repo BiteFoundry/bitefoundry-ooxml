@@ -27,7 +27,7 @@ Note: `preview@614c4ed` predates Office text extraction (`preview text` fails wi
 | Initial TUI render time | `4.11 s` | `1.50 s` | `-63.5%` |
 | Initial TUI Working Set | `1,194.5 MiB` | `192.5 MiB` | `-83.9%` |
 | Initial TUI Peak RSS | `4,248.3 MiB` (`~4.45 GB`) | `238.1 MiB` (`~250 MB`) | `-94.4%` |
-| Search `'A'` (50M matches) | timed out at `120.02 s` (`found=false`) | `2.61 s` (`found=true`) | `>46× faster` |
+| Search `'A'` (50M matches) | timed out at `120.02 s` (`found=false`) | `2.61 s` (`found=true`) | completed within timeout |
 | Post-search Working Set | `5,092.3 MiB` | `229.2 MiB` | `-95.5%` |
 | Post-search Peak RSS | `7,354.7 MiB` (`~7.71 GB`) | `238.1 MiB` (`~250 MB`) | `-96.8%` |
 | Post-search Private Bytes | `6,249.3 MiB` | `247.1 MiB` | `-96.0%` |
@@ -96,5 +96,6 @@ On `v0.20.2`, opening and searching 50,000,000 matches in the TUI peaked at **`2
 cargo test --release --locked -p bitefoundry-docx --features tui --lib fifty_million_matches_share_lines_and_paths_in_a_window
 
 # 2. End-to-end ConPTY RSS measurement (Windows)
-python scripts/bench-bigxml-rss.py --bin /path/to/preview.exe --label preview-v0.3.0_ooxml-v0.20.2 --render-timeout 30 --search-timeout 60
+# Use --search-timeout 120 to reproduce the v0.20.1 timeout window.
+python scripts/bench-bigxml-rss.py --bin /path/to/preview.exe --label preview-v0.3.0_ooxml-v0.20.2 --render-timeout 30 --search-timeout 120
 ```
