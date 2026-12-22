@@ -4,7 +4,7 @@ use bitefoundry_docx::{
     BodyBlock, CleanMarkdownOptions, DocEdit, DocxDocument, DocxError, EditOptions,
     HeaderFooterAction, HeaderFooterKind, HeaderFooterSlot, InlineSegment, MarkdownDoc,
     MarkdownRevisionView, MdBlock, MdFootnote, MdInline, MdListItem, NoteKind, PageNumberStyle,
-    ParagraphAlign, ParagraphData, PropChange, StyledRunInput,
+    ParagraphAlign, ParagraphData, PropChange, SdtKind, StyledRunInput,
 };
 use bitefoundry_opc::{OpcConfig, OpcPackage, PackagePatch};
 use std::path::{Path, PathBuf};
@@ -247,6 +247,113 @@ fn markdown_doc_round_trips_to_clean_gfm() {
     // no revisions: every view is the same
     assert_eq!(view(&doc, MarkdownRevisionView::Original), SAMPLE_MD);
     assert_eq!(view(&doc, MarkdownRevisionView::Marked), SAMPLE_MD);
+}
+
+#[test]
+fn task_lists_round_trip_as_word_checkboxes_and_gfm() {
+    let child = MdListItem {
+        checked: Some(false),
+        blocks: vec![para(vec![link("https://example.com", "link")])],
+    };
+    let parent = MdListItem {
+        checked: Some(true),
+        blocks: vec![
+            para(vec![MdInline::Bold(vec![t("bold")])]),
+            list(false, 1, vec![child]),
+        ],
+    };
+    let plain = item(vec![para(vec![t("plain")])]);
+    let doc = DocxDocument::from_markdown_doc(&MarkdownDoc {
+        blocks: vec![list(false, 1, vec![parent, plain])],
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(doc.sdts().len(), 2);
+    let xml = part(&doc, DOC);
+    let root = xml.split_once("<w:body>").unwrap().0;
+    assert!(root.contains(r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#));
+    assert!(xml.contains(r#"</w:sdt><w:r><w:t xml:space="preserve"> </w:t></w:r>"#));
+    for (i, sdt) in doc.sdts().iter().enumerate() {
+        assert_eq!(sdt.id, Some((i + 1).to_string()));
+        assert_eq!(
+            sdt.kind,
+            SdtKind::Checkbox {
+                checked: i == 0,
+                checked_char: "☒".into(),
+                unchecked_char: "☐".into(),
+            }
+        );
+    }
+    assert_eq!(
+        clean(&doc),
+        "- [x] **bold**\n  - [ ] [link](https://example.com)\n- plain\n"
+    );
+}
+
+#[test]
+fn word_tasks_require_a_leading_checkbox_in_a_list() {
+    // Use the builder for the numbering part, then supply Word's paragraph XML.
+    let doc = DocxDocument::from_markdown_doc(&MarkdownDoc {
+        blocks: vec![
+            list(false, 1, vec![item(vec![])]),
+            list(true, 1, vec![item(vec![])]),
+        ],
+        ..Default::default()
+    })
+    .unwrap();
+    let checkbox = |state, glyph| {
+        format!(
+            r#"<w:sdt xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:sdtPr><w14:checkbox><w14:checked w14:val="{state}"/><w14:checkedState w14:val="2611"/><w14:uncheckedState w14:val="25A1"/></w14:checkbox></w:sdtPr><w:sdtContent><w:r><w:rPr><w:b/></w:rPr><w:t>{glyph}</w:t></w:r></w:sdtContent></w:sdt>"#
+        )
+    };
+    let yes = checkbox(1, "☑");
+    let no = checkbox(0, "□");
+    let other = yes.replace(
+        "http://schemas.microsoft.com/office/word/2010/wordml",
+        "urn:other",
+    );
+    let numbered = |id, runs| {
+        p(&format!(
+            r#"<w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="{id}"/></w:numPr></w:pPr>{runs}"#
+        ))
+    };
+    let cell = numbered(1, format!("{no}{}", r("", " cell")));
+    let body = [
+        numbered(1, format!("{yes}{}", r("<w:b/>", " done"))),
+        numbered(1, format!("{no}{}", r("", "  todo"))),
+        numbered(1, format!("{}{yes}", r("", "☑ later "))),
+        numbered(1, format!("{other}{}", r("", " foreign"))),
+        numbered(2, format!("{yes}{}", r("", "ordered"))),
+        p(&format!("{no}{}", r("", " outside"))),
+        format!("<w:tbl><w:tr><w:tc>{cell}</w:tc></w:tr></w:tbl>"),
+    ]
+    .concat();
+    let xml = part(&doc, DOC);
+    let (head, tail) = xml.split_once("<w:body>").unwrap();
+    let (_, tail) = tail.split_once("<w:sectPr>").unwrap();
+    let xml = format!("{head}<w:body>{body}<w:sectPr>{tail}");
+    let mut patch = PackagePatch::default();
+    patch.replace(DOC, xml.into_bytes());
+    let package =
+        OpcPackage::from_bytes(doc.source_bytes().to_vec(), OpcConfig::default()).unwrap();
+    let doc = open_bytes(package.save_patched_to_bytes(&patch).unwrap());
+    assert_eq!(
+        clean(&doc),
+        "- [x] **done**\n- [ ]  todo\n- ☑ later **☑**\n- **☑** foreign\n\n1. [x] ordered\n\n**□** outside\n\n| - **□** cell |\n| --- |\n"
+    );
+}
+
+#[test]
+fn literal_ballot_boxes_stay_literal() {
+    let items = ["☐ literal", "☒ literal"].map(|s| item(vec![para(vec![t(s)])]));
+    let doc = DocxDocument::from_markdown_doc(&MarkdownDoc {
+        blocks: vec![list(false, 1, items.into())],
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(doc.sdts().is_empty());
+    assert!(!part(&doc, DOC).contains("xmlns:w14="));
+    assert_eq!(clean(&doc), "- ☐ literal\n- ☒ literal\n");
 }
 
 #[test]

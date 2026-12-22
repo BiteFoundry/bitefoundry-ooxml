@@ -2,10 +2,10 @@
 //! ([`MarkdownDoc`]) to a new `.docx`. Parsing Markdown text into that tree is the caller's job,
 //! so this crate needs no Markdown parser.
 
-use crate::reader::load_document;
+use crate::reader::{load_document, W14_NS};
 use crate::types::{
     BodyBlock, ChartSummary, DocxError, HeaderFooterKind, InlineSegment, NoteKind, ParagraphAlign,
-    ParagraphData, TableCellData, TableData, TableRowData, VertAlign,
+    ParagraphData, SdtKind, TableCellData, TableData, TableRowData, VertAlign,
 };
 use crate::{DocxDocument, MAX_TABLE_COLS};
 use bitefoundry_opc::{OpcPackage, PackagePatch};
@@ -365,6 +365,29 @@ impl Export<'_> {
         both.any(|s| names.contains(&s.to_ascii_lowercase().replace(' ', "").as_str()))
     }
 
+    fn task(&mut self, p: &ParagraphData) -> Option<String> {
+        let i = *self.doc.leading_checkboxes.get(&p.path)?;
+        let control = &self.doc.sdts()[i];
+        let SdtKind::Checkbox { checked, .. } = control.kind else {
+            return None;
+        };
+        // Drop the displayed glyph before adjacent runs of the same style are merged.
+        let rest = match p.segments.as_slice() {
+            [InlineSegment::Text { text, .. }, rest @ ..]
+                if *text == control.text && text.chars().count() == 1 =>
+            {
+                rest
+            }
+            all => all,
+        };
+        let marker = if checked { "[x]" } else { "[ ]" };
+        let text = self.inline(rest, Place::Body, false);
+        Some(format!(
+            "{marker} {}",
+            text.strip_prefix(' ').unwrap_or(&text)
+        ))
+    }
+
     /// Appends the Markdown blocks of one paragraph. `widths` holds the marker width of each
     /// open list level, which is how far the levels below it are indented.
     fn paragraph(
@@ -414,7 +437,12 @@ impl Export<'_> {
         } else {
             Place::Body
         };
-        let body = self.inline(&p.segments, place, heading.is_some());
+        let task = if self.body && p.list.is_some() && heading.is_none() {
+            self.task(p)
+        } else {
+            None
+        };
+        let body = task.unwrap_or_else(|| self.inline(&p.segments, place, heading.is_some()));
         let quote = self.styled(p, &["quote", "intensequote"]);
         let mut any = false;
         for (i, part) in body.split(PAGE).enumerate() {
@@ -848,6 +876,8 @@ struct Build<'a> {
     rels: Vec<(&'static str, String)>,
     /// whether the story being written has an equation
     math: bool,
+    /// Last content control id, shared by the body and footnotes.
+    checkboxes: usize,
     /// `(extension, MIME type, bytes)` of each picture: `word/media/image{index + 1}.{ext}`
     media: Vec<(String, &'static str, Vec<u8>)>,
     /// `(ordered, start)` of each list; `numId` is the index plus one
@@ -997,8 +1027,16 @@ impl Build<'_> {
                     for item in items {
                         // the item's first paragraph carries the marker, and a task's box
                         let mut first = match item.checked {
-                            Some(true) => run("", &text_xml("☒ ")),
-                            Some(false) => run("", &text_xml("☐ ")),
+                            Some(checked) => {
+                                self.checkboxes += 1;
+                                let glyph = if checked { "☒" } else { "☐" };
+                                let id = self.checkboxes;
+                                let props = crate::sdt::checkbox_xml("", checked, '☒', "MS Gothic");
+                                let space = run("", &text_xml(" "));
+                                format!(
+                                    r#"<w:sdt><w:sdtPr><w:id w:val="{id}"/>{props}</w:sdtPr><w:sdtContent><w:r><w:t>{glyph}</w:t></w:r></w:sdtContent></w:sdt>{space}"#
+                                )
+                            }
                             None => String::new(),
                         };
                         let rest = match item.blocks.split_first() {
@@ -1268,6 +1306,7 @@ fn build(md: &MarkdownDoc) -> Result<OpcPackage, DocxError> {
         xml: String::new(),
         rels: Vec::new(),
         math: false,
+        checkboxes: 0,
         media: Vec::new(),
         lists: Vec::new(),
         notes: Vec::new(),
@@ -1276,6 +1315,14 @@ fn build(md: &MarkdownDoc) -> Result<OpcPackage, DocxError> {
         after_table: false,
     };
     let body = b.story(&md.blocks, None)?;
+    let body_boxes = b.checkboxes;
+    let w14 = |needed| {
+        if needed {
+            format!(r#" xmlns:w14="{W14_NS}""#)
+        } else {
+            String::new()
+        }
+    };
     let body_rels = std::mem::take(&mut b.rels);
     let body_math = match std::mem::take(&mut b.math) {
         true => format!(" {MATH}"),
@@ -1308,7 +1355,8 @@ fn build(md: &MarkdownDoc) -> Result<OpcPackage, DocxError> {
         } else {
             String::new()
         };
-        let notes = format!("{HEAD}<w:footnotes {W} {R}{math}>{notes}</w:footnotes>");
+        let boxes = w14(b.checkboxes > body_boxes);
+        let notes = format!("{HEAD}<w:footnotes {W} {R}{math}{boxes}>{notes}</w:footnotes>");
         // Word lists the two separators in the settings part
         let settings = format!(
             r#"{HEAD}<w:settings {W}><w:footnotePr><w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr></w:settings>"#
@@ -1338,8 +1386,9 @@ fn build(md: &MarkdownDoc) -> Result<OpcPackage, DocxError> {
         r#"{HEAD}<Relationships xmlns="{RELS_NS}"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="word/document.xml"/></Relationships>"#
     );
     let ids: Vec<(usize, &str)> = parts.iter().map(|(id, kind, _)| (*id, *kind)).collect();
+    let boxes = w14(body_boxes > 0);
     let document = format!(
-        r#"{HEAD}<w:document {W} {R}{body_math}><w:body>{body}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>"#
+        r#"{HEAD}<w:document {W} {R}{body_math}{boxes}><w:body>{body}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>"#
     );
     let mut entries = vec![
         ("[Content_Types].xml".to_string(), content_types),

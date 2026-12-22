@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 pub(crate) const WML_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+pub(crate) const W14_NS: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
 pub(crate) const MC_NS: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 
 pub(crate) fn load_document(
@@ -76,6 +77,14 @@ pub(crate) fn load_document(
     // quick-xml drops a leading BOM silently; controls are read from the text after it
     let body_xml = &main_xml[bitefoundry_opc::strip_utf8_bom(main_xml.as_bytes()).1..];
     let sdts = crate::sdt::controls(body_xml, &main_part)?;
+    let leading_checkboxes = sdts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, sdt)| {
+            let path = sdt.target.strip_suffix("/sdt[1]")?;
+            Some((body.leading_checkboxes.take(path)?, i))
+        })
+        .collect();
     let watermark = crate::watermark::first(&sections);
     let no_column_balance = crate::page_setup::parse_compat(&package, &main_part, &mut sections)?;
     let (floating_anchors, textboxes) =
@@ -130,6 +139,7 @@ pub(crate) fn load_document(
         fields,
         bookmarks,
         sdts,
+        leading_checkboxes,
         watermark,
         no_column_balance,
         column_breaks: body.column_breaks,
@@ -376,6 +386,7 @@ fn external_targets(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ns {
     W,
+    W14,
     Mc,
     Other,
 }
@@ -395,6 +406,7 @@ pub(crate) fn next<'i>(
     let (ns, event) = reader.read_resolved_event().map_err(|e| xml_err(part, e))?;
     let ns = match ns {
         ResolveResult::Bound(Namespace(WML_NS)) => Ns::W,
+        ResolveResult::Bound(Namespace(W14_NS)) => Ns::W14,
         ResolveResult::Bound(Namespace(MC_NS)) => Ns::Mc,
         _ => Ns::Other,
     };
@@ -1526,6 +1538,7 @@ fn apply_border_edge(borders: &mut Option<CellBorders>, local: &str, e: &BytesSt
 
 #[derive(Default)]
 struct BodyWalk {
+    leading_checkboxes: HashSet<String>,
     page_background: Option<String>,
     tracker: Tracker,
     /// WML local names of open elements (`""` for other namespaces)
@@ -2049,7 +2062,7 @@ impl BodyWalk {
     }
 
     fn para_start(&mut self, ns: Ns, local: &str, e: &BytesStart, theme: &Theme) {
-        let Some(p) = self.para.as_mut().filter(|_| ns == Ns::W) else {
+        let Some(p) = self.para.as_mut() else {
             return;
         };
         let up = |k: usize| {
@@ -2059,6 +2072,15 @@ impl BodyWalk {
                 .map_or("", |i| self.names[i].as_str())
         };
         let (parent, grand, depth) = (up(1), up(2), self.tracker.depth);
+        // A paragraph's first SDT can still come after ordinary runs, even identical glyphs.
+        if ns != Ns::W {
+            if (ns, local, parent, grand, up(3)) == (Ns::W14, "checkbox", "sdtPr", "sdt", "p")
+                && p.data.segments.is_empty()
+            {
+                self.leading_checkboxes.insert(p.data.path.clone());
+            }
+            return;
+        }
         if matches!(local, "ins" | "del" | "moveFrom" | "moveTo") {
             p.data.has_revisions = true;
         }
