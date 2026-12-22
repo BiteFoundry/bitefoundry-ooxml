@@ -100,6 +100,8 @@ pub struct DocxDocument {
     pub(crate) fields: Vec<FieldItem>,
     pub(crate) bookmarks: Vec<BookmarkItem>,
     pub(crate) sdts: Vec<SdtControl>,
+    /// Paragraph path to the index of its leading checkbox in sdts.
+    pub(crate) leading_checkboxes: HashMap<String, usize>,
     pub(crate) watermark: Option<WatermarkSpec>,
     pub(crate) no_column_balance: bool,
     pub(crate) column_breaks: Vec<(String, usize)>,

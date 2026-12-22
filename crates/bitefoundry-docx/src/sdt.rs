@@ -533,6 +533,14 @@ pub(crate) fn lock_xml(lock: SdtLock) -> String {
     format!(r#"<w:lock w:val="{val}"/>"#)
 }
 
+pub(crate) fn checkbox_xml(ns: &str, checked: bool, mark: char, font: &str) -> String {
+    let state = u8::from(checked);
+    let code = mark as u32;
+    format!(
+        r#"<w14:checkbox{ns}><w14:checked w14:val="{state}"/><w14:checkedState w14:val="{code:04X}" w14:font="{font}"/><w14:uncheckedState w14:val="2610" w14:font="{font}"/></w14:checkbox>"#
+    )
+}
+
 /// The source of a new control to go among the runs of a paragraph. With prompt it shows
 /// placeholder as its prompt text; a checkbox shows its unchecked box either way.
 pub(crate) fn control_xml(
@@ -559,7 +567,8 @@ pub(crate) fn control_xml(
     match kind {
         SdtInsertKind::Checkbox => {
             // the namespace is declared here, as InsertImage does for wp and a
-            pr.push_str(r#"<w14:checkbox xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w14:checked w14:val="0"/><w14:checkedState w14:val="2611" w14:font="Segoe UI Symbol"/><w14:uncheckedState w14:val="2610" w14:font="Segoe UI Symbol"/></w14:checkbox>"#);
+            let ns = format!(r#" xmlns:w14="{}""#, crate::reader::W14_NS);
+            pr.push_str(&checkbox_xml(&ns, false, '☑', "Segoe UI Symbol"));
             let font = r#"<w:rPr><w:rFonts w:ascii="Segoe UI Symbol" w:hAnsi="Segoe UI Symbol" w:eastAsia="Segoe UI Symbol"/></w:rPr>"#;
             run = format!("<w:r>{font}<w:t>\u{2610}</w:t></w:r>");
         }
