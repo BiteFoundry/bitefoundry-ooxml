@@ -606,22 +606,38 @@ fn clear_links(
     Ok(())
 }
 
+/// The source and the copy of a `Duplicate` edit that gave `new`.
+pub(crate) fn duplicated(edit: &XlsxEdit, new: &XlsxWorkbook) -> Option<(u32, u32)> {
+    let XlsxEdit::Sheet(SheetEdit::Duplicate {
+        source_sheet_id,
+        new_name,
+        ..
+    }) = edit
+    else {
+        return None;
+    };
+    let copy = new.info.sheets.iter().find(|s| s.name == *new_name)?;
+    Some((*source_sheet_id, copy.sheet_id))
+}
+
 // Keep input indices separate from recalculated caches. A formula is checked
 // at its final address and value, never at its pre-evaluation placeholder.
 #[derive(Default)]
 pub(crate) struct Targets {
     inputs: BTreeMap<(u32, CellCoord), usize>,
+    /// The formulas that `Set` edits wrote, where they are now.
+    formulas: BTreeSet<(u32, CellCoord)>,
     touched: BTreeSet<(String, CellCoord)>,
     affected: BTreeSet<String>,
 }
 
 impl Targets {
-    /// The cells `edits` wrote, where they are now. The formulas of a table are its own.
-    fn written(&self, edits: &[XlsxEdit]) -> BTreeSet<(u32, CellCoord)> {
-        (self.inputs.iter())
-            .filter(|(_, &i)| !matches!(edits[i - 1], XlsxEdit::Table(_)))
-            .map(|(&k, _)| k)
-            .collect()
+    /// Moves what is known of each cell to where `to` puts it.
+    fn relocate(&mut self, to: impl Fn((u32, CellCoord)) -> Option<(u32, CellCoord)>) {
+        self.inputs = (std::mem::take(&mut self.inputs).into_iter())
+            .filter_map(|(k, i)| Some((to(k)?, i)))
+            .collect();
+        self.formulas = self.formulas.iter().filter_map(|&k| to(k)).collect();
     }
 
     fn cells(&mut self, plan: &Plan, offset: usize) {
@@ -629,6 +645,10 @@ impl Targets {
             for (&c, w) in writes {
                 if let Some(i) = w.edit.filter(|_| w.replace) {
                     self.inputs.insert((id, c), offset + i + 1);
+                    match w.formula {
+                        Some(_) => self.formulas.insert((id, c)),
+                        None => self.formulas.remove(&(id, c)),
+                    };
                 }
             }
         }
@@ -645,24 +665,37 @@ impl Targets {
         use XlsxEdit::*;
         if let (Sort(s), Some((range, rows))) = (edit, sorted) {
             // An input keeps its edit when the sort moves its cell.
-            self.inputs = std::mem::take(&mut self.inputs)
-                .into_iter()
-                .map(|((id, mut c), i)| {
-                    if id == s.sheet_id && contains(*range, c) {
-                        c.row = rows.get(&c.row).copied().unwrap_or(c.row);
-                    }
-                    ((id, c), i)
-                })
-                .collect();
+            self.relocate(|(id, mut c)| {
+                if id == s.sheet_id && contains(*range, c) {
+                    c.row = rows.get(&c.row).copied().unwrap_or(c.row);
+                }
+                Some((id, c))
+            });
         }
         if let MoveRange {
             src_sheet_id,
-            src_range,
-            ..
+            src_range: src,
+            dst_sheet_id,
+            dst_origin: to,
         } = edit
         {
-            self.inputs
-                .retain(|&(id, c), _| id != *src_sheet_id || !contains(*src_range, c));
+            let moved = |id, c| id == *src_sheet_id && contains(*src, c);
+            self.inputs.retain(|&(id, c), _| !moved(id, c));
+            let mut end = *to;
+            end.row += src.end.row - src.start.row;
+            end.col += src.end.col - src.start.col;
+            let dst = CellRange::new(*to, end);
+            self.formulas = (self.formulas.iter())
+                .filter(|&&(id, c)| moved(id, c) || id != *dst_sheet_id || !contains(dst, c))
+                .map(|&(id, mut c)| {
+                    if !moved(id, c) {
+                        return (id, c);
+                    }
+                    c.row = c.row - src.start.row + to.row;
+                    c.col = c.col - src.start.col + to.col;
+                    (*dst_sheet_id, c)
+                })
+                .collect();
         }
         let mut region = |id, r, validate| -> Result<(), XlsxError> {
             let s = new.sheet(id)?;
@@ -697,16 +730,13 @@ impl Targets {
                     let row = matches!(edit, Rows(_));
                     let insert = matches!(a, AxisEdit::Insert { .. });
                     self.affected.insert(new.sheet(sheet_id)?.name.clone());
-                    self.inputs = std::mem::take(&mut self.inputs)
-                        .into_iter()
-                        .filter_map(|((id, mut c), i)| {
-                            if id == sheet_id {
-                                let v = if row { &mut c.row } else { &mut c.col };
-                                *v = crate::coords::bounds(*v, *v, at, count, insert)?.0;
-                            }
-                            Some(((id, c), i))
-                        })
-                        .collect();
+                    self.relocate(|(id, mut c)| {
+                        if id == sheet_id {
+                            let v = if row { &mut c.row } else { &mut c.col };
+                            *v = crate::coords::bounds(*v, *v, at, count, insert)?.0;
+                        }
+                        Some((id, c))
+                    });
                 }
             }
             MoveRange {
@@ -732,16 +762,12 @@ impl Targets {
                     range: *address,
                     direction: *direction,
                 };
-                self.inputs = std::mem::take(&mut self.inputs)
-                    .into_iter()
-                    .filter_map(|((id, mut c), i)| {
-                        if id == *sheet_id {
-                            c = crate::coords::transform_range(CellRange::single(c), &k, &name)?
-                                .start;
-                        }
-                        Some(((id, c), i))
-                    })
-                    .collect();
+                self.relocate(|(id, mut c)| {
+                    if id == *sheet_id {
+                        c = crate::coords::transform_range(CellRange::single(c), &k, &name)?.start;
+                    }
+                    Some((id, c))
+                });
                 self.affected.insert(name);
             }
             Sort(s) => region(s.sheet_id, s.range, true)?,
@@ -749,11 +775,16 @@ impl Targets {
                 sheet_id, range, ..
             }) => region(*sheet_id, *range, false)?,
             Sheet(SheetEdit::Delete { sheet_id }) => {
-                self.inputs.retain(|&(id, _), _| id != *sheet_id);
+                self.relocate(|k| (k.0 != *sheet_id).then_some(k));
                 self.affected.insert(old.sheet(*sheet_id)?.name.clone());
             }
             Sheet(SheetEdit::Duplicate { new_name, .. } | SheetEdit::Rename { new_name, .. }) => {
                 self.affected.insert(new_name.clone());
+                if let Some((source, copy)) = duplicated(edit, new) {
+                    let own = self.formulas.iter().filter(|k| k.0 == source);
+                    let copies: Vec<_> = own.map(|k| (copy, k.1)).collect();
+                    self.formulas.extend(copies);
+                }
             }
             Chart(ChartEdit::Add { sheet_id, .. } | ChartEdit::Update { sheet_id, .. }) => {
                 self.affected.insert(new.sheet(*sheet_id)?.name.clone());
@@ -761,6 +792,7 @@ impl Targets {
             RawSet(_) => {
                 for (id, name, c) in crate::raw::changed_cells(old, new) {
                     self.inputs.insert((id, c), index);
+                    self.formulas.remove(&(id, c));
                     self.affected.insert(name.clone());
                     self.touched.insert((name, c));
                 }
@@ -1323,9 +1355,18 @@ impl XlsxWorkbook {
             let step = (|| {
                 w.dirty.clear();
                 w.edit = i + 1;
-                if filters && cells_only(&edits[i..i + run]) {
+                if filters {
                     // Rows are hidden by the values from before the batch changes them.
-                    for (id, _) in edits[i..i + run].iter().filter_map(|e| target(e).ok()) {
+                    let ids = edits[i..i + run].iter().flat_map(|e| match e {
+                        MoveRange {
+                            src_sheet_id,
+                            dst_sheet_id,
+                            ..
+                        } => vec![*src_sheet_id, *dst_sheet_id],
+                        ShiftCells { sheet_id, .. } => vec![*sheet_id],
+                        _ => target(e).map(|t| t.0).into_iter().collect(),
+                    });
+                    for id in ids {
                         let filtered = live
                             .sheet(id)
                             .is_ok_and(|s| !live.parsed[&s.part_path].view.auto_filters.is_empty());
@@ -1361,7 +1402,7 @@ impl XlsxWorkbook {
                 }
                 live.check_objects(w, e, opts)?;
                 if reads_keys(e) {
-                    w.keys.written = targets.written(edits);
+                    w.keys.written.clone_from(&targets.formulas);
                 }
                 let mut sorted = None;
                 match e {
@@ -1447,9 +1488,10 @@ impl XlsxWorkbook {
                         let plan = next.plan(&cells, opts, false, false)?;
                         for (&id, writes) in &plan {
                             let writes = writes.iter().filter(|(_, w)| w.replace);
-                            targets
-                                .inputs
-                                .extend(writes.map(|(&c, _)| ((id, c), i + 1)));
+                            let cells: Vec<_> = writes.map(|(&c, _)| (id, c)).collect();
+                            // The formulas of a table are its own.
+                            targets.formulas.retain(|k| !cells.contains(k));
+                            (targets.inputs).extend(cells.into_iter().map(|k| (k, i + 1)));
                         }
                         let out = next
                             .write_plan(w, plan, &CalcDiff::default(), opts, false, false, None)?
@@ -1467,7 +1509,6 @@ impl XlsxWorkbook {
                     }
                     RawSet(op) => {
                         crate::raw::raw_set(w, live, op_index, op, opts)?;
-                        reasons.clear();
                     }
                     AddPart(op) => crate::raw::add_part(w, live, op_index, op, opts)?,
                     _ => {
@@ -1486,16 +1527,11 @@ impl XlsxWorkbook {
                             }
                         }
                         w.apply(e, i + 1, opts)?;
-                        if matches!(
-                            e,
-                            Rows(_) | ShiftCells { .. } | Sheet(SheetEdit::Delete { .. })
-                        ) {
-                            reasons.clear();
-                        }
                     }
                 }
                 let mut next = reader::reload_working(live, w, &w.dirty, w.sst_items_changed)?;
                 next.manual_rows.clone_from(&live.manual_rows);
+                sort_filter::carry_reasons(w, live, &next, e, &mut reasons)?;
                 targets.structural(live, &next, e, i + 1, sorted.as_ref())?;
                 Ok::<_, XlsxError>(next)
             })();
@@ -1525,7 +1561,7 @@ impl XlsxWorkbook {
             w.sst_items_changed = false;
             i += run;
         }
-        w.keys.written = targets.written(edits);
+        w.keys.written.clone_from(&targets.formulas);
         Ok((current.unwrap(), outcome, targets))
     }
 
@@ -2294,13 +2330,17 @@ impl XlsxWorkbook {
         if edits.iter().any(hides) {
             dirty.extend(graph.visibility());
         }
+        if !dirty.is_empty() {
+            // Any change may be what a computed reference reads.
+            dirty.extend(&graph.computed);
+        }
         graph.spread(&mut dirty, &graph.freed(self), &BTreeSet::new());
         let stale = graph.caches(&dirty).into_iter();
         let updates: Vec<_> = stale.map(|(id, c)| cache(id, c, None)).collect();
         #[cfg(feature = "calc")]
         let updates = {
             let mut updates = updates;
-            let written = crate::calc::written_formulas(self, live, w, edits);
+            let written = crate::calc::written_formulas(live, w);
             let written = crate::calc::normalized(live, w, &written)?;
             let given: BTreeSet<_> = written.iter().map(|u| (u.sheet_id, u.coord)).collect();
             updates.retain(|u| !given.contains(&(u.sheet_id, u.coord)));

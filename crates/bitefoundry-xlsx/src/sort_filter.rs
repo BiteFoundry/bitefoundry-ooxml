@@ -1312,6 +1312,62 @@ pub(crate) fn apply_filter_edit(
     t.save_current(w, wb, reasons, opts)
 }
 
+/// Keeps the reasons true to the rows of `new`, which `e` made of `old`. What hid a row before
+/// the batch cannot be found again once cells have changed.
+pub(crate) fn carry_reasons(
+    w: &WorkingParts,
+    old: &XlsxWorkbook,
+    new: &XlsxWorkbook,
+    e: &XlsxEdit,
+    reasons: &mut BTreeMap<u32, HiddenRowReasons>,
+) -> Result {
+    fn view(wb: &XlsxWorkbook, id: u32) -> Option<&SheetViewMeta> {
+        Some(&wb.parsed[&sheet(wb, id).ok()?.part_path].view)
+    }
+    if let Some((source, copy)) = crate::patch::duplicated(e, new) {
+        if let Some(own) = reasons.get(&source).cloned() {
+            reasons.insert(copy, own);
+        }
+    }
+    // A raw edit can hide or show rows for any reason.
+    reasons.retain(|&id, _| match (view(old, id), view(new, id)) {
+        (Some(a), Some(b)) if matches!(e, XlsxEdit::RawSet(_)) => {
+            let of = |v: &SheetViewMeta| (v.hidden_rows.clone(), v.row_outline.clone());
+            of(a) == of(b) && a.auto_filters == b.auto_filters
+        }
+        (_, b) => b.is_some(),
+    });
+    let XlsxEdit::Rows(edit) = e else {
+        return Ok(());
+    };
+    let (AxisEdit::Insert { sheet_id: id, .. }
+    | AxisEdit::Delete { sheet_id: id, .. }
+    | AxisEdit::Resize { sheet_id: id, .. }
+    | AxisEdit::SetHidden { sheet_id: id, .. }
+    | AxisEdit::SetOutline { sheet_id: id, .. }
+    | AxisEdit::SetCollapsed { sheet_id: id, .. }) = *edit;
+    let (Some(r), Some(now)) = (reasons.get_mut(&id), view(new, id)) else {
+        return Ok(());
+    };
+    if let AxisEdit::Insert { at, count, .. } | AxisEdit::Delete { at, count, .. } = *edit {
+        let insert = matches!(edit, AxisEdit::Insert { .. });
+        for rows in [&mut r.manual, &mut r.filter] {
+            let moved = |&n: &u32| Some(crate::coords::bounds(n, n, at, count, insert)?.0);
+            *rows = rows.iter().filter_map(moved).collect();
+        }
+    }
+    let hidden = &now.hidden_rows;
+    if let AxisEdit::SetHidden { start, end, .. } = *edit {
+        (r.manual).extend(hidden.iter().filter(|n| (start..=end).contains(n)));
+    }
+    r.outline = infer_working(w, new, id)?.outline;
+    r.manual.retain(|n| hidden.contains(n));
+    r.filter.retain(|n| hidden.contains(n));
+    let rest: Vec<u32> = hidden.difference(&r.union()).copied().collect();
+    r.manual.extend(rest);
+    Ok(())
+}
+
 /// Clears the filters inside `r`, which is about to be deleted, to show the rows only they hid.
 pub(crate) fn release_filters(
     w: &mut WorkingParts,
