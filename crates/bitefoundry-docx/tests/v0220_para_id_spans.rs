@@ -1466,7 +1466,7 @@ fn mc_doc(attrs: &str, body: &str) -> DocxDocument {
 
 #[test]
 fn a_split_record_keeps_the_id_of_another_namespace() {
-    for (id, ids) in [("8", ["8", "1", "2"]), ("1", ["1", "2", "3"])] {
+    for (id, ids) in [("8", ["8", "9", "10"]), ("1", ["1", "2", "3"])] {
         let rpr = format!(
             r#"<w:rPr><w:i/><w:rPrChange meta:id='note' w:id="{id}" {BOB}><w:rPr/></w:rPrChange></w:rPr>"#
         );
@@ -1698,6 +1698,170 @@ fn a_format_the_run_already_shows_leaves_the_record_of_another_author() {
         let edits = [set(style.clone(), target)];
         let (_, outcome) = sound(&with_style(doc(&xml)), &edits, true);
         assert_eq!(outcome.tracked_revisions_added, added, "{xml}");
+    }
+}
+
+// ---- 7. names resolved in the namespaces in scope, and properties of the run itself ----
+
+#[test]
+fn a_split_record_finds_its_id_however_the_namespace_is_declared() {
+    let wml = W.trim_start_matches("xmlns:w=").trim_matches('"');
+    let run = |on_run: &str, on_rpr: &str, on_record: &str| {
+        p(&format!(
+            r#"<w:r {on_run}><w:rPr {on_rpr}><w:rPrChange {on_record} x:id="8" {BOB}><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr><w:t>abc</w:t></w:r>"#
+        ))
+    };
+    // the prefix names something else in another paragraph
+    let other = p(r#"<w:r xmlns:x="urn:x" mc:Ignorable="x" x:id="8"><w:t>z</w:t></w:r>"#);
+    for decl in [
+        format!("xmlns:x='{wml}'"),
+        format!("xmlns:x = \"{wml}\""),
+        format!("xmlns:x\n=\n'{wml}'"),
+    ] {
+        for d in [
+            mc_doc(&decl, &(run("", "", "") + &other)),
+            mc_doc("", &(run(&decl, "", "") + &other)),
+            mc_doc("", &(run("", &decl, "") + &other)),
+            mc_doc("", &(run("", "", &decl) + &other)),
+        ] {
+            for track in [false, true] {
+                let (out, _) = sound(&d, &[chars(1, 2)], track);
+                let xml = body(&out);
+                let ids = xml.split("<w:rPrChange ").skip(1).map(|tag| {
+                    let id = tag.split_once(":id=\"").unwrap().1;
+                    id.split('"').next().unwrap()
+                });
+                let mut ids: Vec<_> = ids.collect();
+                ids.sort_by_key(|id| id.parse::<u32>().unwrap());
+                assert_eq!(ids, ["8", "9", "10"], "{xml}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_new_revision_id_is_above_every_id_of_the_part_whatever_stands_before_it() {
+    let run = |id: &str| {
+        let rpr = format!(
+            r#"<w:rPr><w:i/><w:rPrChange meta:id="note" {id} {BOB}><w:rPr/></w:rPrChange></w:rPr>"#
+        );
+        p(&r(&rpr, "abc"))
+    };
+    let d = mc_doc(META, &(run(r#"w:id="8""#) + &run(r#"w:id="1""#)));
+    let (out, _) = sound(&d, &[chars(1, 2)], false);
+    assert_eq!(record_ids(&body(&out)), ["8", "9", "10", "1"]);
+
+    // the largest id is written with another prefix, and a number of another namespace is none
+    let wml = W.trim_start_matches("xmlns:w=\"").trim_end_matches('"');
+    let attrs = format!("{META} xmlns:x='{wml}'");
+    let far = run("x:id='20'").replace("note", "99");
+    let d = mc_doc(&attrs, &(run("w:id='8'") + &far));
+    let (out, _) = sound(&d, &[chars(1, 2)], false);
+    for id in ["w:id='8'", "w:id='21'", "w:id='22'", "x:id='20'"] {
+        assert_eq!(body(&out).matches(id).count(), 1, "{id}: {}", body(&out));
+    }
+}
+
+#[test]
+fn an_ignorable_attribute_of_another_namespace_stays_as_it_is() {
+    const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+    let ins =
+        |attrs: &str, run: &str| p(&format!(r#"<w:ins {attrs} w:id="7" {BOB}>{run}</w:ins>"#));
+    let run = |attrs: &str| format!(r#"<w:r {attrs} meta:tag="ABC"><w:t>abc</w:t></w:r>"#);
+    let accept = [DocEdit::AcceptAllRevisions];
+    let foreign = r#"x:Ignorable="keep""#;
+    let x = r#"xmlns:x="urn:x""#;
+    let x_mc = format!(r#"xmlns:x="{MC}""#);
+    let both = r#"xmlns:meta="urn:example" mc:Ignorable="meta x""#;
+    // the foreign prefix is declared on the root, the wrapper or the run
+    for (root, wrap, on_run, want) in [
+        (x, both.to_string(), "", "meta x"),
+        ("", format!("{x} {both} x:Ignorable='mine'"), "", "meta x"),
+        (
+            &x_mc,
+            format!("{x} {both} x:Ignorable='mine'"),
+            "",
+            "meta x",
+        ),
+        (
+            "",
+            META.into(),
+            r#"xmlns:x="urn:x" mc:Ignorable="x""#,
+            "x meta",
+        ),
+    ] {
+        let d = mc_doc(root, &ins(&wrap, &run(&format!("{on_run} {foreign}"))));
+        let (out, _) = sound(&d, &accept, false);
+        let xml = body(&out);
+        assert_eq!(xml.matches(foreign).count(), 1, "{xml}");
+        let want = format!(r#" mc:Ignorable="{want}""#);
+        assert_eq!(xml.matches(&want).count(), 1, "{xml}");
+        assert!(!xml.contains("mine"), "{xml}");
+    }
+    // a paragraph rebinds the prefix the root gives to Markup Compatibility
+    let inner = ins(both, &run(foreign)).replacen("<w:p>", &format!("<w:p {x}>"), 1);
+    let (out, _) = sound(&mc_doc(&x_mc, &inner), &accept, false);
+    assert!(body(&out).contains(foreign), "{}", body(&out));
+    assert!(body(&out).contains(r#" mc:Ignorable="meta x""#));
+
+    // the attribute of Markup Compatibility may have another prefix, which takes the list
+    let own = r#"xmlns:own="urn:own" x:Ignorable="own" own:a="1""#;
+    let (out, _) = sound(&mc_doc(&x_mc, &ins(META, &run(own))), &accept, false);
+    assert!(body(&out).contains(r#"x:Ignorable="own meta""#));
+    assert!(!body(&out).contains("mc:Ignorable"), "{}", body(&out));
+
+    // the run gives `mc` to something else
+    let taken = r#"xmlns:mc="urn:x" mc:Ignorable="keep""#;
+    let d = mc_doc("", &ins(&format!("{x} {both}"), &run(taken)));
+    let (out, _) = sound(&d, &accept, false);
+    let xml = body(&out);
+    assert!(xml.contains(taken), "{xml}");
+    let own = format!(r#"xmlns:mc1="{MC}" mc1:Ignorable="meta x""#);
+    assert!(xml.contains(&own), "{xml}");
+
+    // the run gives a prefix the wrapper lists, which the root declares, to WordprocessingML
+    let other = format!(
+        "<meta:r xmlns:meta={}><meta:t>abc</meta:t></meta:r>",
+        W.trim_start_matches("xmlns:w=")
+    );
+    let d = mc_doc(
+        r#"xmlns:meta="urn:example""#,
+        &ins(r#"mc:Ignorable="meta""#, &other),
+    );
+    let (out, _) = sound(&d, &accept, false);
+    assert_eq!(body(&out), p(&other));
+
+    // the same for the properties a replaced or rejected record held
+    let tagged = format!(r#"<w:rPr {foreign}><w:u meta:tag="ABC" w:val="single"/></w:rPr>"#);
+    let record =
+        format!(r#"<w:rPr><w:rPrChange {both} w:id="8" {BOB}>{tagged}</w:rPrChange></w:rPr>"#);
+    let d = mc_doc(x, &p(&r(&record, "abc")));
+    for (edit, track) in [(chars(0, 3), true), (DocEdit::RejectAllRevisions, false)] {
+        let (out, _) = sound(&d, &[edit], track);
+        let xml = body(&out);
+        assert!(!xml.contains("Bob"), "{xml}");
+        assert_eq!(xml.matches(foreign).count(), 1, "{xml}");
+        assert_eq!(xml.matches(r#" mc:Ignorable="meta x""#).count(), 1, "{xml}");
+    }
+}
+
+#[test]
+fn a_format_is_compared_without_what_nested_content_holds() {
+    let mc = r#"<mc:AlternateContent><mc:Choice Requires="meta"><w:color w:val="FF0000"/></mc:Choice><mc:Fallback><w:strike/><w:color w:val="00FF00"/></mc:Fallback></mc:AlternateContent>"#;
+    let bob = format!(r#"<w:rPrChange w:id="8" {BOB}><w:rPr><w:i/></w:rPr></w:rPrChange>"#);
+    for kept in [mc, r#"<meta:color w:val="FF0000"/>"#] {
+        let run = |b: &str| r(&format!("<w:rPr>{b}{kept}{bob}</w:rPr>"), "abc");
+        let d = mc_doc(META, &p(&run(r#"<w:b w:val="1"/>"#)));
+        for (d, track) in [(enforced(&d), false), (d, true)] {
+            let (out, outcome) = sound(&d, &[chars(0, 3)], track);
+            assert_eq!(outcome.tracked_revisions_added, 0);
+            assert_eq!(main_xml(&out), main_xml(&d));
+        }
+        // a format that does change is recorded
+        let d = mc_doc(META, &p(&run(r#"<w:b w:val="0"/>"#)));
+        let (out, outcome) = sound(&d, &[chars(0, 3)], true);
+        assert_eq!(outcome.tracked_revisions_added, 1);
+        assert!(body(&out).contains(kept) && body(&out).contains("Kim"));
     }
 }
 

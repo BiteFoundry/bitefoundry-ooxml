@@ -206,12 +206,12 @@ fn recorded<'a>(change: &'a str, tag: &str, part: &str) -> Result<&'a str, DocxE
     Ok(old.map_or("", |c| &change[c.1]))
 }
 
-/// The `<w:rPr>` the `<w:rPrChange>` `change` recorded, with the namespaces `change` declares, or
-/// nothing when it holds no properties.
-pub(crate) fn recorded_rpr(change: &str, part: &str) -> Result<String, DocxError> {
-    let old = recorded(change, "rPr", part)?;
+/// The `<w:rPr>` the `<w:rPrChange>` at `at` in `xml` recorded, with the namespaces that one
+/// declares, or nothing when it holds no properties.
+pub(crate) fn recorded_rpr(xml: &str, at: Range<usize>, part: &str) -> Result<String, DocxError> {
+    let old = recorded(&xml[at.clone()], "rPr", part)?;
     let old = old.repeat(usize::from(!children(old, part)?.is_empty()));
-    Ok(with_ns(&old, change))
+    Ok(with_ns(&old, xml, at))
 }
 
 /// The container `host` with the properties `change` recorded in place of its own. What the
@@ -483,8 +483,8 @@ impl Scan {
             match r.kind {
                 Kind::RunProps | Kind::ParaProps if accept => edits.push((r.full(), String::new())),
                 Kind::RunProps => {
-                    let old = recorded_rpr(change, part)?;
-                    edits.push((r.host.clone(), with_ns(&old, &xml[r.host.clone()])));
+                    let old = recorded_rpr(xml, r.full(), part)?;
+                    edits.push((r.host.clone(), with_ns(&old, xml, r.host.clone())));
                 }
                 Kind::ParaProps => {
                     let (host, old) = (&xml[r.host.clone()], recorded(change, "pPr", part)?);
@@ -515,7 +515,7 @@ impl Scan {
                     // what stays takes along the namespaces the wrapper declares
                     for (_, kid) in children(change, part)? {
                         let (at, kid) = (r.open.start + kid.start, &change[kid]);
-                        let declared = missing_ns(kid, change);
+                        let declared = missing_ns(kid, xml, r.full());
                         edits.extend(declared.map(|(r, new)| (at + r.start..at + r.end, new)));
                     }
                     if !r.close.is_empty() {
@@ -575,8 +575,10 @@ impl Scan {
             let moved = |span: Range<usize>| {
                 let around = kids.iter().map(|k| k.1.clone());
                 let around = around.filter(|k| at + k.start < span.start && span.end < at + k.end);
-                let around = around.map(|k| &ppr[k]).chain([ppr, b_open]);
-                around.fold(xml[span.clone()].to_string(), |out, tag| with_ns(&out, tag))
+                let around = around.map(|k| at + k.start..at + k.end);
+                let around = around.chain(b.ppr.clone()).chain([b.open.clone()]);
+                let own = xml[span.clone()].to_string();
+                around.fold(own, |out, tag| with_ns(&out, xml, tag))
             };
             edits.push((r.full(), marks.map(|m| moved(m.full())).collect()));
             if let (None, Some(sect)) = (&a.sect, &b.sect) {
@@ -589,11 +591,12 @@ impl Scan {
                 None => (b.open.end, String::new()),
             };
             let gone = if keeps { b } else { a };
-            let (from, tag) = (gone.open.start, &xml[gone.open.clone()]);
+            let from = gone.open.start;
             for (_, kid) in children(&xml[from..gone.close.end], part)? {
                 let (start, kid) = (from + kid.start, &xml[from + kid.start..from + kid.end]);
                 // the properties of the next paragraph are gone
-                let declared = missing_ns(kid, tag).filter(|_| !keeps || start >= to);
+                let declared = missing_ns(kid, xml, gone.open.clone());
+                let declared = declared.filter(|_| !keeps || start >= to);
                 edits.extend(declared.map(|(r, new)| (start + r.start..start + r.end, new)));
             }
             if !keeps {
