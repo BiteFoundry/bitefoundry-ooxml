@@ -745,9 +745,19 @@ fn a_computed_precedent_of_a_spanned_cell_reaches_the_span() {
 
 #[test]
 fn a_literal_address_keeps_a_span_from_unrelated_edits() {
-    for f in ["OFFSET(D1,0,0)", r#"INDIRECT("D1")"#, "OFFSET(E2,-1,-1)"] {
+    let name = r#"<definedName name="Price">Sheet1!$H$1</definedName>"#;
+    for f in [
+        "OFFSET(D1,0,0)",
+        r#"INDIRECT("D1")"#,
+        "OFFSET(E2,-1,-1)",
+        "OFFSET(D1 ,0,0)",
+        "OFFSET( E2 , -1 , -1 )",
+        r#"INDIRECT( "D1" )"#,
+        "Price+OFFSET(D1,0,0)",
+        "OFFSET(D1,0,0)+Price",
+    ] {
         let b1 = format!("=SUM(Sheet1:Sheet3!A1)+{f}|10");
-        let bytes = on_three(&[
+        let first = [
             ("A1", "1"),
             ("B1", &b1),
             ("C1", "=B1+1|11"),
@@ -755,7 +765,13 @@ fn a_literal_address_keeps_a_span_from_unrelated_edits() {
             ("E2", "5"),
             ("F1", "5"),
             ("G1", "=SUM(Sheet1:Sheet3!F1)|5"),
-        ]);
+        ];
+        let sheet = |cells| Sheet {
+            cells,
+            ..Sheet::default()
+        };
+        let sheets = [sheet(&first), sheet(&[("A1", "2")]), sheet(&[("A1", "3")])];
+        let bytes = book(&sheets, name);
         for (sheet, a1, values) in [
             (1, "J1", "10 11 5"),
             (1, "E2", "10 11 5"),
@@ -788,6 +804,83 @@ fn a_literal_address_keeps_a_span_from_unrelated_edits() {
     for defer in modes() {
         for wb in applied(&bytes, std::slice::from_ref(&rename), defer) {
             assert_eq!(all_shown(&wb, "B1 C1"), " ");
+        }
+    }
+}
+
+#[test]
+fn a_literal_address_follows_the_title_of_its_sheet() {
+    let rename = |sheet_id, name: &str| {
+        XlsxEdit::Sheet(SheetEdit::Rename {
+            sheet_id,
+            new_name: name.into(),
+        })
+    };
+    let bytes = |f: &str| {
+        let b2 = format!("=SUM(Sheet1:Sheet3!A2)+IFERROR({f},0)|6");
+        let first = [
+            ("C1", "'c"),
+            ("A2", "1"),
+            ("B2", b2.as_str()),
+            ("C2", "=B2+1|7"),
+            ("E2", "'Gone!A2"),
+        ];
+        let sheet = |cells, tail| Sheet {
+            cells,
+            tail,
+            ..Sheet::default()
+        };
+        let others = [[("A2", "2")], [("A2", "3")], [("A2", "9")], [("A2", "8")]];
+        let mut sheets = vec![sheet(&first, r#"<autoFilter ref="A1:C2"/>"#)];
+        sheets.extend(others.iter().map(|c| sheet(c, "")));
+        let name = r#"<definedName name="Far">INDIRECT("'O''Brien'!A2")</definedName>"#;
+        book(&sheets, name)
+    };
+    let brien = || vec![rename(4, "O'Brien")];
+    let swap = || vec![rename(4, "Tmp"), rename(5, "Sheet4"), rename(4, "Sheet5")];
+    let own = r#"INDIRECT("A3")"#;
+    let quoted = r#"INDIRECT("'O''Brien'!A2")"#;
+    for (f, edits, kept) in [
+        (quoted, brien(), false),
+        (r#"indirect( "'o''brien'!R2C1", FALSE )"#, brien(), false),
+        ("Far", brien(), false),
+        (r#"INDIRECT("Sheet4!A2")"#, swap(), false),
+        (r#"INDIRECT("sheet5!$A$2:$A$3")"#, swap(), false),
+        (r#"INDIRECT("Sheet4!A2")"#, brien(), false),
+        // only evaluation shows the sheet
+        ("INDIRECT(E2)", brien(), false),
+        (r#"INDIRECT("O'Bri"&"en!A2")"#, brien(), false),
+        // a title is never looked for inside other text
+        (own, vec![rename(4, "A")], true),
+        (quoted, vec![rename(4, "A")], true),
+        (quoted, vec![rename(4, "Brien")], true),
+        (r#"INDIRECT("Sheet40!A2")"#, brien(), true),
+        (r#"INDIRECT("Sheet4!A2")"#, vec![rename(5, "Last")], true),
+        (r#"INDIRECT("Sheet4!A2")"#, vec![rename(4, "SHEET4")], true),
+    ] {
+        let bytes = bytes(f);
+        if f == quoted {
+            for wb in everywhere(&bytes, 1, "J9", EditValue::Number(9.)) {
+                assert_eq!(all_shown(&wb, "B2 C2"), "6 7");
+            }
+        }
+        for defer in modes() {
+            for wb in applied(&bytes, &edits, defer) {
+                let values = if kept { "6 7" } else { " " };
+                assert_eq!(all_shown(&wb, "B2 C2"), values, "{f} {edits:?}");
+                assert!(kept || wb.full_calc_on_load(), "{f} {edits:?}");
+            }
+            let mut edits = edits.clone();
+            edits.push(filter(1, 2, "7"));
+            if kept {
+                for wb in applied(&bytes, &edits, defer) {
+                    assert!(hidden(&wb, 1).is_empty(), "{f} {edits:?}");
+                }
+            } else {
+                let (edit, _, why) = refused(&bytes, &edits, defer);
+                assert_eq!(edit, edits.len() - 1, "{f}");
+                assert!(why.contains("the sort or filter reads"), "{f}: {why}");
+            }
         }
     }
 }

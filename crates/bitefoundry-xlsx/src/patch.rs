@@ -1363,7 +1363,15 @@ impl XlsxWorkbook {
                             dst_sheet_id,
                             ..
                         } => vec![*src_sheet_id, *dst_sheet_id],
-                        ShiftCells { sheet_id, .. } => vec![*sheet_id],
+                        ShiftCells { sheet_id, .. }
+                        | Rows(
+                            AxisEdit::Insert { sheet_id, .. }
+                            | AxisEdit::Delete { sheet_id, .. }
+                            | AxisEdit::Resize { sheet_id, .. }
+                            | AxisEdit::SetHidden { sheet_id, .. }
+                            | AxisEdit::SetOutline { sheet_id, .. }
+                            | AxisEdit::SetCollapsed { sheet_id, .. },
+                        ) => vec![*sheet_id],
                         _ => target(e).map(|t| t.0).into_iter().collect(),
                     });
                     for id in ids {
