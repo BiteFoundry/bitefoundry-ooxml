@@ -616,6 +616,139 @@ fn bookmarks_say_where_in_their_paragraph_they_start() {
     assert_eq!(p.text.chars().count(), 12);
 }
 
+fn mark(name: &str) -> String {
+    format!(r#"<w:bookmarkStart w:id="{name}" w:name="{name}"/><w:bookmarkEnd w:id="{name}"/>"#)
+}
+
+fn starts(doc: &DocxDocument) -> Vec<(Option<&str>, Option<usize>, usize)> {
+    let marks = doc.bookmarks().iter();
+    marks
+        .map(|b| (b.start_path.as_deref(), b.start_char, b.page_breaks_before))
+        .collect()
+}
+
+const BEGIN: &str = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#;
+const PAGE_BREAK: &str = r#"<w:r><w:br w:type="page"/></w:r>"#;
+const SEE: &str = "<w:r><w:t>see</w:t></w:r>";
+
+#[test]
+fn deleted_field_marks_leave_the_visible_fields_alone() {
+    let instr = "<w:r><w:instrText>REF x</w:instrText></w:r>";
+    let shown = format!("{SEE}{PAGE_BREAK}");
+    for hidden in ["del", "moveFrom"] {
+        // a replaced begin, and a replaced end inside a field
+        let begin = format!("<w:{hidden}>{BEGIN}</w:{hidden}><w:ins>{BEGIN}</w:ins>{instr}{SEP}");
+        let end = format!("<w:{hidden}>{instr}{SEP}{END}</w:{hidden}><w:ins>{END}</w:ins>");
+        let doc = fixture(
+            &format!(
+                "<w:p>{begin}{shown}{end}{}</w:p><w:p>{shown}{}</w:p>",
+                mark("a"),
+                mark("b")
+            ),
+            &[],
+        );
+        assert_eq!(
+            starts(&doc),
+            [(Some(P), Some(3), 1), (Some("/body/p[2]"), Some(3), 1)]
+        );
+        let fields = doc.fields();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].raw_instr, "REF x");
+        assert_eq!(fields[0].cached_result, "see");
+    }
+}
+
+#[test]
+fn alternate_content_branches_keep_their_fields_apart() {
+    let both = |inner: &str| {
+        format!(
+            r#"<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="wps">{inner}</mc:Choice><mc:Fallback>{inner}</mc:Fallback></mc:AlternateContent>"#
+        )
+    };
+    let opening = format!("{BEGIN}<w:r><w:instrText>TOC</w:instrText></w:r>{SEP}");
+    let page = complex("PAGE", SEE);
+    let toc = format!("{opening}{SEE}{END}");
+    let boxed =
+        format!("<w:r><w:pict><w:txbxContent><w:p>{page}</w:p></w:txbxContent></w:pict></w:r>");
+    let in_toc = |body: String| -> Vec<String> {
+        let doc = fixture(&body, &[]);
+        let fields = doc.fields().iter();
+        fields
+            .map(|f| format!("{} {}", f.raw_instr, f.in_toc))
+            .collect()
+    };
+    // the opening alone in each branch, its end after them
+    assert_eq!(
+        in_toc(format!(
+            "<w:p>{}{SEE}{END}</w:p><w:p>{page}</w:p>",
+            both(&opening)
+        )),
+        ["PAGE false"]
+    );
+    // a whole TOC in each branch, and fields in text boxes, are still found
+    assert_eq!(
+        in_toc(format!("<w:p>{}{}{page}</w:p>", both(&toc), both(&boxed))),
+        [
+            "TOC false",
+            "TOC false",
+            "PAGE false",
+            "PAGE false",
+            "PAGE false"
+        ]
+    );
+}
+
+#[test]
+fn block_level_alternate_content_has_no_bookmark_position() {
+    let inner = format!("<w:p>{SEE}{PAGE_BREAK}{}</w:p>", mark("in"));
+    let doc = fixture(
+        &format!(
+            r#"<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="wps">{inner}</mc:Choice></mc:AlternateContent><w:p>{SEE}{}</w:p>"#,
+            mark("after")
+        ),
+        &[],
+    );
+    assert_eq!(starts(&doc), [(None, None, 0), (Some(P), Some(3), 0)]);
+    assert_eq!(doc.bookmarks()[0].end_path, None);
+}
+
+#[test]
+fn line_ends_count_once() {
+    for text in [
+        "a\r\nb",
+        "a\rb",
+        "a\nb",
+        "<![CDATA[a\r\nb]]>",
+        "<![CDATA[a\rb]]>",
+    ] {
+        let doc = fixture(
+            &format!("<w:p><w:r><w:t>{text}</w:t></w:r>{}</w:p>", mark("a")),
+            &[],
+        );
+        assert_eq!(starts(&doc), [(Some(P), Some(3), 0)], "{text:?}");
+    }
+    // a character reference is no line end
+    let body = format!("<w:p><w:r><w:t>a&#13;\nb</w:t></w:r>{}</w:p>", mark("a"));
+    assert_eq!(starts(&fixture(&body, &[])), [(Some(P), Some(4), 0)]);
+}
+
+#[test]
+fn attributes_of_other_namespaces_are_not_the_word_ones() {
+    let x = r#"xmlns:x="urn:x""#;
+    let doc = fixture(
+        &format!(
+            r#"<w:p><w:r><w:br {x} x:type="other" w:type="page"/><w:br {x} x:type="page"/></w:r>{}<w:fldSimple {x} x:instr="other" w:instr="TOC">{}</w:fldSimple></w:p>"#,
+            mark("a"),
+            complex("PAGE", SEE)
+        ),
+        &[],
+    );
+    assert_eq!(starts(&doc), [(Some(P), Some(1), 1)]);
+    let fields = doc.fields().iter();
+    let got: Vec<_> = fields.map(|f| (f.raw_instr.as_str(), f.in_toc)).collect();
+    assert_eq!(got, [("TOC", false), ("PAGE", true)]);
+}
+
 #[cfg(feature = "serde")]
 #[test]
 fn tagged_edits_roundtrip_through_document_bookmarks_and_fields() {
