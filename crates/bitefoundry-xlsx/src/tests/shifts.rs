@@ -973,3 +973,98 @@ fn a_filter_that_is_shifted_away_shows_its_rows() {
         assert_eq!(all_shown(&wb, "A3 E1"), format!("6 {total}"));
     }
 }
+
+#[test]
+fn a_filter_shifted_away_after_other_edits_shows_its_rows() {
+    use ShiftDirection::*;
+    let cells = [
+        ("A1", "'a"),
+        ("A2", "1"),
+        ("A3", "2"),
+        ("A6", "33"),
+        ("E9", "1"),
+    ];
+    let tail = r#"<autoFilter ref="A1:A3"><filterColumn colId="0"><filters><filter val="1"/></filters></filterColumn></autoFilter>"#;
+    let filtered = Sheet {
+        hidden: &[3],
+        ..sheet(&cells, tail)
+    };
+    let bytes = book(&[filtered, sheet(&[("A1", "1"), ("A2", "2")], "")], "");
+    let on = |sheet_id, address: &str, direction| XlsxEdit::ShiftCells {
+        sheet_id,
+        address: area(address),
+        direction,
+    };
+    let hide = |hidden| {
+        XlsxEdit::Rows(AxisEdit::SetHidden {
+            sheet_id: 1,
+            start: 3,
+            end: 3,
+            hidden,
+        })
+    };
+    let resize = XlsxEdit::Rows(AxisEdit::Resize {
+        sheet_id: 1,
+        start: 3,
+        end: 3,
+        size: 20.,
+    });
+    let raw = XlsxEdit::RawSet(bitefoundry_opc::RawSet::new(
+        "xl/worksheets/sheet2.xml",
+        "/worksheet/sheetData/row[1]",
+        bitefoundry_opc::RawAction::Remove,
+    ));
+    let copy = XlsxEdit::Sheet(SheetEdit::Duplicate {
+        source_sheet_id: 1,
+        new_name: "Copy".into(),
+        sheet_id: Some(9),
+    });
+    let gone = XlsxEdit::Sheet(SheetEdit::Delete { sheet_id: 2 });
+    let input = XlsxEdit::MoveRange {
+        src_sheet_id: 1,
+        src_range: area("E9"),
+        dst_sheet_id: 1,
+        dst_origin: at("A3"),
+    };
+    let up = || shift("A1:A3", Up);
+    let one = || num("A3", 1.);
+    // the edits, the sheet to look at, its hidden rows and where the last value went
+    let cases = [
+        (vec![one(), shift("D1", Down), up()], "Sheet1", vec![], "A3"),
+        (vec![one(), on(2, "A1", Down), up()], "Sheet1", vec![], "A3"),
+        (vec![input, shift("D1", Down), up()], "Sheet1", vec![], "A3"),
+        (
+            vec![one(), rows(2, 1, 1, false), up()],
+            "Sheet1",
+            vec![],
+            "A3",
+        ),
+        (vec![one(), resize, up()], "Sheet1", vec![], "A3"),
+        (vec![one(), raw, up()], "Sheet1", vec![], "A3"),
+        (vec![one(), gone, up()], "Sheet1", vec![], "A3"),
+        (
+            vec![one(), rows(1, 1, 2, true), shift("A3:A5", Up)],
+            "Sheet1",
+            vec![],
+            "A5",
+        ),
+        (vec![one(), copy, on(9, "A1:A3", Up)], "Copy", vec![], "A3"),
+        // a row hidden by hand stays hidden
+        (vec![one(), hide(true), up()], "Sheet1", vec![3], "A3"),
+        (
+            vec![one(), hide(false), hide(true), up()],
+            "Sheet1",
+            vec![3],
+            "A3",
+        ),
+    ];
+    for (edits, name, rows, a1) in cases {
+        for defer in modes() {
+            let wb = open(&save(&bytes, &edits, defer));
+            let view = wb.view_meta();
+            let tab = view.sheets.iter().find(|s| s.name == name).unwrap();
+            assert!(tab.hidden_rows.iter().eq(&rows), "{edits:?}");
+            assert_eq!(shown(&wb, &format!("{name}!{a1}")), "33");
+        }
+    }
+}

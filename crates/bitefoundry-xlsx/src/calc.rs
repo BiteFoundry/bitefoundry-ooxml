@@ -1714,7 +1714,7 @@ pub(crate) fn evaluate_working(
         }
         return Ok((diff, Some(session)));
     }
-    let normalize = written_formulas(original, wb, w, edits);
+    let normalize = written_formulas(wb, w);
     session.written.retain(|k, _| !normalize.contains(k));
     let graph = has_spans(wb).then(|| Graph::new(wb));
     let held = session.evaluate_held(graph.as_ref(), Some(original), w, &normalize)?;
@@ -1722,29 +1722,13 @@ pub(crate) fn evaluate_working(
     Ok((diff, Some(session)))
 }
 
-/// The formulas `edits` wrote, where they are in the staged workbook `wb`.
-pub(crate) fn written_formulas(
-    original: &XlsxWorkbook,
-    wb: &XlsxWorkbook,
-    w: &WorkingParts,
-    edits: &[XlsxEdit],
-) -> BTreeSet<Key> {
-    let mut normalize = BTreeSet::new();
-    if edits.iter().any(writes_formula) {
-        for s in &wb.info.sheets {
-            let new = !original.parsed.contains_key(&s.part_path);
-            for c in &wb.parsed[&s.part_path].cells {
-                if c.calc_formula().is_some()
-                    && c.v.is_none()
-                    // Staging also empties results it did not write, whose formulas stay.
-                    && (new || w.keys.written.contains(&(s.sheet_id, c.coord)))
-                {
-                    normalize.insert((s.sheet_id, c.coord));
-                }
-            }
-        }
-    }
-    normalize
+/// The formulas that `Set` edits wrote and nothing evaluated yet, in the staged workbook `wb`.
+pub(crate) fn written_formulas(wb: &XlsxWorkbook, w: &WorkingParts) -> BTreeSet<Key> {
+    let fresh = |k: &&Key| {
+        let cell = wb_sheet(wb, k.0).and_then(|s| wb.parsed[&s.part_path].cell(k.1));
+        cell.is_some_and(|c| c.calc_formula().is_some() && crate::deps::uncached(c))
+    };
+    w.keys.written.iter().filter(fresh).copied().collect()
 }
 
 fn wb_sheet(wb: &XlsxWorkbook, id: u32) -> Option<&crate::types::SheetInfo> {

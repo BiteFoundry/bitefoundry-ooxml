@@ -656,3 +656,186 @@ fn text_in_a_formula_is_never_taken_for_a_kept_reference() {
         }
     }
 }
+
+/// Rows 1 and 2 with a header, `B2` over three sheets and `C2` that reads it through `f`.
+fn keyed(f: &str) -> Vec<u8> {
+    let c2 = format!("={f}|7");
+    let first = Sheet {
+        cells: &[
+            ("A1", "'a"),
+            ("B1", "'b"),
+            ("C1", "'c"),
+            ("A2", "1"),
+            ("B2", "=SUM(Sheet1:Sheet3!A2)|6"),
+            ("C2", &c2),
+            ("E2", "'B2"),
+        ],
+        tail: r#"<autoFilter ref="A1:C2"/>"#,
+        ..Sheet::default()
+    };
+    let sheet = |cells| Sheet {
+        cells,
+        ..Sheet::default()
+    };
+    let others = [[("A2", "2")], [("A2", "3")]];
+    book(&[first, sheet(&others[0]), sheet(&others[1])], "")
+}
+
+#[test]
+fn a_key_that_finds_a_stale_span_by_address_is_refused() {
+    let literal = [
+        r#"INDIRECT("B2")+1"#,
+        r#"indirect("Sheet1!$B$2", TRUE)+1"#,
+        "OFFSET(A2,0,1)+1",
+        "OFFSET(OFFSET(A2,0,2),,-1)+1",
+        "SUM(OFFSET(A1,1,0,1,2))",
+    ];
+    let stale = set_on(2, "A2", EditValue::Number(9.));
+    for f in literal
+        .iter()
+        .chain(&["INDIRECT(E2)+1", "OFFSET(A2,0,A2)+1"])
+    {
+        let bytes = keyed(f);
+        for defer in modes() {
+            for key in [filter(1, 2, "7"), sort_on(1, "A1:C2", 2, false, true)] {
+                let (edit, _, why) = refused(&bytes, &[stale.clone(), key], defer);
+                assert_eq!(edit, 1, "{f}");
+                assert!(why.contains("the sort or filter reads"), "{f}: {why}");
+            }
+        }
+    }
+    for f in literal {
+        for defer in modes() {
+            // the result of a cell nothing here reads is not needed
+            let edits = [set_on(2, "J9", EditValue::Number(9.)), filter(1, 2, "7")];
+            for wb in applied(&keyed(f), &edits, defer) {
+                assert_eq!((hidden(&wb, 1), shown(&wb, "C2")), (vec![], "7".into()));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_computed_precedent_of_a_spanned_cell_reaches_the_span() {
+    let first = [
+        ("A2", "1"),
+        ("B2", "=SUM(Sheet1:Sheet3!A2)|6"),
+        ("C2", "=B2+1|7"),
+    ];
+    for f in [r#"INDIRECT("D2")"#, "OFFSET(A2,0,3)", "INDIRECT(E2)"] {
+        let a2 = format!("={f}|2");
+        let second = [("A2", a2.as_str()), ("D2", "2"), ("E2", "'D2")];
+        let sheet = |cells| Sheet {
+            cells,
+            ..Sheet::default()
+        };
+        let bytes = book(&[sheet(&first), sheet(&second), sheet(&[("A2", "3")])], "");
+        for wb in everywhere(&bytes, 2, "D2", EditValue::Number(9.)) {
+            assert_eq!(all_shown(&wb, "B2 C2"), " ", "{f}");
+            assert_ne!(shown(&wb, "Sheet2!A2"), "2");
+            assert!(wb.full_calc_on_load());
+        }
+        if f != "INDIRECT(E2)" {
+            for wb in everywhere(&bytes, 2, "J1", EditValue::Number(9.)) {
+                assert_eq!(all_shown(&wb, "B2 C2 Sheet2!A2"), "6 7 2", "{f}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_literal_address_keeps_a_span_from_unrelated_edits() {
+    for f in ["OFFSET(D1,0,0)", r#"INDIRECT("D1")"#, "OFFSET(E2,-1,-1)"] {
+        let b1 = format!("=SUM(Sheet1:Sheet3!A1)+{f}|10");
+        let bytes = on_three(&[
+            ("A1", "1"),
+            ("B1", &b1),
+            ("C1", "=B1+1|11"),
+            ("D1", "4"),
+            ("E2", "5"),
+            ("F1", "5"),
+            ("G1", "=SUM(Sheet1:Sheet3!F1)|5"),
+        ]);
+        for (sheet, a1, values) in [
+            (1, "J1", "10 11 5"),
+            (1, "E2", "10 11 5"),
+            (2, "F1", "10 11 "),
+            (1, "D1", "  5"),
+            (3, "A1", "  5"),
+        ] {
+            for wb in everywhere(&bytes, sheet, a1, EditValue::Number(9.)) {
+                assert_eq!(all_shown(&wb, "B1 C1 G1"), values, "{f} {a1}");
+            }
+        }
+    }
+    // what lies between the ends is read as well, and a new title can give an address its sheet
+    for f in ["SUM(D1:OFFSET(D1,2,0))", "SUM(OFFSET(C2#,-1,1))", "Step"] {
+        // in B1 the name starts from B1
+        let name = r#"<definedName name="Step">OFFSET(Sheet1!A1,1,2)</definedName>"#;
+        let bytes = spanned_with(&format!("=SUM(Sheet1:Sheet3!A1)+{f}|10"), name);
+        for wb in everywhere(&bytes, 1, "D2", EditValue::Number(9.)) {
+            assert_eq!(shown(&wb, "B1"), "", "{f}");
+        }
+    }
+    let bytes = spanned_with(
+        r#"=SUM(Sheet1:Sheet3!A1)+IFERROR(INDIRECT("New!A1"),0)|6"#,
+        "",
+    );
+    let rename = XlsxEdit::Sheet(SheetEdit::Rename {
+        sheet_id: 4,
+        new_name: "New".into(),
+    });
+    for defer in modes() {
+        for wb in applied(&bytes, std::slice::from_ref(&rename), defer) {
+            assert_eq!(all_shown(&wb, "B1 C1"), " ");
+        }
+    }
+}
+
+#[test]
+fn a_deferred_batch_rewrites_only_the_formulas_it_was_given() {
+    let kept = [("B1", "=SEQUENCE(2)"), ("D1", r#"=T("OK")|~OK"#)];
+    let cells = [("A1", "1"), ("A2", "2"), kept[0], kept[1]];
+    let bytes = book(
+        &[Sheet {
+            cells: &cells,
+            ..Sheet::default()
+        }],
+        "",
+    );
+    let sort = || sort_on(1, "A1:D2", 0, false, false);
+    let to = |src: &str, dst: &str| XlsxEdit::MoveRange {
+        src_sheet_id: 1,
+        src_range: area(src),
+        dst_sheet_id: 1,
+        dst_origin: at(dst),
+    };
+    let copy = XlsxEdit::Sheet(SheetEdit::Duplicate {
+        source_sheet_id: 1,
+        new_name: "Copy".into(),
+        sheet_id: None,
+    });
+    let typed = || fx("J1", "SEQUENCE(3)");
+    for (edits, sheets, a1) in [
+        (vec![sort(), typed()], 1, "J1"),
+        (vec![typed(), to("J1:J2", "K3"), sort(), copy], 2, "K3"),
+    ] {
+        for wb in applied(&bytes, &edits, true) {
+            let out = wb.to_zip_bytes().unwrap();
+            for n in 1..=sheets {
+                let xml = part(&out, &format!("xl/worksheets/sheet{n}.xml"));
+                // a new sheet waits for its results
+                for (a1, content) in &kept[..3 - n] {
+                    assert!(xml.contains(&cell_xml(a1, content)), "{n}: {xml}");
+                }
+                let name = ["Sheet1", "Copy"][n - 1];
+                let stored = if CALC {
+                    "_xlfn.SEQUENCE(3)"
+                } else {
+                    "SEQUENCE(3)"
+                };
+                assert_eq!(formula(&wb, &format!("{name}!{a1}")), stored);
+            }
+        }
+    }
+}
