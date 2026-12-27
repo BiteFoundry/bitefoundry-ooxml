@@ -667,10 +667,11 @@ impl XlsxWorkbook {
         };
         self.write_plan(w, plan, diff, opts, false, false, Some(&spill_ranges(diff)))?;
         if !plan_staged {
+            let traced = w.trace.is_some();
             for (i, e) in edits.iter().enumerate() {
                 w.edit = i + 1;
                 clear_links(w, self, e, opts.force_unprotect)
-                    .map_err(|err| self.cell_edit_error(true, i, e, err))?;
+                    .map_err(|err| self.cell_edit_error(traced, i, e, err))?;
             }
         }
         targets.validate(w, self, self).map(drop)
@@ -711,9 +712,10 @@ impl XlsxWorkbook {
             .iter()
             .any(|e| !matches!(e, XlsxEdit::Set { .. } | XlsxEdit::Clear { .. }));
         if !sequential {
+            let traced = w.trace.is_some();
             for (i, e) in edits.iter().enumerate() {
                 clear_links(w, self, e, opts.force_unprotect)
-                    .map_err(|err| self.cell_edit_error(inverse, i, e, err))?;
+                    .map_err(|err| self.cell_edit_error(traced, i, e, err))?;
                 if !w.parts.is_empty() {
                     break;
                 }

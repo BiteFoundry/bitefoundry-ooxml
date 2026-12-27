@@ -892,25 +892,28 @@ fn plain(wb: &XlsxWorkbook, s: &SheetInfo, f: &str) -> bool {
         || ["TRUE", "FALSE"].iter().any(|b| same(f, b))
         || target(wb, s, f).is_ok()
 }
-/// One engine pass over `fs`, each `Err` where IronCalc cannot compute it.
+/// One engine pass over `fs`, each `Err` where IronCalc cannot compute it. One it does not
+/// even accept fails the pass, with its index in `rejected`.
 fn engine(
     wb: &XlsxWorkbook,
     w: &WorkingParts,
     s: &SheetInfo,
     overrides: &[Override],
     fs: Vec<String>,
+    rejected: &mut Option<usize>,
 ) -> Result<Vec<(String, Result<Vec<CellValue>>)>> {
     if fs.is_empty() {
         return Ok(vec![]);
     }
     #[cfg(feature = "calc")]
     {
-        let values = crate::calc::eval_formula_values_working(wb, w, s.sheet_id, overrides, &fs)?;
+        let id = s.sheet_id;
+        let values = crate::calc::eval_formula_values_working(wb, w, id, overrides, &fs, rejected)?;
         Ok(fs.into_iter().zip(values).collect())
     }
     #[cfg(not(feature = "calc"))]
     {
-        let _ = (wb, w, s, overrides);
+        let _ = (wb, w, s, overrides, rejected);
         Err(XlsxError::CalcUnavailable)
     }
 }
@@ -921,7 +924,7 @@ fn engine_values(
     overrides: &[Override],
     fs: Vec<String>,
 ) -> Result<Values> {
-    (engine(wb, w, s, overrides, fs)?.into_iter())
+    (engine(wb, w, s, overrides, fs, &mut None)?.into_iter())
         .map(|(f, v)| Ok((f, v?)))
         .collect()
 }
@@ -1209,7 +1212,16 @@ fn validate_sheet(
         needed.entry(f).or_insert(r);
     }
     let mut computed = Values::new();
-    for (f, v) in engine(wb, w, s, overrides, needed.keys().cloned().collect())? {
+    let mut rejected = None;
+    let fs_needed = needed.keys().cloned().collect();
+    let values =
+        engine(wb, w, s, overrides, fs_needed, &mut rejected).map_err(|e| {
+            match rejected.and_then(|i| needed.values().nth(i)) {
+                Some(r) => blame(r, e),
+                None => e.into(),
+            }
+        })?;
+    for (f, v) in values {
         let v = v.map_err(|e| blame(needed[&f], e))?;
         computed.insert(f, v);
     }
@@ -1547,7 +1559,7 @@ pub fn evaluate_conditional_formats(
         .filter(|t| cfg!(feature = "calc") && t.kind == CfValueType::Formula)
         .filter_map(|t| Some(raw(t.value.as_deref()?).to_owned()))
         .collect();
-    let cfvo: Values = (engine(wb, &w, s, &[], cfvo.into_iter().collect())?.into_iter())
+    let cfvo: Values = (engine(wb, &w, s, &[], cfvo.into_iter().collect(), &mut None)?.into_iter())
         .filter_map(|(f, v)| Some((f, v.ok()?)))
         .collect();
     let matches: BTreeSet<_> = predicates(wb, &w, sheet_id, &[], &fs, &mut None)?

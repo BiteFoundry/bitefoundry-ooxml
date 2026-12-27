@@ -108,6 +108,43 @@ fn protected_links_name_the_clear_that_hits_them() {
 }
 
 #[test]
+fn untraced_protected_links_keep_the_plain_error() {
+    let rows = r#"<row r="1"><c r="A1" s="1"/><c r="B1" s="1"/></row>"#;
+    let after = r#"<sheetProtection sheet="1" formatCells="0"/><hyperlinks><hyperlink ref="B1" location="Sheet1!A1"/></hyperlinks>"#;
+    let opts = EditOptions::default();
+    let diff = CalcDiff::default();
+    // Callers prefix their own edit number, so an index here would show twice.
+    for (edits, at) in [
+        (vec![clear("B1")], 1),
+        (vec![clear("B1"), num("A1", 1.)], 1),
+        (vec![num("A1", 1.), clear("B1")], 2),
+    ] {
+        let mut trace = EditTrace::default();
+        for (plain, traced) in [
+            (
+                (book(rows, after).apply_in_memory(&edits, &diff, opts)).map(drop),
+                (book(rows, after).apply_in_memory_traced(&edits, &diff, opts, &mut trace))
+                    .map(drop),
+            ),
+            (
+                (book(rows, after).apply_in_memory_deferred(&edits, opts)).map(drop),
+                deferred(&mut book(rows, after), &edits).0,
+            ),
+        ] {
+            let plain = plain.unwrap_err();
+            assert!(matches!(plain, XlsxError::ProtectedSheet { .. }), "{plain}");
+            match traced.unwrap_err() {
+                XlsxError::BatchError { index, message, .. } => {
+                    assert_eq!(index, at);
+                    assert_eq!(message, plain.to_string());
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
 fn sort_reports_the_sorted_range_and_moved_rows() {
     let rows = r#"<row r="1"><c r="A1"><v>9</v></c></row><row r="2"><c r="A2"><v>3</v></c></row><row r="3"><c r="A3"><v>2</v></c></row><row r="4"><c r="A4"><v>1</v></c></row>"#;
     let sort = XlsxEdit::Sort(SortEdit {
@@ -333,6 +370,86 @@ mod calc {
         // Without a trace an error value rejects the input as before.
         let plain = wb(custom, &f("1/B2>0")).apply_edits_bytes(&input, EditOptions::default());
         assert!(matches!(plain, Err(XlsxError::ValidationFailed { .. })));
+    }
+
+    #[test]
+    fn untraced_sessions_keep_the_plain_link_error() {
+        let rows = r#"<row r="1"><c r="B1" s="1"/></row>"#;
+        let rules = dvs(&[dv("D1", r#"type="whole""#, "<formula1>1</formula1>")]);
+        let after = format!(
+            r#"<sheetProtection sheet="1" formatCells="0"/>{rules}<hyperlinks><hyperlink ref="B1" location="Sheet1!A1"/></hyperlinks>"#
+        );
+        let mut wb = book(rows, &after);
+        let edits = [clear("B1")];
+        let plain = CalcSession::open(&wb)
+            .unwrap()
+            .apply_edits_and_evaluate(&wb, &edits);
+        assert!(
+            matches!(plain, Err(XlsxError::ProtectedSheet { .. })),
+            "{plain:?}"
+        );
+        assert_eq!(index(immediate(&mut wb, &edits).0), 1);
+    }
+
+    #[test]
+    fn rules_the_engine_does_not_accept_are_keyed() {
+        let whole = r#"type="whole" operator="greaterThan""#;
+        let between = r#"type="whole" operator="between""#;
+        let one = "<formula1>1</formula1>";
+        let empty = "<formula1></formula1>";
+        // dv:1 also needs the engine and is fine, so the key is not just the first rule.
+        for (attrs, body) in [
+            (whole, empty.to_owned()),
+            (between, format!("{one}<formula2></formula2>")),
+            (r#"type="list""#, empty.to_owned()),
+            (r#"type="custom""#, empty.to_owned()),
+        ] {
+            let rules = dvs(&[
+                dv("C3", whole, "<formula1>SUM(0,0)</formula1>"),
+                dv("C3", attrs, &body),
+            ]);
+            for run in [immediate, deferred] {
+                let (out, trace) = run(&mut book("", &rules), &[num("C3", 1.)]);
+                let err = out.unwrap_err();
+                assert_eq!(trace.failure, rule("dv:2"), "{attrs} {body}: {err}");
+                assert!(!matches!(err, XlsxError::ValidationFailed { .. }));
+            }
+        }
+
+        let upsert = XlsxEdit::Validation(ValidationEdit::Upsert {
+            sheet_id: 1,
+            rule: DataValidationRule {
+                id: String::new(),
+                ranges: vec![r("C3")],
+                kind: ValidationKind::Whole,
+                operator: Some(ValidationOp::GreaterThan),
+                formula1: Some(String::new()),
+                formula2: None,
+                allow_blank: false,
+                show_dropdown: true,
+                show_input_message: false,
+                prompt_title: None,
+                prompt: None,
+                show_error_message: true,
+                error_title: None,
+                error: None,
+                error_style: ValidationAlert::Stop,
+            },
+        });
+        let ext = r#"<extLst><ext uri="{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:dataValidations count="1" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:dataValidation type="whole" operator="greaterThan"><x14:formula1><xm:f></xm:f></x14:formula1><xm:sqref>C3</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst>"#;
+        for run in [immediate, deferred] {
+            let edits = [upsert.clone(), num("C3", 1.)];
+            let (out, trace) = run(&mut book("", ""), &edits);
+            let err = out.unwrap_err();
+            assert_eq!(trace.failure, rule("dv:1"), "{err}");
+            assert!(
+                err.to_string().contains("invalid validation formula"),
+                "{err}"
+            );
+            let (out, trace) = run(&mut book("", ext), &[num("C3", 1.)]);
+            let err = out.unwrap_err();
+            assert_eq!(trace.failure, rule("dvx:1"), "{err}");
+        }
     }
 
     #[test]

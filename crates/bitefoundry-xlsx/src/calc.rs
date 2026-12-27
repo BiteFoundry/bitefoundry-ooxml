@@ -661,13 +661,15 @@ pub(crate) fn eval_boolean_formulas_working(
 
 /// Values of each formula entered past the sheet's used columns of the uncommitted parts in
 /// `w`, with `overrides`: one for a scalar, row-major for a spill. A formula IronCalc cannot
-/// really compute is `UncomputableFormula`.
+/// really compute is `UncomputableFormula`. `rejected` is the index of the formula an error
+/// for the whole pass comes from, if it is one the engine does not accept.
 pub(crate) fn eval_formula_values_working(
     wb: &XlsxWorkbook,
     w: &WorkingParts,
     sheet_id: u32,
     overrides: &[(u32, CellCoord, EditValue)],
     formulas: &[String],
+    rejected: &mut Option<usize>,
 ) -> Result<Vec<Result<Vec<CellValue>, XlsxError>>, XlsxError> {
     if wb.info.date1904 {
         return Err(XlsxError::Date1904RecalcUnsupported);
@@ -684,11 +686,14 @@ pub(crate) fn eval_formula_values_working(
         .map(|i| CellCoord::new(i + 1, first + i))
         .collect::<Option<Vec<_>>>()
         .ok_or(XlsxError::CalcUnavailable)?;
-    for (&at, f) in anchors.iter().zip(formulas) {
+    for (i, (&at, f)) in anchors.iter().zip(formulas).enumerate() {
         let (row, col) = position(at);
         (session.model)
             .update_cell_with_formula(index, row, col, with_equals(f))
-            .map_err(engine_error)?;
+            .map_err(|e| {
+                *rejected = Some(i);
+                engine_error(e)
+            })?;
     }
     session.model.evaluate();
     let ws = &session.model.workbook.worksheets[index as usize];
