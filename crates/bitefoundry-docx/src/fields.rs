@@ -4,13 +4,14 @@
 //! page-number formats. The scan here also carries the byte spans mail merge and the TOC updater
 //! patch.
 
-use crate::reader::{attr, decode_ref, is_opaque, next, xml_reader, Mark, Ns, Tracker, WML_NS};
+use crate::reader::{decode_ref, is_opaque, next, xml_reader, Mark, Ns, Tracker, WML_NS};
 use crate::types::{DocxError, HeaderFooterKind, SectionSetup};
 use crate::{comments, edit, BookmarkItem, DocxDocument, EditOptions};
 use bitefoundry_opc::{xml_escape_text, OpcPackage, PackagePatch};
+use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::name::{Namespace, ResolveResult};
-use quick_xml::reader::NsReader;
+use quick_xml::name::{Namespace, NamespaceResolver, ResolveResult};
+use quick_xml::XmlVersion;
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -224,6 +225,8 @@ pub(crate) struct ParaScan {
     /// whether path is the paragraph's own
     pub(crate) tracked: bool,
     pub(crate) in_sdt: bool,
+    /// whether it is in content the story does not show
+    hidden: bool,
     pub(crate) text: String,
     pub(crate) chars: Vec<TChar>,
     /// open tag of every non-empty <w:t>
@@ -405,23 +408,47 @@ struct Walk<'x> {
     runs: Vec<usize>,
     open: Vec<OpenField>,
     bookmarks: Vec<usize>,
-    /// ids of the open elements whose content the paragraph does not show: deleted or moved
-    /// away, or in a drawing or text box
-    hidden: Vec<usize>,
+    /// the open elements whose content the story does not show (deleted or moved away, or in a
+    /// drawing, text box or alternate content), each with the number of fields open around it:
+    /// marks inside one never touch those, and fields it leaves open end with it
+    hidden: Vec<(usize, usize)>,
     /// the dirty mark of the element being opened
     dirty: Option<(Range<usize>, bool)>,
 }
 
-/// The w:dirty attribute of `e`, whatever its prefix, with the space before it, and whether it
-/// is on.
-fn dirty_mark(reader: &NsReader<&[u8]>, xml: &str, e: &BytesStart) -> Option<(Range<usize>, bool)> {
-    let mark = e.attributes().flatten().find(|a| {
-        let foreign = matches!(
-            reader.resolver().resolve_attribute(a.key).0,
-            ResolveResult::Bound(Namespace(ns)) if ns != WML_NS
-        );
-        a.key.local_name().as_ref() == "dirty" && !foreign
-    })?;
+/// A start tag with the namespaces its attributes resolve in.
+struct Tag<'a> {
+    e: &'a BytesStart<'a>,
+    names: &'a NamespaceResolver,
+}
+
+impl<'a> Tag<'a> {
+    /// The WordprocessingML attribute `local`, whatever its prefix, else the one without a
+    /// prefix; never one of another namespace.
+    fn find(&self, local: &str) -> Option<Attribute<'a>> {
+        let mut plain = None;
+        for a in self.e.attributes().flatten() {
+            match self.names.resolve_attribute(a.key) {
+                (_, name) if name.as_ref() != local => {}
+                (ResolveResult::Bound(Namespace(WML_NS)), _) => return Some(a),
+                (ResolveResult::Unbound, _) => plain = Some(a),
+                _ => {}
+            }
+        }
+        plain
+    }
+
+    /// Unescaped value of that attribute.
+    fn attr(&self, local: &str) -> Option<String> {
+        let value = self.find(local)?;
+        let value = value.normalized_value(XmlVersion::Implicit1_0).ok()?;
+        Some(value.into_owned())
+    }
+}
+
+/// The w:dirty attribute of `tag` with the space before it, and whether it is on.
+fn dirty_mark(xml: &str, tag: &Tag) -> Option<(Range<usize>, bool)> {
+    let mark = tag.find("dirty")?;
     // The slice reader borrows both key and raw value from the original XML.
     let start = xml.substr_range(mark.key.as_ref())?.start;
     let end = xml.substr_range(&mark.value)?.end + 1;
@@ -471,13 +498,15 @@ pub(crate) fn scan_story(
                     _ => None,
                 };
                 let empty = matches!(event, Event::Empty(_));
+                let names = reader.resolver();
+                let tag = Tag { e, names };
                 if ns == Ns::W {
                     wml.get_or_insert_with(|| Wml::of(e));
                     if matches!(local, "fldChar" | "fldSimple") {
-                        walk.dirty = dirty_mark(&reader, xml, e);
+                        walk.dirty = dirty_mark(xml, &tag);
                     }
                 }
-                walk.start(ns, local, e, span.clone(), empty, path);
+                walk.start(ns, local, &tag, span.clone(), empty, path);
                 if empty {
                     walk.end(span);
                     tracker.close();
@@ -500,12 +529,41 @@ pub(crate) fn scan_story(
     Ok(scan)
 }
 
+/// The characters of `xml[span]` with their source ranges, line ends read as XML does: CR LF and
+/// a lone CR are one line feed.
+fn source_chars(xml: &str, span: Range<usize>) -> impl Iterator<Item = (char, Range<usize>)> + '_ {
+    let text = &xml[span.clone()];
+    text.char_indices().filter_map(move |(i, c)| {
+        let (c, len) = match c {
+            '\n' if text[..i].ends_with('\r') => return None,
+            '\r' if text[i..].starts_with("\r\n") => ('\n', 2),
+            '\r' => ('\n', 1),
+            c => (c, c.len_utf8()),
+        };
+        let at = span.start + i;
+        Some((c, at..at + len))
+    })
+}
+
 impl Walk<'_> {
+    /// The innermost open field a mark here belongs to.
+    fn top(&mut self) -> Option<&mut OpenField> {
+        let around = self.hidden.last().map_or(0, |h| h.1);
+        self.open[around..].last_mut()
+    }
+
+    /// The innermost and outermost open paragraph, unless the story shows neither.
+    fn shown_para(&self) -> Option<(&ParaScan, &ParaScan)> {
+        let (&last, &first) = (self.paras.last()?, self.paras.first()?);
+        let (last, first) = (&self.scan.paras[last], &self.scan.paras[first]);
+        (!first.hidden).then_some((last, first))
+    }
+
     fn start(
         &mut self,
         ns: Ns,
         local: &str,
-        e: &BytesStart,
+        tag: &Tag,
         span: Range<usize>,
         empty: bool,
         path: Option<String>,
@@ -515,10 +573,13 @@ impl Walk<'_> {
         let (parent, parent_kind) = self.elems.last().copied().unwrap_or((0, Kind::Other));
         let in_run = matches!(parent_kind, Kind::Run(_));
         let para = self.paras.last().copied();
-        if (ns == Ns::W && matches!(local, "del" | "moveFrom"))
-            || (para.is_some() && is_opaque(ns, local))
+        // each branch of alternate content repeats the others, so its fields are its own
+        if matches!(
+            (ns, local),
+            (Ns::W, "del" | "moveFrom") | (Ns::Mc, "Choice" | "Fallback")
+        ) || is_opaque(ns, local)
         {
-            self.hidden.push(id);
+            self.hidden.push((id, self.open.len()));
         }
         // Check before opening a nested field, while its parent is still on top.
         // Run properties are copied verbatim by result_edit.
@@ -536,7 +597,7 @@ impl Walk<'_> {
                     }
                 }
                 (Ns::W, "fldChar")
-                    if f.complex && attr(e, "fldCharType").as_deref() == Some("end") => {}
+                    if f.complex && tag.attr("fldCharType").as_deref() == Some("end") => {}
                 _ => f.raw.plain_result = false,
             }
         }
@@ -561,6 +622,7 @@ impl Walk<'_> {
                         path: path.unwrap_or_else(|| self.prefix.to_string()),
                         tracked,
                         in_sdt: self.sdt > 0,
+                        hidden: !self.hidden.is_empty(),
                         text: String::new(),
                         chars: Vec::new(),
                         nodes: Vec::new(),
@@ -598,7 +660,8 @@ impl Walk<'_> {
                     Kind::Text
                 }
                 "instrText" if !empty => {
-                    if let (Some(f), Some(&run)) = (self.open.last_mut(), self.runs.last()) {
+                    let run = self.runs.last().copied();
+                    if let (Some(f), Some(run)) = (self.top(), run) {
                         if f.complex && !f.in_result && f.raw.instr_run.is_none() {
                             f.raw.instr_run = Some(run);
                         }
@@ -606,12 +669,12 @@ impl Walk<'_> {
                     Kind::Instr
                 }
                 "fldChar" => {
-                    self.fld_char(e);
+                    self.fld_char(tag);
                     self.mark("<w:fldChar>".to_string(), empty, in_run)
                 }
                 "fldSimple" => {
-                    let mut raw = RawField::new(e, self.dirty.take(), span.start, para);
-                    raw.instr = attr(e, "instr").unwrap_or_default();
+                    let mut raw = RawField::new(tag, self.dirty.take(), span.start, para);
+                    raw.instr = tag.attr("instr").unwrap_or_default();
                     raw.simple = Some(SimpleSpan {
                         open: span.clone(),
                         close_start: span.end,
@@ -635,41 +698,42 @@ impl Walk<'_> {
                 "bookmarkStart" => {
                     self.bookmarks.push(self.scan.bookmarks.len());
                     // a paragraph in a text box has the path of the one around it
-                    let start = self.paras.first().map(|&p| &self.scan.paras[p]);
-                    self.scan.bookmarks.push(BookmarkItem {
+                    let start = self.shown_para();
+                    let item = BookmarkItem {
                         story: self.part.to_string(),
                         note_kind: None,
                         note_id: None,
-                        start_path: para.map(|p| self.scan.paras[p].path.clone()),
+                        start_path: start.map(|p| p.0.path.clone()),
                         end_path: None,
-                        name: attr(e, "name").unwrap_or_default(),
-                        id: attr(e, "id").unwrap_or_default(),
+                        name: tag.attr("name").unwrap_or_default(),
+                        id: tag.attr("id").unwrap_or_default(),
                         text: String::new(),
-                        start_char: start.map(|p| p.shown),
-                        page_breaks_before: start.map_or(0, |p| p.page_breaks),
-                    });
+                        start_char: start.map(|p| p.1.shown),
+                        page_breaks_before: start.map_or(0, |p| p.1.page_breaks),
+                    };
+                    self.scan.bookmarks.push(item);
                     Kind::Other
                 }
                 "bookmarkEnd" => {
-                    let id = attr(e, "id").unwrap_or_default();
+                    let id = tag.attr("id").unwrap_or_default();
                     if let Some(i) = self
                         .bookmarks
                         .iter()
                         .position(|&b| self.scan.bookmarks[b].id == id)
                     {
                         let b = self.bookmarks.remove(i);
-                        self.scan.bookmarks[b].end_path =
-                            para.map(|p| self.scan.paras[p].path.clone());
+                        let path = self.shown_para().map(|p| p.0.path.clone());
+                        self.scan.bookmarks[b].end_path = path;
                     }
                     Kind::Other
                 }
                 "tab" | "br" | "cr" if in_run => {
                     self.visible(if local == "tab" { '\t' } else { '\n' }, None);
-                    self.count(local == "br" && attr(e, "type").as_deref() == Some("page"));
+                    self.count(local == "br" && tag.attr("type").as_deref() == Some("page"));
                     self.mark(format!("<w:{local}>"), empty, in_run)
                 }
                 "sym" if in_run => {
-                    let (font, code) = (attr(e, "font"), attr(e, "char"));
+                    let (font, code) = (tag.attr("font"), tag.attr("char"));
                     let (font, code) = (font.unwrap_or_default(), code.unwrap_or_default());
                     if crate::symbols::map_sym(&font, &code).is_some() {
                         self.count(false);
@@ -711,7 +775,9 @@ impl Walk<'_> {
         let Some((id, kind)) = self.elems.pop() else {
             return;
         };
-        self.hidden.pop_if(|h| *h == id);
+        if let Some((_, around)) = self.hidden.pop_if(|h| h.0 == id) {
+            self.open.truncate(around);
+        }
         match kind {
             Kind::Skip => self.skip -= 1,
             Kind::Props(start) => {
@@ -757,15 +823,15 @@ impl Walk<'_> {
         }
     }
 
-    fn fld_char(&mut self, e: &BytesStart) {
+    fn fld_char(&mut self, tag: &Tag) {
         let Some(&run) = self.runs.last() else {
             return;
         };
         let para = self.paras.last().copied();
-        match attr(e, "fldCharType").as_deref() {
+        match tag.attr("fldCharType").as_deref() {
             Some("begin") => {
                 let at = self.scan.runs[run].span.start;
-                let mut raw = RawField::new(e, self.dirty.take(), at, para);
+                let mut raw = RawField::new(tag, self.dirty.take(), at, para);
                 (raw.begin, raw.end) = (run, run);
                 self.open.push(OpenField {
                     raw,
@@ -776,14 +842,14 @@ impl Walk<'_> {
                 });
             }
             Some("separate") => {
-                let top = self.open.last_mut();
-                if let Some(f) = top.filter(|f| f.complex && !f.in_result) {
+                if let Some(f) = self.top().filter(|f| f.complex && !f.in_result) {
                     f.in_result = true;
                     f.raw.sep = Some(run);
                 }
             }
             Some("end") => {
-                if let Some(f) = self.open.pop_if(|f| f.complex) {
+                let ours = self.top().is_some_and(|f| f.complex);
+                if let Some(f) = self.open.pop_if(|_| ours) {
                     let mut raw = f.raw;
                     if f.last_text_run == Some(run) {
                         raw.plain_result = false;
@@ -853,16 +919,14 @@ impl Walk<'_> {
         let mut chars: Vec<(char, Option<Range<usize>>)> = Vec::new();
         match event {
             Event::GeneralRef(r) => chars.push((decode_ref(r, self.part)?, Some(span))),
-            Event::Text(_) => chars.extend(xml[span.clone()].char_indices().map(|(i, c)| {
-                let at = span.start + i;
-                (c, Some(at..at + c.len_utf8()))
-            })),
+            Event::Text(_) => chars.extend(source_chars(xml, span).map(|(c, raw)| (c, Some(raw)))),
             Event::CData(_) => {
                 // CDATA text is read but never replaced
                 if text {
                     self.end_mark("<![CDATA[");
                 }
-                chars.extend(xml[span.start + 9..span.end - 3].chars().map(|c| (c, None)));
+                let inner = span.start + 9..span.end - 3;
+                chars.extend(source_chars(xml, inner).map(|(c, _)| (c, None)));
             }
             _ => {}
         }
@@ -870,7 +934,7 @@ impl Walk<'_> {
             if text {
                 self.visible(c, raw);
                 self.count(false);
-            } else if let Some(f) = self.open.last_mut().filter(|f| !f.in_result) {
+            } else if let Some(f) = self.top().filter(|f| !f.in_result) {
                 f.raw.instr.push(c);
             }
         }
@@ -883,12 +947,12 @@ impl Walk<'_> {
 
 impl RawField {
     fn new(
-        e: &BytesStart,
+        tag: &Tag,
         dirty: Option<(Range<usize>, bool)>,
         at: usize,
         start_para: Option<usize>,
     ) -> Self {
-        let on = |name| matches!(attr(e, name).as_deref(), Some("1" | "true" | "on"));
+        let on = |name| matches!(tag.attr(name).as_deref(), Some("1" | "true" | "on"));
         RawField {
             locked: on("fldLock"),
             is_dirty: dirty.as_ref().is_some_and(|d| d.1),
@@ -1194,13 +1258,15 @@ fn bookmark_markers(xml: &str, part: &str, name: &str) -> Result<Vec<Range<usize
         let (ns, event) = next(&mut reader, part)?;
         match &event {
             Event::Start(e) | Event::Empty(e) if ns == Ns::W => {
+                let names = reader.resolver();
+                let tag = Tag { e, names };
                 match e.local_name().as_ref() {
                     "bookmarkStart"
-                        if markers.is_empty() && attr(e, "name").as_deref() == Some(name) =>
+                        if markers.is_empty() && tag.attr("name").as_deref() == Some(name) =>
                     {
-                        id = attr(e, "id");
+                        id = tag.attr("id");
                     }
-                    "bookmarkEnd" if id.is_some() && attr(e, "id") == id => {}
+                    "bookmarkEnd" if id.is_some() && tag.attr("id") == id => {}
                     _ => continue,
                 }
                 if matches!(event, Event::Start(_)) {
