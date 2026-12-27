@@ -27,6 +27,12 @@ pub enum TransformKind {
         dst_origin: CellCoord,
         same_sheet_internal_shift: bool,
     },
+    ShiftBlock {
+        target_sheet: String,
+        /// The cells inserted or deleted. Only what lies within their rows or columns moves.
+        range: CellRange,
+        direction: ShiftDirection,
+    },
     SortRows {
         target_sheet: String,
         range: CellRange,
@@ -117,6 +123,39 @@ pub(crate) fn bounds(a: u32, b: u32, index: u32, count: u32, insert: bool) -> Op
     Some((lo, hi))
 }
 
+/// `r` once `block` is inserted or deleted, or `None` when it is deleted or leaves the grid.
+fn shift_block(mut r: CellRange, block: CellRange, direction: ShiftDirection) -> Option<CellRange> {
+    let CellRange { start, end } = block;
+    let insert = direction.inserts();
+    let (within, a, b, index, last, limit) = if direction.vertical() {
+        (
+            start.col <= r.start.col && r.end.col <= end.col,
+            &mut r.start.row,
+            &mut r.end.row,
+            start.row,
+            end.row,
+            CellCoord::MAX_ROW,
+        )
+    } else {
+        (
+            start.row <= r.start.row && r.end.row <= end.row,
+            &mut r.start.col,
+            &mut r.end.col,
+            start.col,
+            end.col,
+            CellCoord::MAX_COL,
+        )
+    };
+    if within {
+        (*a, *b) = bounds(*a, *b, index, last - index + 1, insert)?;
+        if *a > limit {
+            return None;
+        }
+        *b = (*b).min(limit);
+    }
+    Some(r)
+}
+
 fn offset(n: u32, delta: i64) -> Option<u32> {
     u32::try_from(i64::from(n).checked_add(delta)?).ok()
 }
@@ -165,6 +204,11 @@ pub fn transform_range(
         {
             return transform_range(r, &delta(src_range.start, *dst_origin), sheet_name)
         }
+        ShiftBlock {
+            target_sheet,
+            range,
+            direction,
+        } if same(target_sheet, sheet_name) => return shift_block(r, *range, *direction),
         CopyOffset {
             row_delta,
             col_delta,
@@ -406,19 +450,17 @@ fn reference(
         return None;
     }
     let (mut x, mut y, mut u, mut v) = (a.row, b.row, a.col, b.col);
-    visit(
-        &sheet,
-        CellRange {
-            start: CellCoord {
-                row: x.min(y).max(1),
-                col: u.min(v).max(1),
-            },
-            end: CellCoord {
-                row: if x == 0 { CellCoord::MAX_ROW } else { x.max(y) },
-                col: if u == 0 { CellCoord::MAX_COL } else { u.max(v) },
-            },
+    let area = CellRange {
+        start: CellCoord {
+            row: x.min(y).max(1),
+            col: u.min(v).max(1),
         },
-    );
+        end: CellCoord {
+            row: if x == 0 { CellCoord::MAX_ROW } else { x.max(y) },
+            col: if u == 0 { CellCoord::MAX_COL } else { u.max(v) },
+        },
+    };
+    visit(&sheet, area);
     match k {
         AxisInsert {
             target_sheet,
@@ -478,6 +520,26 @@ fn reference(
             } else if internal && prefix.is_empty() && !same(src_sheet, dst_sheet) {
                 pre = format_sheet_prefix(src_sheet)
             }
+        }
+        ShiftBlock {
+            target_sheet,
+            range,
+            direction,
+        } if same(&sheet, target_sheet) => {
+            let row = direction.vertical();
+            // A whole column stays whole when cells move within it.
+            if (if row { x } else { u }) == 0 {
+                return original();
+            }
+            let Some(r) = shift_block(area, *range, *direction) else {
+                return invalid();
+            };
+            let (m, n, lo, hi) = if row {
+                (&mut x, &mut y, r.start.row, r.end.row)
+            } else {
+                (&mut u, &mut v, r.start.col, r.end.col)
+            };
+            (*m, *n) = if *m > *n { (hi, lo) } else { (lo, hi) };
         }
         CopyOffset { .. } => {}
         _ => return original(),
@@ -611,7 +673,7 @@ pub(crate) enum Token<'a> {
     Area {
         sheet: String,
         range: CellRange,
-        spill: bool,
+        text: &'a str,
     },
     /// A structured reference: `spec` keeps its brackets; `name` is empty inside the table.
     Table { name: &'a str, spec: &'a str },
@@ -700,7 +762,7 @@ pub(crate) fn scan(
                     Token::Area {
                         sheet,
                         range,
-                        spill: s[..n].ends_with('#'),
+                        text: &s[..n],
                     },
                 ),
                 (Some((n, _)), None) => (n, Token::Text(&s[..n])),

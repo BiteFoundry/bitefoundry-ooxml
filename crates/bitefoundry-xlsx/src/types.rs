@@ -994,6 +994,27 @@ pub enum ClearKind {
     All,
 }
 
+/// Where cells go when others are inserted (`Right`, `Down`) or deleted (`Left`, `Up`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+pub enum ShiftDirection {
+    Left,
+    Up,
+    Right,
+    Down,
+}
+
+impl ShiftDirection {
+    pub(crate) fn inserts(self) -> bool {
+        matches!(self, Self::Right | Self::Down)
+    }
+
+    pub(crate) fn vertical(self) -> bool {
+        matches!(self, Self::Up | Self::Down)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[allow(clippy::large_enum_variant)] // Keep the public Format patch inline.
@@ -1042,6 +1063,13 @@ pub enum XlsxEdit {
         src_range: CellRange,
         dst_sheet_id: u32,
         dst_origin: CellCoord,
+    },
+    /// Inserts blank cells at `address` and moves those there right or down, or deletes the cells
+    /// of `address` and moves the ones after them left or up. References follow the cells.
+    ShiftCells {
+        sheet_id: u32,
+        address: CellRange,
+        direction: ShiftDirection,
     },
     Sort(SortEdit),
     Filter(FilterEdit),

@@ -211,18 +211,32 @@ struct Anchor {
     stored: CellRange,
 }
 
+/// Whether `f` has a reference across sheets, such as `First:Last!A1`.
+#[cfg(feature = "calc")]
+pub(crate) fn spans_sheets(f: &str) -> bool {
+    let mut found = false;
+    if f.contains(':') && f.contains('!') {
+        scan(f, "", |token| {
+            found |= matches!(token, Token::Area { sheet, .. } if sheet.contains(':'));
+            None
+        });
+    }
+    found
+}
+
 /// References, arrays and tables of a workbook as staged.
 pub(crate) struct Graph<'a> {
-    wb: &'a XlsxWorkbook,
+    pub(crate) wb: &'a XlsxWorkbook,
     names: BTreeMap<(Option<u32>, String), &'a DefinedNameInfo>,
     tables: BTreeMap<String, &'a TableInfo>,
-    formulas: BTreeMap<Key, Vec<Area>>,
+    pub(crate) formulas: BTreeMap<Key, Vec<Area>>,
     /// Formulas that can spill.
     anchors: Vec<Anchor>,
-    /// Formulas with a reference across sheets, which the engine cannot compute.
-    spans: BTreeSet<Key>,
+    /// Formulas with a reference across sheets, which the engine cannot compute, and the first
+    /// and last sheet of each such reference.
+    pub(crate) spans: BTreeMap<Key, Vec<(u32, u32)>>,
     /// Stored multi-cell arrays; `true` for dynamic ones.
-    arrays: Vec<(Key, CellRange, bool)>,
+    pub(crate) arrays: Vec<(Key, CellRange, bool)>,
 }
 
 /// What a set of cells reads.
@@ -242,7 +256,7 @@ impl<'a> Graph<'a> {
             tables: BTreeMap::new(),
             formulas: BTreeMap::new(),
             anchors: vec![],
-            spans: BTreeSet::new(),
+            spans: BTreeMap::new(),
             arrays: vec![],
         };
         for n in &wb.defined_names {
@@ -261,9 +275,10 @@ impl<'a> Graph<'a> {
             for c in &wb.parsed[&s.part_path].cells {
                 let Some(f) = &c.formula else { continue };
                 let key = (s.sheet_id, c.coord);
-                let mut refs = vec![];
-                if graph.collect(f, s, c.coord, &mut BTreeSet::new(), &mut refs) {
-                    graph.spans.insert(key);
+                let (mut refs, mut spans) = (vec![], vec![]);
+                graph.collect(f, s, c.coord, &mut BTreeSet::new(), &mut refs, &mut spans);
+                if !spans.is_empty() {
+                    graph.spans.insert(key, spans);
                 }
                 graph.formulas.insert(key, refs);
                 let (stored, dynamic) = match c.formula_kind {
@@ -292,7 +307,7 @@ impl<'a> Graph<'a> {
         Some(&self.wb.parsed[&s.part_path])
     }
 
-    fn cell(&self, (id, at): Key) -> Option<&'a RawCell> {
+    pub(crate) fn cell(&self, (id, at): Key) -> Option<&'a RawCell> {
         self.sheet(id)?.cell(at)
     }
 
@@ -339,7 +354,7 @@ impl<'a> Graph<'a> {
         range.unwrap_or(t.range)
     }
 
-    /// Adds every area `f` reads, following names once. Returns whether one spans sheets.
+    /// Adds every area `f` reads, following names once, and the ends of those across sheets.
     fn collect(
         &self,
         f: &str,
@@ -347,13 +362,17 @@ impl<'a> Graph<'a> {
         at: CellCoord,
         seen: &mut BTreeSet<NameUse>,
         out: &mut Vec<Area>,
-    ) -> bool {
-        let mut spans = false;
+        spans: &mut Vec<(u32, u32)>,
+    ) {
         scan(f, &s.name, |token| {
             match token {
                 Token::Area { sheet, range, .. } => {
-                    spans |= sheet.contains(':');
-                    out.extend(self.span(&sheet).iter().map(|s| (s.sheet_id, range)))
+                    let sheets = self.span(&sheet);
+                    if sheet.contains(':') {
+                        let end = |s: Option<&SheetInfo>| s.map_or(0, |s| s.sheet_id);
+                        spans.push((end(sheets.first()), end(sheets.last())));
+                    }
+                    out.extend(sheets.iter().map(|s| (s.sheet_id, range)))
                 }
                 Token::Table { name, spec } => {
                     if let Some(t) = self.table(s.sheet_id, at, name) {
@@ -363,7 +382,7 @@ impl<'a> Graph<'a> {
                 Token::Name { sheet, name } => {
                     if let Some((s, n)) = self.name(s, sheet.as_deref(), name) {
                         if seen.insert((s.sheet_id, name.to_lowercase())) {
-                            spans |= self.collect(&n.formula, s, at, seen, out);
+                            self.collect(&n.formula, s, at, seen, out, spans);
                         }
                     } else if let Some(t) = self.tables.get(&name.to_lowercase()) {
                         out.push((t.sheet_id, self.structured(t, "", s.sheet_id, at)));
@@ -373,7 +392,6 @@ impl<'a> Graph<'a> {
             }
             None
         });
-        spans
     }
 
     /// Whether `f` can give more than one cell: a dynamic array function, a multi-cell range,
@@ -394,9 +412,9 @@ impl<'a> Graph<'a> {
             let mut many = false;
             let mut call = None;
             match token {
-                Token::Area { range, spill, .. } => {
+                Token::Area { range, text, .. } => {
                     area = Some(range);
-                    many = spill || !range.is_single();
+                    many = text.ends_with('#') || !range.is_single();
                 }
                 Token::Table { name, spec } => {
                     if let Some(t) = self.table(s.sheet_id, at, name) {
@@ -503,7 +521,7 @@ impl<'a> Graph<'a> {
         contains(area, near) && self.is_spill_target(a, near, dirty)
     }
 
-    /// Cells whose content differs from `old`, and formulas whose names or tables changed.
+    /// Cells whose content differs from `old`, and the formulas that are [`Self::redefined`].
     pub(crate) fn changes(&self, old: &XlsxWorkbook) -> BTreeSet<Key> {
         let changed = crate::raw::changed_cells(old, self.wb).into_iter();
         let mut dirty: BTreeSet<Key> = changed.map(|(id, _, c)| (id, c)).collect();
@@ -513,6 +531,24 @@ impl<'a> Graph<'a> {
                 dirty.extend(cells.map(|c| (s.sheet_id, c.coord)));
             }
         }
+        dirty.extend(self.redefined(old));
+        dirty
+    }
+
+    /// Formulas whose names, tables, hidden rows or sheets between two others changed.
+    pub(crate) fn redefined(&self, old: &XlsxWorkbook) -> BTreeSet<Key> {
+        let within = |wb: &XlsxWorkbook, (a, b): (u32, u32)| -> Vec<u32> {
+            let ids: Vec<u32> = wb.info.sheets.iter().map(|s| s.sheet_id).collect();
+            let at = |id| ids.iter().position(|&i| i == id);
+            let (Some(a), Some(b)) = (at(a), at(b)) else {
+                return vec![];
+            };
+            ids[a.min(b)..=a.max(b)].to_vec()
+        };
+        let mut dirty: BTreeSet<Key> = (self.spans.iter())
+            .filter(|(_, ends)| ends.iter().any(|&e| within(old, e) != within(self.wb, e)))
+            .map(|(k, _)| *k)
+            .collect();
         let mut renamed: BTreeSet<String> = BTreeSet::new();
         let (new, old_names) = (&self.wb.defined_names, &old.defined_names);
         for (a, b) in [(new, old_names), (old_names, new)] {
@@ -642,6 +678,14 @@ impl<'a> Graph<'a> {
         }
     }
 
+    /// Whether `key` itself reads a cell of `dirty`.
+    #[cfg(feature = "calc")]
+    pub(crate) fn touched(&self, key: Key, dirty: &BTreeSet<Key>) -> bool {
+        self.formulas[&key].iter().any(|&(id, r)| {
+            (dirty.range((id, r.start)..=(id, r.end))).any(|&(_, c)| contains(r, c))
+        })
+    }
+
     /// Everything `areas` read, following every reference.
     pub(crate) fn reads(&self, areas: Vec<Area>, dirty: &BTreeSet<Key>) -> Reads {
         let mut out = Reads::default();
@@ -747,7 +791,7 @@ impl<'a> Graph<'a> {
         }
         let areas = targets.iter().map(|k| (k.0, CellRange::single(k.1)));
         let read = self.reads(areas.collect(), targets).formulas;
-        read.into_iter().find(|k| self.spans.contains(k))
+        read.into_iter().find(|k| self.spans.contains_key(k))
     }
 }
 

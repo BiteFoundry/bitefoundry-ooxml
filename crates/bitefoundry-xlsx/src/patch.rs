@@ -721,6 +721,29 @@ impl Targets {
                 region(*src_sheet_id, *src_range, false)?;
                 region(*dst_sheet_id, CellRange::new(*dst_origin, end), true)?;
             }
+            ShiftCells {
+                sheet_id,
+                address,
+                direction,
+            } => {
+                let name = new.sheet(*sheet_id)?.name.clone();
+                let k = crate::coords::TransformKind::ShiftBlock {
+                    target_sheet: name.clone(),
+                    range: *address,
+                    direction: *direction,
+                };
+                self.inputs = std::mem::take(&mut self.inputs)
+                    .into_iter()
+                    .filter_map(|((id, mut c), i)| {
+                        if id == *sheet_id {
+                            c = crate::coords::transform_range(CellRange::single(c), &k, &name)?
+                                .start;
+                        }
+                        Some(((id, c), i))
+                    })
+                    .collect();
+                self.affected.insert(name);
+            }
             Sort(s) => region(s.sheet_id, s.range, true)?,
             Merge(MergeEdit::Merge {
                 sheet_id, range, ..
@@ -841,7 +864,8 @@ impl XlsxWorkbook {
     }
 
     /// Without a `supplied` diff, `defer` clears dependent caches instead of evaluating.
-    /// `clear_defer` completes an explicit full recalculation, so open no longer needs one.
+    /// `clear_defer` completes an explicit full recalculation, so open no longer needs one unless
+    /// `supplied` leaves results for Excel to compute.
     /// Also returns the diff that was applied.
     fn execute<'d>(
         &self,
@@ -955,7 +979,7 @@ impl XlsxWorkbook {
         // An empty diff stands for no diff, unless a session evaluated these cells before.
         let evaluated = !inverse || !sequential && cfg!(feature = "calc");
         let supplied = supplied.filter(|d| evaluated || **d != CalcDiff::default());
-        let deferred = supplied.map_or(defer || cfg!(not(feature = "calc")), |d| d.deferred);
+        let deferred = supplied.map_or(defer || cfg!(not(feature = "calc")), unevaluated);
         let mut targets;
         let mut axis_cleared = false;
         let mut staged_live = None;
@@ -985,12 +1009,12 @@ impl XlsxWorkbook {
                 None => {
                     #[cfg(feature = "calc")]
                     let d = if defer {
-                        self.deferred(live, edits, policy)
+                        self.deferred(live, w, edits, policy)?
                     } else {
                         crate::calc::evaluate_working(self, live, w, edits, policy, false)?.0
                     };
                     #[cfg(not(feature = "calc"))]
-                    let d = self.deferred(live, edits, policy);
+                    let d = self.deferred(live, w, edits, policy)?;
                     let trusted = Some(spill_ranges(&d));
                     (Cow::Owned(d), trusted)
                 }
@@ -1057,7 +1081,7 @@ impl XlsxWorkbook {
             axis_cleared = self.clear_axes(w, edits)?;
             (batch, diff)
         };
-        if clear_defer {
+        if clear_defer && !diff.deferred {
             let xml = w.xml(&self.workbook_part)?;
             let updated = calc_on_load(&xml, false)?;
             if xml != updated {
@@ -1143,7 +1167,7 @@ impl XlsxWorkbook {
     /// `self` leaves out what stays the same. Adds that back: the followers inside the final
     /// range of each anchor, and the anchor itself when no written value is left in its spill.
     fn rejoin<'d>(&self, live: &Self, diff: &'d CalcDiff) -> Result<Cow<'d, CalcDiff>, XlsxError> {
-        if diff.deferred {
+        if unevaluated(diff) {
             return Ok(Cow::Borrowed(diff));
         }
         let mut out = diff.clone();
@@ -1450,7 +1474,10 @@ impl XlsxWorkbook {
                             tables::check_unused(w, live, name, None)?;
                         }
                         w.apply(e, i + 1, opts)?;
-                        if matches!(e, Rows(_) | Sheet(SheetEdit::Delete { .. })) {
+                        if matches!(
+                            e,
+                            Rows(_) | ShiftCells { .. } | Sheet(SheetEdit::Delete { .. })
+                        ) {
                             reasons.clear();
                         }
                     }
@@ -2113,7 +2140,7 @@ impl XlsxWorkbook {
         let given: BTreeSet<_> = (diff.updates.iter().map(|u| (u.sheet_id, u.coord)))
             .chain(diff.cleared_spills.iter().copied())
             .collect();
-        for (&id, writes) in plan.iter_mut().filter(|_| !diff.deferred) {
+        for (&id, writes) in plan.iter_mut().filter(|_| !unevaluated(diff)) {
             let data = &self.parsed[&self.sheet(id)?.part_path];
             for (anchor, old, dynamic) in self.array_ranges(id) {
                 let own = writes.get(&anchor);
@@ -2190,27 +2217,56 @@ impl XlsxWorkbook {
         }
         let _ = (defer, indexed);
         // What depends on the edit is decided on the cells as the edit leaves them.
-        let mut w = WorkingParts::new(&self.package);
-        let pending = self.plan(edits, opts, false, true)?;
-        self.write_plan(
-            &mut w,
-            pending,
-            &CalcDiff::default(),
-            opts,
-            false,
-            false,
-            None,
-        )?;
-        let live = reader::reload_working(self, &w, &w.dirty, w.sst_items_changed)?;
-        let mut diff = self.deferred(&live, edits, batch_calc_policy(edits, self));
-        keep_replaced(&mut diff, plan);
+        let (live, w) = self.stage_cells(edits, opts)?;
+        let mut diff = self.deferred(&live, &w, edits, batch_calc_policy(edits, self))?;
+        diff.updates.retain(|u| {
+            // A cell the edit rewrites keeps its new content; an empty cache must not replace it.
+            let write = (plan.get(&u.sheet_id)).and_then(|m| m.get(&u.coord));
+            u.formula_write != FormulaWriteMode::PreserveExisting
+                || !write.is_some_and(|w| w.replace)
+        });
         Ok(diff)
     }
 
-    /// Clears every result the batch may change instead of evaluating it.
-    fn deferred(&self, live: &Self, edits: &[XlsxEdit], policy: CalcPolicy) -> CalcDiff {
+    /// The workbook with `Set` and `Clear` edits written but nothing evaluated.
+    fn stage_cells(
+        &self,
+        edits: &[XlsxEdit],
+        opts: EditOptions,
+    ) -> Result<(Self, WorkingParts<'_>), Keyed> {
+        let mut w = WorkingParts::new(&self.package);
+        let plan = self.plan(edits, opts, false, true)?;
+        for (&id, writes) in &plan {
+            let formulas = writes.iter().filter(|(_, w)| w.formula.is_some());
+            w.keys.written.extend(formulas.map(|(&c, _)| (id, c)));
+        }
+        let none = CalcDiff::default();
+        self.write_plan(&mut w, plan, &none, opts, false, false, None)?;
+        let live = reader::reload_working(self, &w, &w.dirty, w.sst_items_changed)?;
+        Ok((live, w))
+    }
+
+    /// [`Self::stage_cells`] for a session, whose caller checks locks and signatures.
+    #[cfg(feature = "calc")]
+    pub(crate) fn staged_cells(&self, edits: &[XlsxEdit]) -> Result<Self, Keyed> {
+        let opts = EditOptions {
+            strip_signatures: true,
+            force_unprotect: true,
+        };
+        Ok(self.stage_cells(edits, opts)?.0)
+    }
+
+    /// Clears every result the batch may change instead of evaluating it. With the engine, the
+    /// formulas it wrote are still brought into the form Excel stores.
+    fn deferred(
+        &self,
+        live: &Self,
+        w: &WorkingParts,
+        edits: &[XlsxEdit],
+        policy: CalcPolicy,
+    ) -> Result<CalcDiff, XlsxError> {
         if policy == CalcPolicy::None {
-            return CalcDiff::default();
+            return Ok(CalcDiff::default());
         }
         let graph = deps::Graph::new(live);
         let mut dirty = graph.changes(self);
@@ -2226,11 +2282,24 @@ impl XlsxWorkbook {
         }
         graph.spread(&mut dirty, &graph.freed(self), &BTreeSet::new());
         let stale = graph.caches(&dirty).into_iter();
-        CalcDiff {
+        let updates: Vec<_> = stale.map(|(id, c)| cache(id, c, None)).collect();
+        #[cfg(feature = "calc")]
+        let updates = {
+            let mut updates = updates;
+            let written = crate::calc::written_formulas(self, live, w, edits);
+            let written = crate::calc::normalized(live, w, &written)?;
+            let given: BTreeSet<_> = written.iter().map(|u| (u.sheet_id, u.coord)).collect();
+            updates.retain(|u| !given.contains(&(u.sheet_id, u.coord)));
+            updates.extend(written);
+            updates
+        };
+        #[cfg(not(feature = "calc"))]
+        let _ = w;
+        Ok(CalcDiff {
             deferred: true,
-            updates: stale.map(|(id, c)| cache(id, c, None)).collect(),
+            updates,
             ..Default::default()
-        }
+        })
     }
 
     #[cfg(feature = "calc")]
@@ -2240,17 +2309,23 @@ impl XlsxWorkbook {
         coord: CellCoord,
         value: &EditValue,
     ) -> Result<CalcDiff, XlsxError> {
-        let mut diff = CalcDiff::default();
-        for ((part, c), v) in crate::calc::recalculate_after_edit(self, sheet, coord, value)? {
-            let info = self
-                .info
-                .sheets
-                .iter()
-                .find(|s| s.part_path == part)
-                .unwrap();
-            diff.updates.push(cache(info.sheet_id, c, Some(v)));
-        }
-        Ok(diff)
+        let edit = XlsxEdit::Set {
+            sheet_id: reader::sheet_cells(self, sheet)?.0.sheet_id,
+            coord,
+            value: value.clone(),
+        };
+        let diff = crate::calc::evaluate_batch(self, &[edit])?;
+        let formulas = diff
+            .updates
+            .into_iter()
+            .filter(|u| u.owner_anchor.is_none());
+        Ok(CalcDiff {
+            deferred: diff.deferred,
+            updates: formulas
+                .map(|u| cache(u.sheet_id, u.coord, u.value))
+                .collect(),
+            ..Default::default()
+        })
     }
 
     /// Applies an externally evaluated (or explicitly deferred) batch without invoking an engine.
@@ -2368,7 +2443,8 @@ impl XlsxWorkbook {
         Ok((self.commit(patch, batch)?, diff))
     }
 
-    /// Commits an explicit full recalculation such as F9 and clears `fullCalcOnLoad`.
+    /// Commits an explicit full recalculation such as F9 and clears `fullCalcOnLoad`, which stays
+    /// while Excel still has a result to compute.
     pub fn apply_in_memory_recalc(
         &mut self,
         diff: &CalcDiff,
@@ -2385,7 +2461,9 @@ impl XlsxWorkbook {
 
     /// Whether committing a full recalculation that produced `diff` would change nothing.
     pub fn is_calc_noop(&self, diff: &CalcDiff) -> bool {
-        diff.updates.is_empty() && diff.cleared_spills.is_empty() && !self.full_calc_on_load
+        diff.updates.is_empty()
+            && diff.cleared_spills.is_empty()
+            && (!self.full_calc_on_load || diff.deferred)
     }
 
     fn commit(
@@ -2937,13 +3015,9 @@ fn shared_id(cell: &RawCell) -> Option<u32> {
     }
 }
 
-/// A cell the edit rewrites keeps its new content; an empty cache update must not replace it.
-fn keep_replaced(diff: &mut CalcDiff, plan: &Plan) {
-    diff.updates.retain(|u| {
-        !(plan.get(&u.sheet_id))
-            .and_then(|m| m.get(&u.coord))
-            .is_some_and(|w| w.replace)
-    });
+/// Whether `diff` only clears results. A deferred one can also hold those the engine did compute.
+fn unevaluated(diff: &CalcDiff) -> bool {
+    diff.deferred && diff.updates.iter().all(|u| u.value.is_none())
 }
 
 pub(crate) fn cache(sheet_id: u32, coord: CellCoord, value: Option<CellValue>) -> CalcCellUpdate {

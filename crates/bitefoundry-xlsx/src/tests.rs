@@ -7,6 +7,8 @@ use std::fmt::Write as _;
 const CALC: bool = cfg!(feature = "calc");
 
 mod keys;
+mod shifts;
+mod spans;
 mod spills;
 mod tables;
 
