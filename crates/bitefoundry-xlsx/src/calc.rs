@@ -13,8 +13,8 @@ pub use ironcalc_base::expressions::parser::{CompletionContext, ExpectedTokens};
 use ironcalc_base::expressions::{
     parser::{
         new_parser_english,
-        static_analysis::StaticResult,
-        stringify::{to_excel_array_formula_string, to_excel_string},
+        static_analysis::{add_implicit_intersection, StaticResult},
+        stringify::{to_excel_array_formula_string, to_excel_string, to_rc_format},
         ArrayNode, Node, Parser,
     },
     token::{get_error_by_english_name, Error as CalcError},
@@ -83,22 +83,9 @@ impl CalcSession {
         if wb.info().date1904 {
             return Err(XlsxError::Date1904RecalcUnsupported);
         }
-        // An overlay is already parsed, so reading it avoids serializing and re-importing the ZIP.
-        let imported = if wb.has_importer_incompatible_layout() || wb.package.has_overlay() {
-            None
-        } else {
-            ironcalc::import::load_from_xlsx_bytes(wb.source_bytes(), "workbook", "en", "UTC").ok()
-        };
-        let model = match imported {
-            Some(mut book) => {
-                // The importer garbles names that refer to tables.
-                for (own, n) in book.defined_names.iter_mut().zip(&wb.defined_names) {
-                    own.formula.clone_from(&n.formula);
-                }
-                Model::from_workbook(book, "en").map_err(engine_error)?
-            }
-            None => from_reader(wb, &WorkingParts::new(&wb.package))?,
-        };
+        // Build from the parsed workbook directly: ironcalc's ZIP importer prints diagnostics to
+        // stdout (corrupting stdio MCP streams) and re-parses bytes we already loaded.
+        let model = from_reader(wb, &WorkingParts::new(&wb.package), true)?;
         Self::from_model(wb, model)
     }
 
@@ -912,7 +899,7 @@ pub(crate) fn eval_boolean_formulas_working(
     }
     // The reader rebuilds the current working cells, names and tables without
     // importing saved conditional formats or stale styles from the original ZIP.
-    let model = from_reader(wb, w)?;
+    let model = from_reader(wb, w, false)?;
     let mut session = CalcSession::from_model(wb, model)?;
     let sheet = session.index(sheet_id)?;
     for (id, at, value) in overrides {
@@ -997,7 +984,7 @@ pub(crate) fn eval_formula_values_working(
     if wb.info.date1904 {
         return Err(XlsxError::Date1904RecalcUnsupported);
     }
-    let mut session = CalcSession::from_model(wb, from_reader(wb, w)?)?;
+    let mut session = CalcSession::from_model(wb, from_reader(wb, w, false)?)?;
     let index = session.index(sheet_id)?;
     for (id, at, value) in overrides {
         session.set_candidate(*id, *at, value)?;
@@ -1550,8 +1537,13 @@ fn skeleton(wb: &XlsxWorkbook, w: &WorkingParts) -> Result<Model<'static>, XlsxE
     Model::from_workbook(model.workbook, "en").map_err(engine_error)
 }
 
-fn from_reader(wb: &XlsxWorkbook, w: &WorkingParts) -> Result<Model<'static>, XlsxError> {
+fn from_reader(
+    wb: &XlsxWorkbook,
+    w: &WorkingParts,
+    scalar_plain: bool,
+) -> Result<Model<'static>, XlsxError> {
     let mut model = skeleton(wb, w)?;
+    let mut p = scalar_plain.then(|| parser(&model.workbook));
     for (index, sheet) in wb.info().sheets.iter().enumerate() {
         let idx = index as u32;
         let d = &wb.parsed[&sheet.part_path];
@@ -1574,13 +1566,13 @@ fn from_reader(wb: &XlsxWorkbook, w: &WorkingParts) -> Result<Model<'static>, Xl
             }
             .map_err(engine_error)?;
         }
+        let mut plain = Vec::new();
         for raw in &d.cells {
             let at = raw.coord;
             let Some(f) = raw.calc_formula() else {
                 continue;
             };
             let (row, col) = position(at);
-            let formula = with_equals(f);
             let range = match raw.formula_kind {
                 Some(
                     FormulaKind::ArrayCse { ref_range }
@@ -1596,11 +1588,17 @@ fn from_reader(wb: &XlsxWorkbook, w: &WorkingParts) -> Result<Model<'static>, Xl
             }
             let (width, height) = dimensions(range);
             if matches!(raw.formula_kind, Some(FormulaKind::ArrayCse { .. })) {
+                let formula = with_equals(f);
                 model
                     .set_user_array_formula(idx, row, col, width, height, &formula)
                     .map_err(engine_error)?;
                 continue;
             }
+            if scalar_plain && !matches!(raw.formula_kind, Some(FormulaKind::DynamicArray { .. })) {
+                plain.push((at, row, col, f));
+                continue;
+            }
+            let formula = with_equals(f);
             model
                 .update_cell_with_formula(idx, row, col, formula)
                 .map_err(engine_error)?;
@@ -1629,6 +1627,18 @@ fn from_reader(wb: &XlsxWorkbook, w: &WorkingParts) -> Result<Model<'static>, Xl
                 }
             }
         }
+        if let Some(p) = p.as_mut() {
+            // Load plain XML formulas with implicit intersection, matching ironcalc's importer.
+            let ws = &mut model.workbook.worksheets[index];
+            for (at, row, col, f) in plain {
+                let mut node = p.parse(f.strip_prefix('=').unwrap_or(f), &context(ws, at));
+                add_implicit_intersection(&mut node, true);
+                let fi = ws.shared_formulas.len() as i32;
+                ws.shared_formulas.push(to_rc_format(&node));
+                ws.set_cell_with_formula(row, col, fi, 0)
+                    .map_err(engine_error)?;
+            }
+        }
         // A blank merge blocks a spill too.
         model.workbook.worksheets[index].merged_cells = (d.view.merges.iter())
             .map(|&m| {
@@ -1642,7 +1652,11 @@ fn from_reader(wb: &XlsxWorkbook, w: &WorkingParts) -> Result<Model<'static>, Xl
             })
             .collect();
     }
-    Ok(model)
+    if scalar_plain {
+        Model::from_workbook(model.workbook, "en").map_err(engine_error)
+    } else {
+        Ok(model)
+    }
 }
 
 fn dimensions(range: CellRange) -> (i32, i32) {
@@ -1674,7 +1688,7 @@ pub(crate) fn evaluate_working(
         }
         return Err(XlsxError::Date1904RecalcUnsupported.into());
     }
-    let mut session = CalcSession::from_model(wb, from_reader(wb, w)?)?;
+    let mut session = CalcSession::from_model(wb, from_reader(wb, w, false)?)?;
     if policy == CalcPolicy::VisibilityOnly {
         let graph = Graph::new(wb);
         let none = BTreeSet::new();
@@ -1825,7 +1839,7 @@ pub(crate) fn evaluate_scoped(
     if wb.info.date1904 {
         return Err(XlsxError::Date1904RecalcUnsupported.into());
     }
-    let mut session = CalcSession::from_model(wb, from_reader(wb, w)?)?;
+    let mut session = CalcSession::from_model(wb, from_reader(wb, w, false)?)?;
     // As in `scoped`, a new formula is saved as the model has it.
     let new = |k: &Key| w.keys.written.contains(k) && targets.contains(k);
     (session.written).retain(|k, _| session.cached[k].0 != CellValue::Empty || !new(k));
