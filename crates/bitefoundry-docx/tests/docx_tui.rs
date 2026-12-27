@@ -43,6 +43,7 @@ fn text(s: &str) -> InlineSegment {
 fn para_data(path: &str, segments: Vec<InlineSegment>) -> ParagraphData {
     ParagraphData {
         path: path.to_string(),
+        para_id: None,
         style: None,
         heading_level: None,
         align: bitefoundry_docx::ParagraphAlign::Left,

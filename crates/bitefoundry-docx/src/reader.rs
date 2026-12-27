@@ -266,7 +266,7 @@ pub(crate) fn compute_stats(blocks: &[BodyBlock]) -> DocStats {
     stats
 }
 
-fn visit(blocks: &[BodyBlock], f: &mut impl FnMut(&ParagraphData)) {
+pub(crate) fn visit(blocks: &[BodyBlock], f: &mut impl FnMut(&ParagraphData)) {
     for block in blocks {
         match block {
             BodyBlock::Paragraph(p) => f(p),
@@ -1381,6 +1381,7 @@ impl Para {
     fn new(path: String) -> Self {
         let data = ParagraphData {
             path,
+            para_id: None,
             style: None,
             heading_level: None,
             align: ParagraphAlign::Left,
@@ -1734,7 +1735,11 @@ fn parse_root(
                         .filter(|c| !c.eq_ignore_ascii_case("auto"));
                 }
                 let mark = walk.tracker.open(ns, local);
+                let opens_para = matches!(mark, Mark::Para(_));
                 walk.mark(mark, styles);
+                if let Some(p) = walk.para.as_mut().filter(|_| opens_para) {
+                    p.data.para_id = crate::para_id::of(&reader, e);
+                }
                 if walk.para.is_some() && (ns, local) == (Ns::W, "drawing") {
                     let drawing = match event {
                         Event::Start(_) => read_drawing(&mut reader, part)?,

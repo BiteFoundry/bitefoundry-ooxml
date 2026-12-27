@@ -157,7 +157,8 @@ impl StoryTarget {
 }
 
 impl DocTarget {
-    /// Parses a body or story path, including nested table cells.
+    /// Parses a body or story path, including nested table cells. A `p[@paraId=...]` step depends
+    /// on the document: resolve it first with [`crate::DocxDocument::resolve_para_id`].
     pub fn parse(input: &str) -> Result<Self, DocxError> {
         let trimmed = input.trim();
         for root in [
@@ -2099,6 +2100,13 @@ pub struct ParagraphData {
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_none"))]
     pub snap_to_grid: Option<bool>,
     pub path: String,
+    /// The paragraph's own `w14:paraId` in upper case, an address that edits elsewhere do not
+    /// move: `/body/p[@paraId=1A2B3C4D]`. `None` when it has none.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub para_id: Option<String>,
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub style: Option<String>,
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
@@ -2788,6 +2796,65 @@ pub enum DocEdit {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         list: Option<ListSpec>,
+    },
+    /// Replaces text inside paragraphs, across runs. The new text looks like the text it replaces
+    /// (its first character); every other run, bookmark and comment stays as it is. A match is
+    /// looked for within one paragraph at a time. The edit is refused when a match to replace
+    /// reaches into a field or an inline content control, or lies in a locked one.
+    ReplaceText {
+        /// A paragraph, table or cell path; `None` is the whole body (or the edited story).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        scope_path: Option<String>,
+        find: String,
+        /// With `regex`, `$1` and `${name}` stand for the groups of the match and `$$` for `$`.
+        replace: String,
+        #[cfg_attr(feature = "serde", serde(default))]
+        regex: bool,
+        #[cfg_attr(feature = "serde", serde(default = "default_true"))]
+        case_sensitive: bool,
+        /// Which match in document order, from 0; one that does not exist is an error. `None`
+        /// replaces every match and changes nothing when there is none.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        match_index: Option<usize>,
+    },
+    /// Formats characters of one paragraph: the matches of `find`, or `start_char..end_char`.
+    /// What `style` leaves `None` stays as it is. Refused where [`DocEdit::ReplaceText`] is.
+    FormatSpan {
+        target: String,
+        style: StyleRunPatch,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        find: Option<String>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        regex: bool,
+        #[cfg_attr(feature = "serde", serde(default = "default_true"))]
+        case_sensitive: bool,
+        /// As in [`DocEdit::ReplaceText`].
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        match_index: Option<usize>,
+        /// Offsets into [`ParagraphData::text`] in Unicode scalar values, from 0; the end is
+        /// excluded. Both or neither.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        start_char: Option<usize>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        end_char: Option<usize>,
     },
     /// Removes the paragraph. A section break it holds moves to the paragraph right before it;
     /// when no paragraph comes right before it the edit is refused.
@@ -3729,6 +3796,15 @@ pub struct EditOutcome {
     pub tracked_revisions_added: usize,
     pub signature_stripped: bool,
     pub created_paths: Vec<String>,
+    /// The paragraphs edits inserted, in the order of the edits, as `/body/p[@paraId=1A2B3C4D]`
+    /// (`/hdr/p[...]` and so on in a story). Unlike `created_paths` these stay right when a later
+    /// edit moves the paragraph. The
+    /// paragraphs in the cells a table edit adds get no id.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub created_para_id_paths: Vec<String>,
     /// Count of unsupported body revisions remaining after each bulk accept or reject, summed
     /// across the batch. Examples include `w:cellIns`, `w:cellDel`, `w:cellMerge` and `w:numberingChange`.
     #[cfg_attr(feature = "serde", serde(default))]

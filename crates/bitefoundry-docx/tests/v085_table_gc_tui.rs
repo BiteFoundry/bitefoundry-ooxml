@@ -218,6 +218,7 @@ mod tui {
     fn para(path: &str, s: &str) -> BodyBlock {
         BodyBlock::Paragraph(ParagraphData {
             path: path.to_string(),
+            para_id: None,
             style: None,
             heading_level: None,
             align: ParagraphAlign::Left,

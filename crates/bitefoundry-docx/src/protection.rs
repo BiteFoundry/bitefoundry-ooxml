@@ -180,6 +180,7 @@ fn classify(edit: &DocEdit) -> (Access, bool) {
         }
         DocEdit::SetParagraphProps { .. }
         | DocEdit::SetParagraphStyle { .. }
+        | DocEdit::FormatSpan { .. }
         | DocEdit::SetParagraphList { .. } => (Tracked, true),
         DocEdit::TableStyleCell { .. }
         | DocEdit::SetTableLayout { .. }
@@ -218,7 +219,8 @@ fn classify(edit: &DocEdit) -> (Access, bool) {
             Tracked,
             styled(runs) || align.is_some() || style_id.is_some() || list.is_some(),
         ),
-        DocEdit::DeleteParagraph { .. }
+        DocEdit::ReplaceText { .. }
+        | DocEdit::DeleteParagraph { .. }
         | DocEdit::DeleteTable { .. }
         | DocEdit::TableAddRow { .. }
         | DocEdit::TableDeleteRow { .. } => (Tracked, false),

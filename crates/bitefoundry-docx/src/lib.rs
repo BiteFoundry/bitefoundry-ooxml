@@ -24,6 +24,7 @@ pub mod numbering;
 mod orphan_gc;
 pub mod page_setup;
 mod para_box;
+mod para_id;
 pub mod protection;
 mod raw;
 pub mod reader;
@@ -269,6 +270,21 @@ impl DocxDocument {
     /// Resolves one semantic target inside `<w:body>`.
     pub fn get(&self, target: &DocTarget) -> Result<GetContent, DocxError> {
         reader::get_target(&self.blocks, target)
+    }
+
+    /// The present positional path of `target`: `/body/p[@paraId=1A2B3C4D]` (any case, the id
+    /// quoted or not) becomes `/body/p[7]` or `/body/tbl[1]/tr[2]/tc[1]/p[1]`, and what follows
+    /// the step, as in `/body/p[@paraId=1A2B3C4D]/sdt[1]`, is kept. Any other target comes back as
+    /// it is. Every edit resolves its own targets this way, on the document as the edits before
+    /// it left it.
+    pub fn resolve_para_id(&self, target: &str) -> Result<String, DocxError> {
+        para_id::resolve(target, "/body", || {
+            let mut found = Vec::new();
+            reader::visit(&self.blocks, &mut |p| {
+                found.extend(p.para_id.clone().map(|id| (p.path.clone(), id)));
+            });
+            Ok(found)
+        })
     }
 
     /// The direct formatting of the table at `table_path` and of its rows and cells that

@@ -80,6 +80,7 @@ dependencies = [
  "bitefoundry-xlsx",
  "quick-xml",
  "ratatui",
+ "regex",
  "serde",
  "unicode-width",
  "zip",

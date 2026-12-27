@@ -15,7 +15,7 @@ use crate::reader::{
 use crate::types::{
     DocEdit, DocTarget, DocxError, EditOptions, EditOutcome, HeaderFooterAction, ListSpec,
     ParagraphAlign, ParagraphIndent, ParagraphSpacing, PropChange, SdtInsertKind, SdtLock,
-    StyledRunInput, VertAlign,
+    StyleRunPatch, StyledRunInput, VertAlign,
 };
 use crate::DocxDocument;
 use bitefoundry_opc::{
@@ -25,11 +25,13 @@ use bitefoundry_opc::{
 };
 use quick_xml::escape::escape;
 use quick_xml::events::{BytesStart, Event};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+mod spans;
 
 pub(crate) fn apply_edits_bytes(
     doc: &DocxDocument,
@@ -114,6 +116,8 @@ pub(super) fn build_patch(
         list_groups: HashMap::new(),
         detached: Vec::new(),
         added_parts: Default::default(),
+        para_ids: HashMap::new(),
+        gave_para_id: false,
     };
     for edit in edits {
         let next_xml = batch.apply(&xml, edit)?;
@@ -168,6 +172,8 @@ fn is_story_edit_allowed(edit: &DocEdit) -> bool {
         | DocEdit::SetParagraphList { .. }
         | DocEdit::InsertParagraphAfter { .. }
         | DocEdit::DeleteParagraph { .. }
+        | DocEdit::ReplaceText { .. }
+        | DocEdit::FormatSpan { .. }
         | DocEdit::InsertTable { .. }
         | DocEdit::DeleteTable { .. }
         | DocEdit::TableAddRow { .. }
@@ -554,16 +560,33 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
             }
             return run_props.as_ref().map_or(Ok(()), |r| check_run(r));
         }
-        DocEdit::PatchStyleRun { props, .. } => {
-            return check_run(&StyledRunInput {
-                font: props.font.clone(),
-                east_asia_font: props.east_asia_font.clone(),
-                font_size_half_pt: props.font_size_half_pt,
-                color: props.color.clone(),
-                highlight: props.highlight.clone(),
-                ..StyledRunInput::default()
-            });
+        DocEdit::ReplaceText {
+            find,
+            replace,
+            regex,
+            case_sensitive,
+            match_index,
+            ..
+        } => {
+            spans::Find {
+                text: find,
+                regex: *regex,
+                case_sensitive: *case_sensitive,
+                match_index: *match_index,
+            }
+            .compile()?;
+            return check_chars(replace);
         }
+        DocEdit::FormatSpan { style, .. } if *style == Default::default() => {
+            return invalid("format_span has no style to set".into());
+        }
+        DocEdit::FormatSpan { style, .. } => {
+            if let Some(spans::Span::Found(find)) = format_target(edit)? {
+                find.compile()?;
+            }
+            return check_patch(style);
+        }
+        DocEdit::PatchStyleRun { props, .. } => return check_patch(props),
         DocEdit::SetDocDefaults {
             font,
             east_asia_font,
@@ -614,6 +637,32 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
         return invalid(format!("heading level {n} is not 1..=9"));
     }
     runs.iter().try_for_each(check_run)
+}
+
+/// What a [`DocEdit::FormatSpan`] formats; `None` for any other edit.
+fn format_target(edit: &DocEdit) -> Result<Option<spans::Span<'_>>, DocxError> {
+    let DocEdit::FormatSpan {
+        find,
+        regex,
+        case_sensitive,
+        match_index,
+        start_char,
+        end_char,
+        ..
+    } = edit
+    else {
+        return Ok(None);
+    };
+    if find.is_none() && match_index.is_some() {
+        return invalid("match_index needs find".into());
+    }
+    let find = find.as_deref().map(|text| spans::Find {
+        text,
+        regex: *regex,
+        case_sensitive: *case_sensitive,
+        match_index: *match_index,
+    });
+    spans::Span::new(find, *start_char, *end_char).map(Some)
 }
 
 /// The `ST_Underline` values.
@@ -668,6 +717,17 @@ fn check_run(run: &StyledRunInput) -> Result<(), DocxError> {
         return invalid(format!("underline style {u:?} is not an OOXML underline"));
     }
     Ok(())
+}
+
+fn check_patch(props: &StyleRunPatch) -> Result<(), DocxError> {
+    check_run(&StyledRunInput {
+        font: props.font.clone(),
+        east_asia_font: props.east_asia_font.clone(),
+        font_size_half_pt: props.font_size_half_pt,
+        color: props.color.clone(),
+        highlight: props.highlight.clone(),
+        ..StyledRunInput::default()
+    })
 }
 
 fn check_line_rule(spacing: Option<&ParagraphSpacing>) -> Result<(), DocxError> {
@@ -948,6 +1008,13 @@ pub(crate) struct Para {
     hidden: Vec<usize>,
     opaque: Option<usize>,
     text: Option<usize>,
+    /// open complex fields: the instruction so far, and whether the result of a page field shows
+    fields: Vec<(String, bool)>,
+    /// depth of the open `<w:instrText>`, and of the open `<w:fldSimple>` page field
+    instr: Option<usize>,
+    page_field: Option<usize>,
+    /// the characters of `old` a page field shows, which the reader's paragraph text leaves out
+    page_chars: Vec<usize>,
     /// `<w:drawing>` elements as the reader counts them: not those inside an opaque container
     drawings: Vec<Range<usize>>,
 }
@@ -1070,6 +1137,7 @@ impl Para {
             let id = attr(e, "id").unwrap_or_default();
             self.markers.push((local.to_string(), id, span.clone()));
         }
+        self.page_field_start(local, e, empty, depth, &parent);
         let rel = depth - self.depth;
         if let (Some(unit_depth), Some(unit)) = (self.cur, self.units.last_mut()) {
             if local == "fldChar" {
@@ -1157,6 +1225,37 @@ impl Para {
         self.names.push(local.to_string());
     }
 
+    /// Follows the page number fields as the reader does.
+    fn page_field_start(
+        &mut self,
+        local: &str,
+        e: &BytesStart,
+        empty: bool,
+        depth: usize,
+        parent: &str,
+    ) {
+        let page = |instr: &str| crate::headers_footers::parse_page_field_instr(instr).is_some();
+        match local {
+            "fldSimple" if !empty && attr(e, "instr").is_some_and(|i| page(&i)) => {
+                self.page_field = Some(depth);
+            }
+            "instrText" if !empty => self.instr = Some(depth),
+            "fldChar" if parent == "r" => match attr(e, "fldCharType").as_deref() {
+                Some("begin") => self.fields.push((String::new(), false)),
+                Some("separate") => {
+                    if let Some(field) = self.fields.last_mut() {
+                        field.1 = page(&field.0);
+                    }
+                }
+                Some("end") => {
+                    self.fields.pop();
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
     /// Adds one visible character to the open unit; `at` is the depth of the element it came from.
     fn ch(&mut self, c: char, raw: Range<usize>, at: usize) {
         let (k, direct) = (self.old.len(), self.cur.is_some_and(|d| d + 1 == at));
@@ -1164,6 +1263,9 @@ impl Para {
         let Some(unit) = self.units.last_mut() else {
             return;
         };
+        if self.page_field.is_some() || self.fields.iter().any(|f| f.1) {
+            self.page_chars.push(k);
+        }
         self.old.push(c);
         self.unit_of.push(index);
         unit.chars.end = k + 1;
@@ -1175,6 +1277,9 @@ impl Para {
     }
 
     fn chars(&mut self, text: &str) {
+        if let (Some(_), Some(field)) = (self.instr, self.fields.last_mut()) {
+            field.0.push_str(text);
+        }
         if let Some(depth) = self.text {
             text.chars().for_each(|c| self.ch(c, 0..0, depth));
         }
@@ -1189,6 +1294,8 @@ impl Para {
             }
         }
         self.text.take_if(|d| *d == depth);
+        self.instr.take_if(|d| *d == depth);
+        self.page_field.take_if(|d| *d == depth);
         if let (Some(unit_depth), Some(unit)) = (self.cur, self.units.last_mut()) {
             if depth == unit_depth {
                 (unit.raw.end, self.cur) = (span.end, None);
@@ -1329,10 +1436,25 @@ fn scan_with_links(
     edit_hyperlinks: bool,
     link_rels: HashMap<String, String>,
 ) -> Result<Scan, DocxError> {
+    let pick = |path: &str| target == Some(path);
+    let (mut found, mut paras) = scan_picked(xml, part, root, edit_hyperlinks, link_rels, pick)?;
+    found.para = paras.pop().map(|p| p.1);
+    Ok(found)
+}
+
+/// [`scan`] that splits every paragraph whose path `pick` takes, each with its block's index.
+fn scan_picked(
+    xml: &str,
+    part: &str,
+    root: EditRoot,
+    edit_hyperlinks: bool,
+    link_rels: HashMap<String, String>,
+    pick: impl Fn(&str) -> bool,
+) -> Result<(Scan, Vec<(usize, Para)>), DocxError> {
     let mut reader = xml_reader(xml);
     let (mut tracker, mut fld, mut open) = (root.tracker(), 0usize, Vec::new());
-    let (mut blocks, mut body, mut para, mut done) = (Vec::<Block>::new(), None, None, None);
-    let mut link_rels = Some(link_rels);
+    let (mut blocks, mut body, mut para) = (Vec::<Block>::new(), None, None);
+    let mut paras = Vec::new();
     loop {
         let start = reader.buffer_position() as usize;
         let (ns, event) = next(&mut reader, part)?;
@@ -1352,13 +1474,13 @@ fn scan_with_links(
                 }
                 let is_para = matches!(mark, Mark::Para(_));
                 if let Mark::Para(path) | Mark::Table(path) = mark {
-                    if is_para && target == Some(path.as_str()) {
+                    if is_para && pick(&path) {
                         para = Some(Para {
                             depth: tracker.depth,
                             open: span.clone(),
                             empty,
                             edit_hyperlinks,
-                            link_rels: link_rels.take().unwrap_or_default(),
+                            link_rels: link_rels.clone(),
                             ..Para::default()
                         });
                     }
@@ -1403,17 +1525,18 @@ fn scan_with_links(
             }
             if let Some(i) = open.pop_if(|_| is_block) {
                 (blocks[i].span.end, blocks[i].fld.1) = (span.end, fld);
-                if blocks[i].para && para.is_some() {
-                    done = para.take();
+                if blocks[i].para {
+                    paras.extend(para.take().map(|p| (i, p)));
                 }
             }
         }
     }
-    Ok(Scan {
+    let found = Scan {
         blocks,
         container: body,
-        para: done,
-    })
+        para: None,
+    };
+    Ok((found, paras))
 }
 
 // ---- applying ----
@@ -1450,6 +1573,10 @@ pub(crate) struct Batch<'a> {
     pub(crate) detached: Vec<crate::orphan_gc::DetachedCandidate>,
     /// What the batch's [`DocEdit::AddPart`]s created and no edit deleted since.
     pub(crate) added_parts: bitefoundry_opc::AddedParts,
+    /// by story part, every `w14:paraId` the batch has seen in it: one it deleted stays taken
+    pub(crate) para_ids: HashMap<String, BTreeSet<u32>>,
+    /// the running edit called [`Batch::new_para_id`]
+    gave_para_id: bool,
 }
 
 pub(crate) fn canonical(path: &str) -> Result<String, DocxError> {
@@ -2207,15 +2334,10 @@ impl Emit<'_, '_> {
         Ok(())
     }
 
-    fn flush(&mut self) -> Result<(), DocxError> {
-        let Some(p) = self.pending.take() else {
-            return Ok(());
-        };
-        self.link_wrapper(p.link)?;
-        self.wrapper(p.wrap)?;
-        let mut rpr = p.rpr;
+    /// `rpr` with the `<w:rPrChange>` that records `prev`, and ids no other run has.
+    fn recorded(&mut self, mut rpr: String, prev: Option<PrevRpr>) -> Result<String, DocxError> {
         // a pending record goes when the run looks as recorded again
-        let change = match p.prev {
+        let change = match prev {
             Some(PrevRpr::Record(c)) => {
                 let old = c.split_once('>').map_or("", |s| s.1);
                 let old = old.strip_suffix("</w:rPrChange>").unwrap_or(old);
@@ -2233,7 +2355,16 @@ impl Emit<'_, '_> {
             let open = rpr.strip_suffix("</w:rPr>").unwrap_or("<w:rPr>");
             rpr = format!("{open}{change}</w:rPr>");
         }
-        let rpr = self.unique(&rpr)?;
+        self.unique(&rpr)
+    }
+
+    fn flush(&mut self) -> Result<(), DocxError> {
+        let Some(p) = self.pending.take() else {
+            return Ok(());
+        };
+        self.link_wrapper(p.link)?;
+        self.wrapper(p.wrap)?;
+        let rpr = self.recorded(p.rpr, p.prev)?;
         let run = match p.mode {
             Mode::Text => run_xml(&rpr, &p.text, "t"),
             Mode::Ins => self.revision("ins", None)? + &run_xml(&rpr, &p.text, "t") + "</w:ins>",
@@ -2243,6 +2374,25 @@ impl Emit<'_, '_> {
         };
         self.out.push_str(&run);
         Ok(())
+    }
+
+    /// [`Emit::put`] for a run child that is kept as written: a run of its own around `raw`.
+    fn element(
+        &mut self,
+        mode: Mode,
+        link: Option<LinkOut>,
+        wrap: Option<usize>,
+        rpr: String,
+        prev: Option<PrevRpr>,
+        raw: &str,
+    ) -> Result<(), DocxError> {
+        self.flush()?;
+        let run = format!("<w:r>{}{raw}</w:r>", self.recorded(rpr, prev)?);
+        let run = match mode {
+            Mode::Del => self.revision("del", None)? + &run + "</w:del>",
+            _ => run,
+        };
+        self.raw(link, wrap, &run)
     }
 }
 
@@ -2636,8 +2786,66 @@ impl Batch<'_> {
         result
     }
 
+    /// The attribute that gives the paragraph this edit inserts into `xml` an id the part has not
+    /// used, which the outcome's `created_para_id_paths` reports.
+    fn new_para_id(&mut self, xml: &str) -> Result<String, DocxError> {
+        self.gave_para_id = true;
+        let used = self.para_ids.entry(self.part.clone()).or_default();
+        used.extend(crate::para_id::used(xml, &self.part)?);
+        let id = crate::para_id::fresh(used);
+        used.insert(id);
+        let path = format!("{}/p[@paraId={id:08X}]", self.root.prefix());
+        self.outcome.created_para_id_paths.push(path);
+        Ok(format!(r#" w14:paraId="{id:08X}""#))
+    }
+
+    /// Runs `edit` with every `p[@paraId=...]` it names resolved against `xml`.
     fn apply(&mut self, xml: &str, edit: &DocEdit) -> Result<String, DocxError> {
+        let outer = std::mem::replace(&mut self.gave_para_id, false);
+        let mut own;
+        let edit = match edit {
+            DocEdit::RawSet(..)
+            | DocEdit::AddPart(..)
+            | DocEdit::EditHeaderFooter { .. }
+            | DocEdit::EditNoteStory { .. } => edit,
+            _ => {
+                own = edit.clone();
+                for target in crate::para_id::targets_mut(&mut own) {
+                    let ids = || crate::para_id::paragraphs(xml, &self.part, self.root);
+                    *target = crate::para_id::resolve(target, self.root.prefix(), ids)?;
+                }
+                &own
+            }
+        };
+        let mut out = self.apply_resolved(xml, edit)?;
+        if std::mem::replace(&mut self.gave_para_id, outer) {
+            crate::para_id::bind_w14(&mut out, &self.part, self.root.names().2)?;
+        }
+        Ok(out)
+    }
+
+    fn apply_resolved(&mut self, xml: &str, edit: &DocEdit) -> Result<String, DocxError> {
         match edit {
+            DocEdit::ReplaceText {
+                scope_path,
+                find,
+                replace,
+                regex,
+                case_sensitive,
+                match_index,
+            } => {
+                let find = spans::Find {
+                    text: find,
+                    regex: *regex,
+                    case_sensitive: *case_sensitive,
+                    match_index: *match_index,
+                };
+                self.replace_text(xml, scope_path.as_deref(), &find, replace)
+            }
+            DocEdit::FormatSpan { target, style, .. } => match format_target(edit)? {
+                Some(span) => self.format_span(xml, target, &span, style),
+                None => Ok(xml.to_string()),
+            },
             DocEdit::RawSet(op) => crate::raw::raw_set(self, xml, op),
             DocEdit::AddPart(op) => {
                 crate::raw::add_part(self, xml, op)?;
@@ -2812,7 +3020,8 @@ impl Batch<'_> {
                 }
                 let created = insert.created_path.clone();
                 self.outcome.created_paths.push(created.clone());
-                let mut out = insert.splice(xml, format!("<w:p>{ppr}{body}</w:p>"));
+                let id = self.new_para_id(xml)?;
+                let mut out = insert.splice(xml, format!("<w:p{id}>{ppr}{body}</w:p>"));
                 if let Some(id) = style_id {
                     out = crate::styles_edit::set_paragraph_style(self, &out, &created, id)?;
                 }
@@ -3076,7 +3285,8 @@ impl Batch<'_> {
                     alt_name.as_deref(),
                 )?;
                 self.outcome.created_paths.push(insert.created_path.clone());
-                Ok(insert.splice(xml, format!("<w:p>{run}</w:p>")))
+                let id = self.new_para_id(xml)?;
+                Ok(insert.splice(xml, format!("<w:p{id}>{run}</w:p>")))
             }
             DocEdit::InsertInlineImage {
                 path,
@@ -3456,7 +3666,8 @@ impl Batch<'_> {
                 let found = scan(xml, &self.part, self.root, None)?;
                 let insert = self.insertion(xml, &found, after_path, true)?;
                 self.outcome.created_paths.push(insert.created_path.clone());
-                Ok(insert.splice(xml, field))
+                let open = format!("<w:p{}>", self.new_para_id(xml)?);
+                Ok(insert.splice(xml, field.replacen("<w:p>", &open, 1)))
             }
             DocEdit::InsertSdt {
                 after_path,
@@ -3499,9 +3710,10 @@ impl Batch<'_> {
                     }
                     None => {
                         let insert = self.insertion(xml, &found, after_path, true)?;
+                        let para = format!("<w:p{}>{sdt}</w:p>", self.new_para_id(xml)?);
                         vec![(
                             insert.span,
-                            format!("{}<w:p>{sdt}</w:p>{}", insert.wrap_open, insert.wrap_close),
+                            format!("{}{para}{}", insert.wrap_open, insert.wrap_close),
                         )]
                     }
                 };

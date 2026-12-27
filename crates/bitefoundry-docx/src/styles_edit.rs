@@ -435,7 +435,12 @@ pub(crate) fn patch_style_run(
     commit(batch, staged)
 }
 
-fn patch_rpr(raw: Option<&str>, part: &str, p: &StyleRunPatch) -> Result<String, DocxError> {
+/// `raw`, a `<w:rPr>` without its `<w:rPrChange>`, with what `p` sets.
+pub(crate) fn patch_rpr(
+    raw: Option<&str>,
+    part: &str,
+    p: &StyleRunPatch,
+) -> Result<String, DocxError> {
     let kids = children(raw.unwrap_or_default(), part)?;
     let old = |name: &str| kids.iter().find(|k| k.name == name);
     let mut sets = Vec::new();
