@@ -65,6 +65,19 @@ pub struct WorkingParts<'a> {
     /// Stages and removals so far, and each pending part's count at its last one.
     puts: u64,
     stamps: BTreeMap<String, u64>,
+    /// What the batch's [crate::PptxEdit::AddPart]s created and no edit deleted since.
+    pub(crate) added: opc::AddedParts,
+}
+impl opc::PartView for WorkingParts<'_> {
+    fn stored_name(&self, name: &str) -> Option<String> {
+        self.has_part(name).then(|| self.key(name).to_owned())
+    }
+    fn part_bytes(&self, name: &str) -> std::result::Result<Vec<u8>, opc::OpcError> {
+        self.read(name).map_err(|e| opc::OpcError::Raw {
+            part: name.into(),
+            message: e.to_string(),
+        })
+    }
 }
 impl<'a> WorkingParts<'a> {
     pub fn new(pkg: &'a OpcPackage) -> Self {
@@ -74,6 +87,7 @@ impl<'a> WorkingParts<'a> {
             pending: BTreeMap::new(),
             puts: 0,
             stamps: BTreeMap::new(),
+            added: Default::default(),
         }
     }
     pub(crate) fn with_cache(
@@ -186,6 +200,9 @@ impl<'a> WorkingParts<'a> {
     }
     fn put(&mut self, part: &str, data: Option<Vec<u8>>) {
         let key = self.key(part).to_owned();
+        if data.is_none() {
+            self.added.part_removed(&key);
+        }
         self.puts += 1;
         self.stamps.insert(key.clone(), self.puts);
         self.pending.insert(key, data);

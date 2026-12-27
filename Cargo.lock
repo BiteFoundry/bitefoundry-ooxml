@@ -90,6 +90,7 @@ name = "bitefoundry-opc"
 version = "0.21.2"
 dependencies = [
  "quick-xml",
+ "serde",
  "zip",
 ]
 

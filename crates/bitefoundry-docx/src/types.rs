@@ -2644,6 +2644,10 @@ pub struct DocDefaults {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(tag = "op", rename_all = "snake_case"))]
 pub enum DocEdit {
+    /// Change one element of any part's XML. Refused on a protected document.
+    RawSet(bitefoundry_opc::RawSet),
+    /// Add a part and its relationship, whose id later [`DocEdit::RawSet`]s can write.
+    AddPart(bitefoundry_opc::AddPart),
     /// Edit one slot in isolation. An omitted section selects the final section.
     EditHeaderFooter {
         section_index: Option<usize>,

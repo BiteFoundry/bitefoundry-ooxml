@@ -25,6 +25,7 @@ mod orphan_gc;
 pub mod page_setup;
 mod para_box;
 pub mod protection;
+mod raw;
 pub mod reader;
 pub mod revisions;
 mod sanitize;
@@ -42,7 +43,9 @@ pub mod watermark;
 #[cfg(feature = "tui")]
 pub mod tui;
 
-pub use bitefoundry_opc::OpcConfig;
+pub use bitefoundry_opc::{
+    AddPart, OpcConfig, RawAction, RawSet, RawXml, ValidationIssue, ValidationReport,
+};
 pub use fields::{FieldItem, FieldKind};
 pub use layout_fields::{
     LayoutFieldValues, LayoutRefreshOutcome, PreservedToc, PreservedTocReason, StoryPageValues,
@@ -54,6 +57,7 @@ pub use markdown_io::{
 };
 pub use math::{latex_to_omml, nodes_to_latex, nodes_to_omml, omml_to_latex, parse_latex};
 pub use merge::{MergeOptions, MergeOutcome};
+pub use raw::validate;
 pub use sanitize::{SanitizeOptions, SanitizeOutcome};
 pub use symbols::map_sym;
 pub use table_ops::{resolve_table_footprints, CellFootprint};
@@ -219,6 +223,21 @@ impl DocxDocument {
     /// Reads raw bytes of an internal OPC part (e.g. `"word/media/image1.png"`).
     pub fn read_part_bytes(&self, part: &str) -> Result<Vec<u8>, DocxError> {
         Ok(self.package.read_part(part)?)
+    }
+
+    /// The XML of any part, or the elements an XPath selects in it; see
+    /// [`bitefoundry_opc::raw_xml`].
+    pub fn raw_xml(
+        &self,
+        part_path: &str,
+        xpath: Option<&str>,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<RawXml, DocxError> {
+        let package = &self.package;
+        Ok(bitefoundry_opc::raw_xml(
+            package, part_path, xpath, offset, limit,
+        )?)
     }
 
     /// Main WordprocessingML part path resolved from `_rels/.rels` (e.g. `"word/document.xml"`).

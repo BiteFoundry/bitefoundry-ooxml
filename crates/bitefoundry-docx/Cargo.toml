@@ -8,7 +8,7 @@ description = "Lossless pure-Rust ISO/IEC 29500 (.docx/.docm) document reader, r
 
 [features]
 default = []
-serde = ["dep:serde"]
+serde = ["dep:serde", "bitefoundry-opc/serde"]
 tui = ["dep:ratatui", "dep:unicode-width", "dep:bitefoundry-theme"]
 
 [dependencies]

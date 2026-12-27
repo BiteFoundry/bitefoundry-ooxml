@@ -212,6 +212,8 @@ pub(crate) struct WorkingParts<'a> {
     pub(crate) trace: Option<EditTrace>,
     /// 1-based index of the edit being applied, for `trace`.
     pub(crate) edit: usize,
+    /// What the batch's [`XlsxEdit::AddPart`]s created and no edit deleted since.
+    pub(crate) added: opc::AddedParts,
 }
 
 impl<'a> WorkingParts<'a> {
@@ -225,6 +227,7 @@ impl<'a> WorkingParts<'a> {
             sst_items_changed: false,
             trace: None,
             edit: 0,
+            added: Default::default(),
         }
     }
     pub(crate) fn record(&mut self, event: impl FnOnce(usize) -> TraceEvent) {
@@ -260,6 +263,7 @@ impl<'a> WorkingParts<'a> {
         self.parts.insert(path.into(), Some(x.into()));
     }
     pub(crate) fn remove(&mut self, path: &str) {
+        self.added.part_removed(path);
         self.dirty.insert(path.into());
         if self.package.has_part(path) {
             self.parts.insert(path.into(), None);

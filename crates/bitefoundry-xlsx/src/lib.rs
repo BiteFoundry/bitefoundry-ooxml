@@ -6,6 +6,7 @@ pub mod coords;
 pub mod format;
 pub mod page_setup;
 pub mod patch;
+mod raw;
 pub mod reader;
 pub mod review;
 pub mod rules;
@@ -21,8 +22,10 @@ pub mod calc;
 #[cfg(feature = "tui")]
 pub mod tui;
 
+pub use bitefoundry_opc::{AddPart, RawAction, RawSet, RawXml, ValidationIssue, ValidationReport};
 pub use format::format_excel_date;
 pub use patch::{AppliedBatch, BatchReplay};
+pub use raw::validate;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 pub use types::*;

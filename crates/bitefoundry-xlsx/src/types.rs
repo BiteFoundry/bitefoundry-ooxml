@@ -923,6 +923,10 @@ pub enum ClearKind {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[allow(clippy::large_enum_variant)] // Keep the public Format patch inline.
 pub enum XlsxEdit {
+    /// Change one element of any part's XML. Taking a sheet out needs [`SheetEdit::Delete`].
+    RawSet(bitefoundry_opc::RawSet),
+    /// Add a part and its relationship, whose id later [`XlsxEdit::RawSet`]s can write.
+    AddPart(bitefoundry_opc::AddPart),
     Set {
         sheet_id: u32,
         coord: CellCoord,

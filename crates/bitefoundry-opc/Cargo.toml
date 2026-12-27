@@ -6,6 +6,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+serde = ["dep:serde"]
+
 [dependencies]
 quick-xml.workspace = true
+serde = { workspace = true, optional = true }
 zip.workspace = true

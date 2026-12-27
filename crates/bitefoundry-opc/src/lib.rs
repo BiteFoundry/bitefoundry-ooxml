@@ -40,9 +40,18 @@ use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
+mod raw;
 mod rels_audit;
+mod validate;
 
+pub use raw::{
+    add_part, check_xml, raw_xml, xml_attributes, AddPart, AddedPart, AddedParts, PartView,
+    RawAction, RawChange, RawSet, RawXml,
+};
 pub use rels_audit::{RelationshipIssue, RelationshipIssueKind};
+pub use validate::{
+    rel_target, validate_package, validate_package_with, ValidationIssue, ValidationReport,
+};
 
 /// Default total number of bytes all entries of one package may inflate to (512 MiB).
 pub const DEFAULT_MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
@@ -121,6 +130,8 @@ pub enum OpcError {
     },
     /// The part is not well-formed XML.
     Xml { part: String, message: String },
+    /// A raw XML operation on the part cannot be done: its xpath or arguments do not fit.
+    Raw { part: String, message: String },
 }
 
 impl fmt::Display for OpcError {
@@ -163,6 +174,7 @@ impl fmt::Display for OpcError {
             Self::PartNotFound(part) => write!(f, "part {part:?} not found in package"),
             Self::InvalidUtf8 { part, source } => write!(f, "{part}: not UTF-8: {source}"),
             Self::Xml { part, message } => write!(f, "{part}: malformed XML: {message}"),
+            Self::Raw { part, message } => write!(f, "{part}: {message}"),
         }
     }
 }

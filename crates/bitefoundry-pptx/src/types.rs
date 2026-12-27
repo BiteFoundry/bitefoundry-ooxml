@@ -1230,6 +1230,10 @@ struct CoreFields {
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PptxEdit {
+    /// Change one element of any part's XML. Taking a slide out of the deck needs DeleteSlide.
+    RawSet(bitefoundry_opc::RawSet),
+    /// Add a part and its relationship, whose id later RawSet edits can write.
+    AddPart(bitefoundry_opc::AddPart),
     SetCoreProperties(#[cfg_attr(feature = "serde", serde(with = "CoreFields"))] CoreProperties),
     AddSlide {
         index: usize,
