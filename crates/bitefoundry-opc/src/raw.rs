@@ -883,7 +883,7 @@ pub fn raw_xml(
         xml: text.chars().take(end).skip(offset).collect(),
         matches: spans.len(),
         total_chars,
-        next_offset: (end < total_chars).then_some(end),
+        next_offset: (end > offset && end < total_chars).then_some(end),
         spans,
     })
 }

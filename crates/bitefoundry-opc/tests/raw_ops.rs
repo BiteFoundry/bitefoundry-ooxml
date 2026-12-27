@@ -114,6 +114,11 @@ fn offset_and_limit_cut_characters() {
         (cut.xml.as_str(), cut.total_chars, cut.next_offset),
         ("가나", 14, Some(5))
     );
+    let zero = read(Some(3), Some(0));
+    assert_eq!(
+        (zero.xml.as_str(), zero.total_chars, zero.next_offset),
+        ("", 14, None)
+    );
     assert_eq!(read(Some(5), Some(99)).xml, "다<b/></a>");
     assert_eq!(read(Some(99), None).xml, "");
 }
