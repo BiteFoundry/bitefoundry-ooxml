@@ -810,7 +810,7 @@ fn image_size_follows_the_request_and_keeps_the_aspect_ratio() {
         assert_eq!((p[0].4, p[0].5), shown);
         assert_eq!(p[0].3.as_deref(), Some("도면 \"A\" & <B>"));
         assert!(xml.contains(r#"name="도면 &quot;A&quot; &amp; &lt;B&gt;" descr="도면 &quot;A&quot; &amp; &lt;B&gt;"/>"#));
-        assert!(xml.contains("<w:body><w:p><w:r><w:drawing>"));
+        assert!(xml.contains(r#"<w:body><w:p w14:paraId="00000001"><w:r><w:drawing>"#));
     }
     for (width, height) in [(Some(0), None), (None, Some(0)), (Some(0), Some(5))] {
         let err = fail(&blank, sized(width, height));

@@ -548,6 +548,15 @@ impl Scan {
             // the next paragraph's own mark revisions stay pending on the joined paragraph
             let marks = self.revs.iter().filter(|m| m.kind == Kind::Mark(j));
             edits.push((r.full(), marks.map(|m| &xml[m.full()]).collect()));
+            // of a paragraph that goes whole, not even its `w14:paraId` stays on the next one
+            let from = a.ppr.as_ref().map_or(a.open.end, |ppr| ppr.end);
+            let left = &xml[from..a.close.start];
+            if !r.del || !(left.contains(":r>") || left.contains(":r ")) {
+                let open = &xml[b.open.clone()];
+                let open = open.strip_suffix("/>").map(|tag| format!("{tag}>"));
+                let open = open.unwrap_or_else(|| xml[b.open.clone()].to_string());
+                edits.push((a.open.clone(), open));
+            }
             if let (None, Some(sect)) = (&a.sect, &b.sect) {
                 edits.push((a.tail..a.tail, xml[sect.clone()].to_string()));
             }

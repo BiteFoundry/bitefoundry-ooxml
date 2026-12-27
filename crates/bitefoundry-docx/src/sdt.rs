@@ -11,7 +11,7 @@
 //! Setting a value rewrites the control's state in `<w:sdtPr>` and the text of its first text
 //! run; the run's `<w:rPr>`, the paragraph and everything outside the control stay as written.
 
-use crate::edit::{check_chars, invalid, replace_xml_attr, splice, Batch, EditRoot};
+use crate::edit::{check_chars, invalid, replace_xml_attr, splice, Batch, Block, EditRoot};
 use crate::fields::{esc_attr, evaluate_date, run_xml};
 use crate::page_setup::{children, on, Kid};
 use crate::reader::{attr, decode_ref, is_opaque, next, xml_err, xml_reader, Mark, Ns, Tracker};
@@ -483,6 +483,30 @@ pub(crate) fn guard_block_edit(
     span: &Range<usize>,
 ) -> Result<bool, DocxError> {
     let sdts = scan(xml, part, root)?;
+    let Some(content) = editable_around(&sdts, path, span)? else {
+        return Ok(false);
+    };
+    let kids = kids_at(xml, part, content)?;
+    Ok(matches!(kids.as_slice(), [only] if only.range == *span))
+}
+
+/// [`guard_block_edit`] for many blocks at once.
+pub(crate) fn guard_block_edits<'b>(
+    xml: &str,
+    part: &str,
+    root: EditRoot,
+    mut blocks: impl Iterator<Item = &'b Block>,
+) -> Result<(), DocxError> {
+    let sdts = scan(xml, part, root)?;
+    blocks.try_for_each(|b| editable_around(&sdts, &b.path, &b.span).map(|_| ()))
+}
+
+/// The content of the innermost block control around `span`, once none around it refuses edits.
+fn editable_around(
+    sdts: &[RawSdt],
+    path: &str,
+    span: &Range<usize>,
+) -> Result<Option<Range<usize>>, DocxError> {
     let around = sdts.iter().filter(|s| {
         let content = s.content.as_ref();
         s.level == Level::Block
@@ -507,11 +531,7 @@ pub(crate) fn guard_block_edit(
             c.target
         ));
     }
-    let Some(content) = innermost else {
-        return Ok(false);
-    };
-    let kids = kids_at(xml, part, content)?;
-    Ok(matches!(kids.as_slice(), [only] if only.range == *span))
+    Ok(innermost)
 }
 
 fn content_locked(lock: SdtLock) -> bool {

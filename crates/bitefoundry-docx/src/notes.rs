@@ -3,7 +3,7 @@
 use crate::comments::splice_at_char_outside_fields;
 use crate::edit::{canonical, invalid, run_xml, scan, splice, Batch, EditRoot, REL};
 use crate::reader::{
-    attr, next, parse_story_blocks, related_part, xml_err, xml_reader, Ns, Styles,
+    attr, next, parse_story_blocks, related_part, xml_err, xml_reader, Ns, Styles, W14_NS,
 };
 use crate::types::{BodyBlock, DocxError, InlineSegment, NoteItem, NoteKind};
 use bitefoundry_opc::{resolve_rel_target, strip_utf8_bom, OpcPackage};
@@ -514,9 +514,16 @@ pub(crate) fn apply_edit_story(
         NoteKind::Endnote => EditRoot::Endnote,
     };
     let mut part = load(batch, tag)?;
-    let (els, decls) = note_els(&part.xml, &part.name, tag)?;
+    let (els, mut decls) = note_els(&part.xml, &part.name, tag)?;
     let el = user_note(els, tag, id)?;
     batch.sync_ids(&part.xml, &part.name)?;
+    // the edits see one note only: they get the ids of the others, and the prefix new ids need
+    let ids = crate::para_id::used(&part.xml, &part.name)?;
+    let known = batch.para_ids.entry(part.name.clone()).or_default();
+    known.extend(ids);
+    if !decls.iter().any(|d| d.0 == "xmlns:w14") {
+        decls.push(("xmlns:w14".into(), W14_NS.into()));
+    }
     let attrs: String = decls
         .iter()
         .map(|(k, v)| format!(r#" {k}="{v}""#))
@@ -529,6 +536,9 @@ pub(crate) fn apply_edit_story(
     let out = batch.apply_story(&part.name, root, part.bom.len(), offset, wrapped, edits)?;
     part.xml
         .replace_range(el.span, &out[open.len()..out.len() - close.len()]);
+    if out.contains(" w14:") {
+        crate::para_id::bind_w14(&mut part.xml, &part.name, &format!("{tag}s"))?;
+    }
     save(batch, tag, part)?;
     Ok(xml.to_string())
 }

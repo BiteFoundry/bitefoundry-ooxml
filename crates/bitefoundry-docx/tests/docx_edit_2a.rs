@@ -758,7 +758,7 @@ fn inserts_after_tables_and_in_cells_and_sole_paragraphs_survive_deletion() {
         xml.contains("<w:tr><w:tc><w:p/></w:tc><w:tc>"),
         "sole cell paragraph becomes empty"
     );
-    assert!(xml.contains(r#"</w:tbl><w:p><w:r><w:t xml:space="preserve">표 다음</w:t></w:r></w:p><w:p><mc:AlternateContent>"#));
+    assert!(xml.contains(r#"</w:tbl><w:p w14:paraId="00000001"><w:r><w:t xml:space="preserve">표 다음</w:t></w:r></w:p><w:p><mc:AlternateContent>"#));
     assert!(xml.ends_with(r#"끝</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#));
     let out = open_bytes(bytes);
     assert_eq!(out.outline().table_count, 1);

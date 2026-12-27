@@ -13,7 +13,6 @@ use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::ops::Range;
 
-const W14: &str = r#" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#;
 const WML_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml";
 
 /// A comments part this module creates: file name next to the main part, relationship type,
@@ -415,25 +414,14 @@ fn fresh_para_id(c: &Part, x: &Part) -> Result<String, DocxError> {
     let mut used = elements(&c.xml, &c.name, &["p"])?;
     used.extend(elements(&x.xml, &x.name, &["commentEx"])?);
     let used = used.iter().filter_map(|e| e.get("paraId"));
-    let used: Vec<u32> = used
+    let used = used
         .filter_map(|v| u32::from_str_radix(v, 16).ok())
         .collect();
-    let max = used.iter().copied().max().unwrap_or(0);
-    let id = match max {
-        0x7FFF_FFFF.. => (1..).find(|n| !used.contains(n)).unwrap_or(1),
-        _ => max + 1,
-    };
-    Ok(format!("{id:08X}"))
+    Ok(format!("{:08X}", crate::para_id::fresh(&used)))
 }
 
-/// Declares the `w14` prefix on a `<w:comments>` root that does not have it.
 fn bind_w14(c: &mut Part) -> Result<(), DocxError> {
-    let open = root(&c.xml, &c.name, "comments")?.open;
-    if !c.xml[open.clone()].contains("xmlns:w14=") {
-        let at = open.start + name_end(&c.xml[open]);
-        c.xml.insert_str(at, W14);
-    }
-    Ok(())
+    crate::para_id::bind_w14(&mut c.xml, &c.name, "comments")
 }
 
 /// Writes the `<w15:commentEx>` of `pid`; a `None` parent or state keeps what is there.

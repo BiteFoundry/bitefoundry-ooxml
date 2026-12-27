@@ -138,9 +138,11 @@ fn apply(
     (xml, out, outcome)
 }
 
-/// The n-th (1-based) `<w:p>...</w:p>` of a main part without nested paragraphs.
+/// The n-th (1-based) `<w:p ...>...</w:p>` of a main part without nested paragraphs.
 fn p_xml(xml: &str, n: usize) -> &str {
-    let start = xml.match_indices("<w:p>").nth(n - 1).unwrap().0;
+    let tag = |at: &usize| xml[at + 4..].starts_with(['>', ' ']);
+    let mut starts = xml.match_indices("<w:p").map(|m| m.0).filter(tag);
+    let start = starts.nth(n - 1).unwrap();
     &xml[start..start + xml[start..].find("</w:p>").unwrap() + 6]
 }
 
@@ -491,6 +493,7 @@ fn track_all_changes_records_set_insert_and_delete_on_plain_paragraphs() {
         "unique and rising in document order"
     );
     assert_eq!(outcome.created_paths, ["/body/p[2]"]);
+    assert_eq!(outcome.created_para_id_paths, ["/body/p[@paraId=00000001]"]);
 
     let p1 = p_xml(&xml, 1);
     assert!(p1.contains(&format!(
@@ -499,7 +502,7 @@ fn track_all_changes_records_set_insert_and_delete_on_plain_paragraphs() {
     assert_eq!(
         p_xml(&xml, 2),
         format!(
-            r#"<w:p><w:pPr><w:rPr><w:ins w:id="3" {BY}/></w:rPr></w:pPr><w:ins w:id="4" {BY}><w:r><w:t xml:space="preserve">새 문단</w:t></w:r></w:ins></w:p>"#
+            r#"<w:p w14:paraId="00000001"><w:pPr><w:rPr><w:ins w:id="3" {BY}/></w:rPr></w:pPr><w:ins w:id="4" {BY}><w:r><w:t xml:space="preserve">새 문단</w:t></w:r></w:ins></w:p>"#
         )
     );
     assert_eq!(
@@ -513,6 +516,8 @@ fn track_all_changes_records_set_insert_and_delete_on_plain_paragraphs() {
     assert_eq!(para(&out, "/body/p[1]").text, "갑은 병에게 지급한다");
     let p2 = para(&out, "/body/p[2]");
     assert!(p2.has_revisions && p2.text == "새 문단");
+    assert_eq!(p2.para_id.as_deref(), Some("00000001"));
+    assert_eq!(para(&out, "/body/p[1]").para_id, None);
     let p3 = para(&out, "/body/p[3]");
     assert!(p3.has_revisions && p3.text.is_empty());
     let found: Vec<_> = out

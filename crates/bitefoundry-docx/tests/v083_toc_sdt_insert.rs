@@ -112,7 +112,7 @@ fn insert_toc_makes_a_field_that_toc_update_fills() {
     assert_eq!(created, ["/body/p[2]", "/body/p[1]"]);
     let main = main_part(&doc);
     assert!(main.contains(
-        r#"<w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z \u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#
+        r#"<w:body><w:p w14:paraId="00000002"><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z \u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#
     ));
     assert!(!main.contains("w:dirty") && !main.contains("<w:sdt"));
     let info = doc.inspect_toc().unwrap();
@@ -345,12 +345,13 @@ fn insert_sdt_writes_sdt_pr_in_schema_order_and_declares_w14_on_the_checkbox() {
     assert_eq!(created, ["/body/p[2]/sdt[1]", "/body/p[1]/sdt[1]"]);
     let main = main_part(&doc);
     assert!(main.contains(
-        r#"<w:p><w:sdt><w:sdtPr><w:alias w:val="고객 &quot;명&quot;"/><w:tag w:val="a&lt;b"/><w:id w:val="1"/><w:lock w:val="sdtLocked"/><w:showingPlcHdr/><w:text/></w:sdtPr><w:sdtContent><w:r><w:t xml:space="preserve">입력</w:t></w:r></w:sdtContent></w:sdt></w:p>"#
+        r#"<w:p w14:paraId="00000001"><w:sdt><w:sdtPr><w:alias w:val="고객 &quot;명&quot;"/><w:tag w:val="a&lt;b"/><w:id w:val="1"/><w:lock w:val="sdtLocked"/><w:showingPlcHdr/><w:text/></w:sdtPr><w:sdtContent><w:r><w:t xml:space="preserve">입력</w:t></w:r></w:sdtContent></w:sdt></w:p>"#
     ));
     assert!(main.contains(
         r#"<w:id w:val="2"/><w14:checkbox xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w14:checked w14:val="0"/>"#
     ));
-    assert!(!main[..main.find("<w:body>").unwrap()].contains("xmlns:w14"));
+    // the root declares it once more, for the ids of the inserted paragraphs
+    assert!(main[..main.find("<w:body>").unwrap()].contains("xmlns:w14"));
     let named = &doc.sdts()[1];
     assert_eq!(named.alias.as_deref(), Some("고객 \"명\""));
     assert_eq!(
