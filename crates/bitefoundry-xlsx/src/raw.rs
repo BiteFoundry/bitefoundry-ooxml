@@ -39,7 +39,9 @@ pub(crate) fn raw_set(
     opts: EditOptions,
 ) -> Result<(), XlsxError> {
     check_protection(w, wb, op.part_path.trim_start_matches('/'), opts)?;
-    let change = w.added.raw_set(&*w, index, op)?;
+    let names = w.package.entry_names().iter().chain(w.parts.keys());
+    let names = names.filter(|p| w.has(p)).cloned();
+    let change = w.added.raw_set(&*w, names, index, op)?;
     if change.drops_macros {
         let why = "raw_set cannot take the workbook's macros away";
         return Err(XlsxError::UnsupportedStructuralOp(why.into()));
@@ -50,26 +52,45 @@ pub(crate) fn raw_set(
     let before = lists_sheets.then(|| listed(w, book)).transpose()?;
     w.put(&change.part, change.bytes);
     if let Some(before) = before {
-        if !before.is_subset(&listed(w, book)?) {
-            let why = "raw_set would detach a sheet; use SheetEdit::Delete";
+        let (after, base) = (
+            listed(w, book)?,
+            listed(&WorkingParts::new(w.package), book)?,
+        );
+        let leads = |sheets: &BTreeSet<Listed>, part: &Option<_>| {
+            sheets.iter().filter(|s| s.1 == *part).count()
+        };
+        let kept = |sheet: &Listed| {
+            let (id, part) = sheet;
+            // the entry of a sheet this batch adds may name the part of another one until it
+            // takes its own
+            let borrows = !base.contains(sheet) && leads(&before, part) > 1;
+            let free = part.is_none() || (borrows && leads(&after, part) > 0);
+            after.contains(sheet) || (free && after.iter().any(|s| s.0 == *id))
+        };
+        if !before.iter().all(kept) {
+            let why = "raw_set would detach a sheet or lead it to another part; use \
+                       SheetEdit::Delete to remove one";
             return Err(XlsxError::UnsupportedStructuralOp(why.into()));
         }
     }
     Ok(())
 }
 
-/// Every id of the sheet list and every part it leads to, with the kind of sheet: chart, dialog
-/// and macro sheets too. All have to stay, as `SheetEdit::Delete` also rewrites what refers to a
-/// sheet.
-fn listed(w: &WorkingParts, book: &str) -> Result<BTreeSet<(String, String)>, XlsxError> {
+/// The id of a sheet, and the kind and name of the part it leads to.
+type Listed = (String, Option<(String, String)>);
+
+/// Every entry of the sheet list: chart, dialog and macro sheets too. All have to stay with their
+/// parts, as `SheetEdit::Delete` also rewrites what refers to a sheet.
+fn listed(w: &WorkingParts, book: &str) -> Result<BTreeSet<Listed>, XlsxError> {
     let rels = w.rels(book)?;
     let mut found = BTreeSet::new();
     for sheet in xml_attributes(book, w.xml(book)?.as_bytes(), SHEETS, &["sheetId", "r:id"])? {
-        if let Some(rel) = rels.iter().find(|r| Some(&r.id) == sheet[1].as_ref()) {
+        let rel = rels.iter().find(|r| Some(&r.id) == sheet[1].as_ref());
+        let part = rel.map(|rel| -> Result<_, XlsxError> {
             let kind = rel.rel_type.rsplit('/').next().unwrap_or_default();
-            found.insert((kind.into(), resolve_rel_target(book, &rel.target)?));
-        }
-        found.extend(sheet[0].clone().map(|id| ("sheetId".into(), id)));
+            Ok((kind.to_owned(), resolve_rel_target(book, &rel.target)?))
+        });
+        found.insert((sheet[0].clone().unwrap_or_default(), part.transpose()?));
     }
     Ok(found)
 }

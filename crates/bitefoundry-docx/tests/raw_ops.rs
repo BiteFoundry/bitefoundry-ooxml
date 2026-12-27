@@ -424,6 +424,14 @@ fn locked_content_controls_are_kept() {
             )));
         }
     }
+    // the value may be spelled with character references
+    let bytes = with(two(), DOC, |xml| {
+        xml.replacen(&para, &control("sdtContentLock&#101;d", &para), 1)
+    });
+    for edit in [remove("//w:sdt"), change.clone()] {
+        let e = apply(&bytes, &[edit]).unwrap_err().to_string();
+        assert!(e.contains("w:lock"), "{e}");
+    }
     // a lock counts for its own control only
     let nested = control("unlocked", &control("sdtContentLocked", &para));
     let bytes = with(two(), DOC, |xml| {

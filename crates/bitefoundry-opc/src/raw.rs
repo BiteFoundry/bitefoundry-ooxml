@@ -20,6 +20,7 @@ const ROOT_RELS: &str = "_rels/.rels";
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 const STRICT: &str = "http://purl.oclc.org/ooxml/";
 const TRANSITIONAL: &str = "http://schemas.openxmlformats.org/";
+const LEGACY: &str = "urn:schemas-microsoft-com:office:";
 
 /// The parts raw operations read: a package, or the staged parts of an edit batch.
 pub trait PartView {
@@ -579,8 +580,11 @@ impl<'x> Doc<'x> {
         current[0] = true;
         current[1] = !path.absolute;
         let slot = |node: &Element| node.parent.map_or(0, |p| p + 1);
+        let legacy_root = self.uris[self.nodes[0].ns].starts_with(LEGACY);
         for step in &path.steps {
             let (prefix, local) = split(&step.name);
+            // no format has a root element in the legacy namespace that shares its prefix
+            let skips_root = legacy_root && matches!(prefix, "p" | "x");
             let uris = self.step_uris(prefix).ok_or_else(|| {
                 let why = format!("xpath {xpath:?}: namespace prefix {prefix:?} is not declared");
                 raw_error(part, why)
@@ -600,6 +604,7 @@ impl<'x> Doc<'x> {
             for (i, node) in self.nodes.iter().enumerate() {
                 let parent = slot(node);
                 next[i + 1] = current[parent]
+                    && !(i == 0 && skips_root)
                     && uris.contains(&node.ns)
                     && split(&self.xml[node.name.clone()]).1 == local
                     && (step.tests.iter().zip(&named).zip(&mut counts)).all(
@@ -714,7 +719,7 @@ fn well_known(prefix: &str) -> Vec<String> {
     // legacy drawings (VML) use the prefix of the format for a namespace of their own
     let vml = |path: &str, kind: &str| {
         let mut uris = both(path);
-        uris.push(format!("urn:schemas-microsoft-com:office:{kind}"));
+        uris.push(format!("{LEGACY}{kind}"));
         uris
     };
     let ms = |path: &str| vec![format!("http://schemas.microsoft.com/office/{path}")];
@@ -987,11 +992,13 @@ impl AddedParts {
         Ok(rel_id)
     }
 
-    /// Applies `op`, which is edit `index` of its batch, to the part as `view` has it. The result
-    /// is one well-formed document; nothing is staged.
+    /// Applies `op`, which is edit `index` of its batch, to the part as `view` has it. `parts` are
+    /// the names of all parts `view` has. The result is one well-formed document; nothing is
+    /// staged.
     pub fn raw_set(
         &self,
         view: &impl PartView,
+        parts: impl IntoIterator<Item = String>,
         index: usize,
         op: &RawSet,
     ) -> Result<RawChange, OpcError> {
@@ -1064,7 +1071,7 @@ impl AddedParts {
             }
         }
         Ok(RawChange {
-            drops_macros: drops_macros(&part, &bytes, &new)?,
+            drops_macros: drops_macros(&part, parts, &bytes, &new)?,
             part,
             bytes: new,
             at,
@@ -1124,21 +1131,24 @@ impl ContentTypes {
 }
 
 /// Whether changing `part` from `old` to `new` takes a VBA project's relationship away, or gives
-/// a macro part another content type than the one in effect: also by an Override above the Default
-/// of its extension.
-fn drops_macros(part: &str, old: &[u8], new: &[u8]) -> Result<bool, OpcError> {
+/// a macro part among `parts` another content type than the one in effect: also by an Override
+/// above the Default of its extension.
+fn drops_macros(
+    part: &str,
+    parts: impl IntoIterator<Item = String>,
+    old: &[u8],
+    new: &[u8],
+) -> Result<bool, OpcError> {
     if part.eq_ignore_ascii_case(CONTENT_TYPES) {
         let (old, new) = (ContentTypes::parse(old)?, ContentTypes::parse(new)?);
         let is_macro = |kinds: &BTreeSet<String>| {
             (kinds.iter()).any(|k| k.contains("vba") || k.contains("macro"))
         };
-        let lost = |was: Option<&BTreeSet<String>>, now| was.is_some_and(is_macro) && was != now;
-        // a Default stands for the parts no Override names
-        let mut extensions = old.extensions.keys();
-        return Ok(
-            (old.parts.keys().chain(new.parts.keys())).any(|p| lost(old.of(p), new.of(p)))
-                || extensions.any(|e| lost(old.extensions.get(e), new.extensions.get(e))),
-        );
+        return Ok(parts.into_iter().any(|name| {
+            let name = part_key(&name);
+            let was = old.of(&name);
+            was.is_some_and(is_macro) && was != new.of(&name)
+        }));
     }
     if !part.to_ascii_lowercase().ends_with(".rels") {
         return Ok(false);

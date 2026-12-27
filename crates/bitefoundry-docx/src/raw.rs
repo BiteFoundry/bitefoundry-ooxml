@@ -1,6 +1,7 @@
 //! Raw XML edits and added parts in an edit batch, and the structural check of document bytes.
 
 use crate::edit::Batch;
+use crate::orphan_gc::staged_names;
 use crate::reader::{parse_styles, related_part};
 use crate::sdt::range_hits_locked_sdt;
 use crate::types::DocxError;
@@ -20,7 +21,7 @@ struct Staged<'a, 'b> {
 
 impl PartView for Staged<'_, '_> {
     fn stored_name(&self, name: &str) -> Option<String> {
-        let mut names = crate::orphan_gc::staged_names(self.batch).into_iter();
+        let mut names = staged_names(self.batch).into_iter();
         names.find(|n| n.eq_ignore_ascii_case(name))
     }
 
@@ -45,7 +46,8 @@ impl PartView for Staged<'_, '_> {
 fn check_locks(view: &Staged<'_, '_>, part: &str, at: &Range<usize>) -> Result<(), DocxError> {
     const LOCK: &str = "//w:sdt/w:sdtPr/w:lock";
     let xml = view.part_bytes(part)?;
-    if !xml.windows(5).any(|w| w == b"ocked") {
+    // the name of an element, unlike a value, cannot be spelled with character references
+    if !xml.windows(4).any(|w| w == b"lock") {
         return Ok(());
     }
     let spans = |xpath| raw_xml(view, part, Some(xpath), None, None).map(|r| r.spans);
@@ -87,9 +89,10 @@ pub(crate) fn raw_set(
     op: &RawSet,
 ) -> Result<String, DocxError> {
     let view = Staged { batch, main_xml };
-    let change = batch
-        .added_parts
-        .raw_set(&view, batch.outcome.applied, op)?;
+    let change =
+        batch
+            .added_parts
+            .raw_set(&view, staged_names(batch), batch.outcome.applied, op)?;
     if change.drops_macros {
         let why = "raw_set cannot take the document's macros away";
         return Err(DocxError::Unsupported(why.into()));
