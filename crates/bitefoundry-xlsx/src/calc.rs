@@ -23,6 +23,7 @@ use ironcalc_base::types::{ArrayKind, Cell, FormulaValue, SpillValue, Worksheet}
 use ironcalc_base::types::{DefinedName, MergedCell, Table, TableColumn};
 use ironcalc_base::Model;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 
 type Key = (u32, CellCoord);
 
@@ -702,6 +703,8 @@ pub(crate) fn eval_boolean_formulas_working(
             })?;
     }
     evaluate(model);
+    // Again, as `FORMULATEXT` in a predicate has read the formulas in use until now.
+    model.evaluate_conditional_formatting();
 
     // The CF cache stores dxf indices. Expose one marker at a time so a
     // higher-priority rule cannot hide another match on the same cell.
@@ -871,17 +874,59 @@ fn inline_names(node: &mut Node, parser: &mut Parser, ws: &Worksheet, open: &mut
     *node = new;
 }
 
+/// Replaces what `with` has a node for, inner nodes first.
+fn replace(node: &mut Node, with: &dyn Fn(&Node) -> Option<Node>) {
+    children(node).into_iter().for_each(|c| replace(c, with));
+    if let Some(new) = with(node) {
+        *node = new;
+    }
+}
+
 /// Evaluates with names inlined, then restores the formulas, which are what gets saved.
+/// Until then a changed formula is `SWITCH(0,mark,own,mark,0,new)`: it evaluates `new`, and
+/// `FORMULATEXT` cuts `own` out of its text, whichever cell its argument leads to.
 fn evaluate(model: &mut Model) {
     let (book, mut own) = (&model.workbook, vec![]);
-    let mut texts = book.worksheets.iter().flat_map(|ws| &ws.shared_formulas);
-    // `FORMULATEXT` would give the inlined formula.
-    if !book.defined_names.is_empty() && !texts.any(|f| f.contains("FORMULATEXT(")) {
+    if !book.defined_names.is_empty() {
+        let functions = &get_default_language().functions;
+        let [show, total] = ["FORMULATEXT", "SUBTOTAL"].map(|f| functions.lookup(f));
+        let call = |name, args| Node::FunctionKind {
+            kind: functions.lookup(name).expect("known function"),
+            args,
+        };
+        // No XML holds this character.
+        let [mark, start, end] =
+            ["\u{1}", "\u{1}\",", ",\"\u{1}"].map(|s| Node::StringKind(s.into()));
+        let cut = |n: &Node| {
+            matches!(n, Node::FunctionKind { kind, .. } if Some(kind) == show.as_ref()).then(|| {
+                let text = call("TEXTAFTER", vec![n.clone(), start.clone()]);
+                let text = Node::OpConcatenateKind {
+                    left: Node::StringKind("=".into()).into(),
+                    right: call("TEXTBEFORE", vec![text, end.clone()]).into(),
+                };
+                call("IFERROR", vec![text, n.clone()])
+            })
+        };
         let mut parser = parser(book);
         for (ws, formulas) in book.worksheets.iter().zip(&mut model.parsed_formulas) {
             for (node, _) in formulas {
-                own.push(node.clone());
-                inline_names(std::sync::Arc::make_mut(node), &mut parser, ws, &mut vec![]);
+                let old = node.clone();
+                let new = Arc::make_mut(node);
+                inline_names(new, &mut parser, ws, &mut vec![]);
+                replace(new, &cut);
+                if *new != *old {
+                    // A total leaves out the cells whose formula is itself a `SUBTOTAL`.
+                    let nested = matches!(new, Node::FunctionKind { kind, .. } if Some(&*kind) == total.as_ref());
+                    let new = if nested {
+                        children(new).swap_remove(0)
+                    } else {
+                        new
+                    };
+                    let (zero, mark, own) = (Node::NumberKind(0.), mark.clone(), (*old).clone());
+                    let args = [zero.clone(), mark.clone(), own, mark, zero, new.clone()];
+                    *new = call("SWITCH", args.into());
+                }
+                own.push(old);
             }
         }
     }

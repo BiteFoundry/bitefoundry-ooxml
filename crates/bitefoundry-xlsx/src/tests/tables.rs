@@ -1306,7 +1306,7 @@ fn names_that_refer_to_a_table_follow_its_size() {
             [""; 0]
         );
         // what the engine cannot take from a name is refused, not saved as an error value
-        for f in ["=Row", "=Gone", "=Bare", "=Loop", "=Height&FORMULATEXT(F9)"] {
+        for f in ["=Row", "=Gone", "=Bare", "=Loop"] {
             let bytes = book(&[("F9", f)]);
             for edits in [&edits[..], &[num("H2", 1.)]] {
                 let result = open(&bytes).apply_edits_bytes(edits, EditOptions::default());
@@ -1323,6 +1323,151 @@ fn names_that_refer_to_a_table_follow_its_size() {
     assert!(message.contains("D3"), "{message}");
     #[cfg(not(feature = "calc"))]
     refused(&bytes, &edits, false);
+}
+
+#[cfg(feature = "calc")]
+#[test]
+fn formulas_that_show_formulas_leave_names_working() {
+    let names = r#"<definedName name="Height">ROWS(One[Region])</definedName>
+        <definedName name="Cell">Sheet1!$D$3</definedName>
+        <definedName name="Shown">FORMULATEXT(Sheet1!$D$3)</definedName>"#;
+    let edits = [resize("One", "A1:A2")];
+    for d3 in [
+        r#"IF(Height=1,"KR","US")"#,
+        r#"IFERROR(IF(Height=1,"KR","US"),"US")"#,
+    ] {
+        let text = format!("={d3}");
+        let f1 = |f: &str| format!("=FORMULATEXT({f})");
+        // cells, and what they show after the edit
+        let cases: &[&[(&str, &str, &str)]] = &[
+            &[("F1", r#"="FORMULATEXT("|'FORMULATEXT("#, "FORMULATEXT(")],
+            &[("F1", &f1("F2"), "=1+1"), ("F2", "=1+1|2", "2")],
+            &[
+                ("F1", r#"="FORMULATEXT("|'FORMULATEXT("#, "FORMULATEXT("),
+                ("F2", "=1+1|2", "2"),
+                ("F3", &f1("F2"), "=1+1"),
+            ],
+            &[("F1", &f1("D3"), &text)],
+            // one formula in several cells: only some of them lead to a name
+            &[
+                ("F1", &f1("G1"), "=Height"),
+                ("F2", &f1("G2"), "=1+1"),
+                ("F3", &f1("G3"), "=Height+1"),
+                ("G1", "=Height|2", "1"),
+                ("G2", "=1+1|2", "2"),
+                ("G3", "=Height+1|3", "2"),
+            ],
+            // a target that is only known when it is evaluated
+            &[
+                ("F1", &f1(r#"INDIRECT("D"&(Height+2))"#), &text),
+                ("F2", &f1(r#"INDIRECT("D3")"#), &text),
+                ("F3", &f1("OFFSET(D1,2,0)"), &text),
+                ("F4", &f1("Cell"), &text),
+                ("F5", "=Shown", &text),
+                ("F6", &f1(r#"INDIRECT("F7")"#), "=1+1"),
+                ("F7", "=1+1|2", "2"),
+                (
+                    "F8",
+                    r#"=IFERROR(FORMULATEXT(INDIRECT("A2")),"none")"#,
+                    "none",
+                ),
+            ],
+            // its own text, and the text of one that shows a text
+            &[
+                ("F1", "=Height&FORMULATEXT(F1)", "1=Height&FORMULATEXT(F1)"),
+                ("F2", &f1("F1"), "=Height&FORMULATEXT(F1)"),
+                ("F3", &f1("F2"), "=FORMULATEXT(F1)"),
+            ],
+        ];
+        for case in cases {
+            let d3 = format!("{text}|'US");
+            let mut cells = vec![
+                ("A1", "'Region"),
+                ("A2", "'KR"),
+                ("A3", "'US"),
+                ("D1", "'Region"),
+                ("D2", "'KR"),
+                ("D3", &d3),
+            ];
+            cells.extend(case.iter().map(|(at, f, _)| (*at, *f)));
+            let bytes = filtered_pair("A1:A3", "D1:D3", &[3], &cells, names);
+            for wb in both(&bytes, &edits, false) {
+                let again = open(&wb.to_zip_bytes().unwrap());
+                for wb in [wb, again] {
+                    assert_eq!((shown(&wb, "D3").as_str(), hidden(&wb, 1)), ("KR", vec![]));
+                    assert_eq!(formula(&wb, "D3"), text[1..]);
+                    assert!(!wb.full_calc_on_load());
+                    for (at, f, value) in *case {
+                        assert_eq!(shown(&wb, at), *value, "{at}: {f}");
+                        let own = f.split('|').next().unwrap();
+                        assert_eq!(formula(&wb, at), own[1..]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "calc")]
+#[test]
+fn a_formula_text_does_not_change_what_names_evaluate_to() {
+    let names = r#"<definedName name="Sum">9</definedName>
+        <definedName name="Both">Sheet1!$A$1:$A$2*1</definedName>
+        <definedName name="Na">"나"</definedName>"#;
+    let cells = [
+        ("A1", "1"),
+        ("A2", "2"),
+        // a total inside the range of another is not added again
+        ("A3", "=SUBTOTAL(Sum,A1:A2)|3"),
+        ("A4", "=SUBTOTAL(9,A1:A3)|3"),
+        ("B1", "=FORMULATEXT(A3)"),
+        ("C1", "{C1:C2}=Both|1"),
+        ("C2", "2"),
+        ("D1", "=FORMULATEXT(C1)"),
+        ("E1", r#"=Na&"다"|'나다"#),
+        ("E2", "=FORMULATEXT(E1)"),
+        ("E3", "=LEN(FORMULATEXT(E1))"),
+    ];
+    let sheet = Sheet {
+        cells: &cells,
+        ..Sheet::default()
+    };
+    let bytes = super::book(&[sheet], names);
+    let wb = open(&save(&bytes, &[num("A2", 5.)], false));
+    assert_eq!(all_shown(&wb, "A3 A4 C1 C2 E1"), "6 6 1 5 나다");
+    assert_eq!(all_shown(&wb, "B1 D1"), "=SUBTOTAL(Sum,A1:A2) =Both");
+    assert_eq!(all_shown(&wb, "E2 E3"), r#"=Na&"다" 7"#);
+    assert_eq!(formula(&wb, "A3"), "SUBTOTAL(Sum,A1:A2)");
+    let rule = r#"FORMULATEXT(A3)="=SUBTOTAL(Sum,A1:A2)""#.to_string();
+    let hits = crate::calc::eval_boolean_formulas_isolated(&wb, 1, &[], &[(area("B5"), rule)]);
+    assert_eq!(hits.unwrap().into_values().collect::<Vec<_>>(), [true]);
+}
+
+#[cfg(feature = "calc")]
+#[test]
+fn a_formula_text_is_of_the_right_sheet() {
+    let sheet = |cells| Sheet {
+        cells,
+        ..Sheet::default()
+    };
+    let bytes = super::book(
+        &[
+            sheet(&[
+                ("A1", "=Two*1|2"),
+                ("B1", "=FORMULATEXT(Sheet2!A1)"),
+                ("B2", r#"=FORMULATEXT(INDIRECT("Sheet2!A1"))"#),
+                ("B3", r#"=FORMULATEXT(INDIRECT("A1"))"#),
+            ]),
+            sheet(&[("A1", "=Two*3|6"), ("B1", "=FORMULATEXT(A1)")]),
+        ],
+        r#"<definedName name="Two">1+1</definedName>"#,
+    );
+    let wb = open(&save(&bytes, &[num("D1", 1.)], false));
+    assert_eq!(all_shown(&wb, "A1 Sheet2!A1"), "2 6");
+    assert_eq!(
+        all_shown(&wb, "B1 B2 B3 Sheet2!B1"),
+        "=Two*3 =Two*3 =Two*1 =Two*3"
+    );
 }
 
 #[cfg(feature = "calc")]
