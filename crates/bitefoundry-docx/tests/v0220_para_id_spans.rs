@@ -1453,6 +1453,254 @@ fn enforced_tracking_takes_over_the_record_of_another_author() {
     assert!(body(&out).contains("Bob"));
 }
 
+// ---- 6. attributes of other namespaces, ignorable prefixes and formats that change nothing ----
+
+const META: &str = r#"xmlns:meta="urn:example" mc:Ignorable="meta""#;
+const BOB: &str = r#"w:author="Bob" w:date="2026-01-01T00:00:00Z""#;
+
+/// A document whose root also declares `mc`, and `attrs`.
+fn mc_doc(attrs: &str, body: &str) -> DocxDocument {
+    let mc = r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#;
+    rooted(&format!("{W} {mc} {attrs}"), body)
+}
+
+#[test]
+fn a_split_record_keeps_the_id_of_another_namespace() {
+    for (id, ids) in [("8", ["8", "1", "2"]), ("1", ["1", "2", "3"])] {
+        let rpr = format!(
+            r#"<w:rPr><w:i/><w:rPrChange meta:id='note' w:id="{id}" {BOB}><w:rPr/></w:rPrChange></w:rPr>"#
+        );
+        let d = mc_doc(META, &p(&r(&rpr, "abc")));
+        let (out, _) = sound(&d, &[chars(1, 2)], false);
+        assert_eq!(record_ids(&body(&out)), ids);
+        assert_eq!(body(&out).matches("meta:id='note'").count(), 3);
+        // new text around the same record
+        let (out, _) = sound(&d, &[replace(None, "b", "X", None)], true);
+        assert_eq!(body(&out).matches("meta:id='note'").count(), 3);
+    }
+    // the prefix of the attribute is not the one of the element
+    let wml = W.trim_start_matches("xmlns:w=");
+    let rpr = format!(
+        r#"<w:rPr><w:rPrChange x:id="8" {BOB}><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr>"#
+    );
+    let d = mc_doc(&format!("xmlns:x={wml}"), &p(&r(&rpr, "abc")));
+    let (out, _) = sound(&d, &[chars(1, 2)], false);
+    for id in ["8", "9", "10"] {
+        assert_eq!(body(&out).matches(&format!(r#" x:id="{id}""#)).count(), 1);
+    }
+}
+
+#[test]
+fn a_replaced_or_resolved_wrapper_leaves_its_ignorable_prefixes() {
+    let tagged = r#"<w:rPr><w:u meta:tag="ABC" w:val="single"/></w:rPr>"#;
+    let record =
+        format!(r#"<w:rPr><w:rPrChange {META} w:id="8" {BOB}>{tagged}</w:rPrChange></w:rPr>"#);
+    let d = mc_doc("", &p(&r(&record, "abc")));
+    let (out, _) = sound(&d, &[chars(0, 3)], true);
+    let kept =
+        format!(r#"<w:rPr {META}><w:u meta:tag="ABC" w:val="single"/></w:rPr></w:rPrChange>"#);
+    assert!(body(&out).contains(&kept), "{}", body(&out));
+    let (out, _) = sound(&out, &[DocEdit::RejectAllRevisions], false);
+    assert!(
+        body(&out).contains(&format!("<w:rPr {META}>")),
+        "{}",
+        body(&out)
+    );
+
+    let wrap = |name: &str, attrs: &str, inner: &str| {
+        p(&format!(
+            r#"<w:{name} {attrs} w:id="7" {BOB}>{inner}</w:{name}>"#
+        ))
+    };
+    let run = r#"<w:r meta:tag="ABC"><w:t>abc</w:t></w:r>"#;
+    let accept = [DocEdit::AcceptAllRevisions];
+    let (out, _) = sound(&mc_doc("", &wrap("ins", META, run)), &accept, false);
+    let want = run.replace("<w:r ", &format!("<w:r {META} "));
+    assert_eq!(body(&out), p(&want));
+    // new text next to it, and a deletion that is rejected
+    let edits = [replace(None, "b", "X", None)];
+    let (out, _) = sound(&mc_doc("", &wrap("ins", META, run)), &edits, true);
+    assert_eq!(
+        body(&out).matches(r#"mc:Ignorable="meta""#).count(),
+        3,
+        "{}",
+        body(&out)
+    );
+    let del = wrap("del", META, &run.replace("w:t>", "w:delText>"));
+    let (out, _) = sound(&mc_doc("", &del), &[DocEdit::RejectAllRevisions], false);
+    assert_eq!(body(&out), p(&want));
+
+    // prefixes the run lists itself stay; `mc` may be declared on the wrapper only
+    let mc = r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#;
+    let own = r#"<w:r xmlns:own="urn:own" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable='own' own:a="1" meta:tag="ABC"><w:t>abc</w:t></w:r>"#;
+    let local = rooted(W, &wrap("ins", &format!("{mc} {META}"), own));
+    let (out, _) = sound(&local, &accept, false);
+    assert!(
+        body(&out).contains("mc:Ignorable='own meta'"),
+        "{}",
+        body(&out)
+    );
+    let local = rooted(W, &wrap("ins", &format!("{mc} {META}"), run));
+    let (out, _) = sound(&local, &accept, false);
+    assert!(
+        body(&out).contains(&format!("<w:r {mc} {META} ")),
+        "{}",
+        body(&out)
+    );
+
+    // a prefix the run binds to something else is not ignorable there
+    let wml = W.trim_start_matches("xmlns:w=");
+    let other = format!(r#"<meta:r xmlns:meta={wml}><meta:t>abc</meta:t></meta:r>"#);
+    let (out, _) = sound(&mc_doc("", &wrap("ins", META, &other)), &accept, false);
+    assert_eq!(body(&out), p(&other));
+
+    // a paragraph that joins the one before it
+    let mark = r#"<w:p><w:pPr><w:rPr><w:del w:id="1" w:author="A"/></w:rPr></w:pPr><w:r><w:t>a</w:t></w:r></w:p>"#;
+    let next = format!("<w:p {META}>{run}</w:p>");
+    let (out, _) = sound(&mc_doc("", &(mark.to_string() + &next)), &accept, false);
+    assert_eq!(para(&out, "/body/p[1]").text, "aabc");
+}
+
+#[test]
+fn a_format_the_run_already_shows_leaves_the_record_of_another_author() {
+    let set = |style: StyleRunPatch, target: &str| DocEdit::FormatSpan {
+        target: target.into(),
+        style,
+        find: None,
+        regex: false,
+        case_sensitive: true,
+        match_index: None,
+        start_char: Some(0),
+        end_char: Some(3),
+    };
+    let none = StyleRunPatch::default;
+    let on = |on| {
+        [
+            StyleRunPatch {
+                bold: Some(on),
+                ..none()
+            },
+            StyleRunPatch {
+                italic: Some(on),
+                ..none()
+            },
+            StyleRunPatch {
+                strikethrough: Some(on),
+                ..none()
+            },
+            StyleRunPatch {
+                underline: Some(on),
+                ..none()
+            },
+        ]
+    };
+    let [b, i, strike, u] = on(true);
+    let [no_b, _, _, no_u] = on(false);
+    let size = StyleRunPatch {
+        font_size_half_pt: Some(24),
+        ..none()
+    };
+    let font = StyleRunPatch {
+        font: Some("Arial".into()),
+        ..none()
+    };
+    let east = StyleRunPatch {
+        east_asia_font: Some("Batang".into()),
+        ..none()
+    };
+    let color = StyleRunPatch {
+        color: Some("ff0000".into()),
+        ..none()
+    };
+    let mark = |m: &str| StyleRunPatch {
+        highlight: Some(m.into()),
+        ..none()
+    };
+    let same = [
+        (r#"<w:b w:val="1"/>"#, &b),
+        (r#"<w:b w:val="true"/>"#, &b),
+        (r#"<w:b w:val="on"/>"#, &b),
+        (r#"<w:b></w:b>"#, &b),
+        (r#"<w:b w:val="false"/>"#, &no_b),
+        ("<w:i/>", &no_b),
+        (r#"<w:i w:val="1"/>"#, &i),
+        (r#"<w:strike w:val="true"/>"#, &strike),
+        (r#"<w:u w:val='single'/>"#, &u),
+        (r#"<w:u w:val="none"/>"#, &no_u),
+        ("<w:i/>", &no_u),
+        (r#"<w:sz w:val='24'/><w:szCs w:val="24"/>"#, &size),
+        (r#"<w:rFonts w:hAnsi="Arial" w:ascii="Arial"/>"#, &font),
+        (r#"<w:rFonts w:eastAsia='Batang'/>"#, &east),
+        (r#"<w:color w:val="ff0000"/>"#, &color),
+        (r#"<w:highlight w:val='yellow'/>"#, &mark("yellow")),
+        ("<w:i/>", &mark("none")),
+    ];
+    let differs = [
+        (r#"<w:b w:val="0"/>"#, &b),
+        ("<w:i/>", &b),
+        (r#"<w:b w:val="1"/>"#, &no_b),
+        (r#"<w:u w:val="double"/>"#, &u),
+        (r#"<w:sz w:val="24"/><w:szCs w:val="20"/>"#, &size),
+        (r#"<w:rFonts w:ascii="Arial" w:hAnsi="Times"/>"#, &font),
+        (r#"<w:color w:val="FF0001"/>"#, &color),
+        (r#"<w:highlight w:val="green"/>"#, &mark("yellow")),
+    ];
+    let bob = format!(r#"<w:rPrChange w:id="8" {BOB}><w:rPr/></w:rPrChange>"#);
+    let run = |props: &str| r(&format!("<w:rPr>{props}{bob}</w:rPr>"), "abc");
+    for (props, style) in same {
+        // a rewritten run would be split at the hyphen
+        let d = doc(&p(
+            &run(props).replace("bc", "b</w:t><w:noBreakHyphen/><w:t>c")
+        ));
+        for (d, track) in [(enforced(&d), false), (d, true)] {
+            let edits = [set(style.clone(), "/body/p[1]")];
+            let (out, outcome) = sound(&d, &edits, track);
+            assert_eq!(outcome.tracked_revisions_added, 0, "{props}");
+            assert_eq!(body(&out), body(&d), "{props}");
+        }
+    }
+    for (props, style) in differs {
+        let d = doc(&p(&run(props)));
+        let edits = [set(style.clone(), "/body/p[1]")];
+        let (out, outcome) = sound(&d, &edits, true);
+        assert_eq!(outcome.tracked_revisions_added, 1, "{props}");
+        assert!(
+            body(&out).contains("Kim") && !body(&out).contains("Bob"),
+            "{props}"
+        );
+    }
+
+    // a look that comes from the paragraph style; in a cell the table style may take it away
+    let styled = |props: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:pStyle w:val="Strong1"/></w:pPr>{}</w:p>"#,
+            run(props)
+        )
+    };
+    let cell = |inner: &str| {
+        format!(
+            r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="100"/></w:tblGrid><w:tr><w:tc>{inner}</w:tc></w:tr></w:tbl><w:p/>"#
+        )
+    };
+    let with_style = |d: DocxDocument| {
+        let styles = part(&d, "word/styles.xml");
+        let style = r#"<w:style w:type="paragraph" w:customStyle="1" w:styleId="Strong1"><w:name w:val="Strong1"/><w:rPr><w:b/></w:rPr></w:style></w:styles>"#;
+        with_part(&d, "word/styles.xml", styles.replace("</w:styles>", style))
+    };
+    let at = "/body/tbl[1]/tr[1]/tc[1]/p[1]";
+    for (xml, target, style, added) in [
+        (styled("<w:i/>"), "/body/p[1]", &b, 0),
+        (styled("<w:i/>"), "/body/p[1]", &no_b, 1),
+        (cell(&styled(r#"<w:b w:val="1"/>"#)), at, &b, 0),
+        (cell(&styled("<w:i/>")), at, &b, 1),
+        (cell(&styled("<w:i/>")), at, &no_b, 1),
+    ] {
+        let edits = [set(style.clone(), target)];
+        let (_, outcome) = sound(&with_style(doc(&xml)), &edits, true);
+        assert_eq!(outcome.tracked_revisions_added, added, "{xml}");
+    }
+}
+
 #[cfg(feature = "serde")]
 mod serde_shape {
     use super::*;

@@ -11,7 +11,7 @@ use crate::comments::name_end;
 use crate::fill::{illegal_xml_char, track_fld};
 use crate::reader::{
     attr, decode_ref, hex_color, is_opaque, next, xml_err, xml_reader, Mark, Ns, RunProps, Styles,
-    Tracker, HIGHLIGHTS,
+    Tracker, HIGHLIGHTS, MC_NS, WML_NS,
 };
 use crate::types::{
     DocEdit, DocTarget, DocxError, EditOptions, EditOutcome, HeaderFooterAction, ListSpec,
@@ -1852,27 +1852,56 @@ fn whole_run(open: &str, inner: &str) -> String {
     format!("{open}{inner}{}", close_tag(open))
 }
 
-/// The namespace declarations of the start tag `from` that the one `tag` starts with lacks.
-pub(crate) fn missing_ns(tag: &str, from: &str) -> String {
-    let declared = |tag: &str| match next(&mut xml_reader(tag), "") {
-        Ok((_, Event::Start(e) | Event::Empty(e))) => crate::notes::declarations(&e),
-        _ => Vec::new(),
+/// The namespace declarations of the start tag `tag` begins with, the name and the value of its
+/// `mc:Ignorable` and its length.
+fn scope(tag: &str) -> (crate::notes::Decls, Option<(String, String)>, usize) {
+    let mut reader = xml_reader(tag);
+    let Ok((_, Event::Start(e) | Event::Empty(e))) = next(&mut reader, "") else {
+        return Default::default();
     };
-    if !from.contains("xmlns") {
-        return String::new();
-    }
-    let (own, mut all) = (declared(tag), declared(from));
-    all.retain(|d| own.iter().all(|o| o.0 != d.0));
-    all.iter().map(|(k, v)| format!(r#" {k}="{v}""#)).collect()
+    let declared = crate::notes::declarations(&e);
+    let listed = e.attributes().flatten().find(|a| {
+        let key = a.key.as_ref().strip_suffix(":Ignorable");
+        // never the attribute of another namespace the tag declares
+        let mc = |key| (declared.iter()).all(|d| d.0 != key || d.1 == MC_NS);
+        key.is_some_and(|p| mc(format!("xmlns:{p}")))
+    });
+    let listed = listed.map(|a| (a.key.as_ref().to_string(), a.value.to_string()));
+    (declared, listed, reader.buffer_position() as usize)
 }
 
-/// The element `xml` with the declarations [`missing_ns`] finds, for a place outside `from`.
-pub(crate) fn with_ns(xml: &str, from: &str) -> String {
-    if xml.is_empty() {
-        return String::new();
+/// The splice that gives the start tag `tag` begins with the namespace declarations and the
+/// `mc:Ignorable` prefixes of the start tag `from` that it lacks.
+pub(crate) fn missing_ns(tag: &str, from: &str) -> Option<(Range<usize>, String)> {
+    if tag.is_empty() || !(from.contains("xmlns") || from.contains(":Ignorable")) {
+        return None;
     }
-    let (name, rest) = xml.split_at(name_end(xml));
-    format!("{name}{}{rest}", missing_ns(xml, from))
+    let ((own, listed, end), (mut all, ignorable, _)) = (scope(tag), scope(from));
+    let (name, more) = ignorable.unwrap_or_default();
+    let mut more: Vec<&str> = more.split_whitespace().collect();
+    // but no prefix `tag` has already or binds to another namespace
+    let has: Vec<&str> = (listed.iter())
+        .flat_map(|l| l.1.split_whitespace())
+        .collect();
+    let other = |o: &(String, String)| all.iter().any(|d| d.0 == o.0 && d.1 != o.1);
+    let rebound = |p: &str| (own.iter()).any(|o| o.0.strip_prefix("xmlns:") == Some(p) && other(o));
+    more.retain(|p| !has.contains(p) && !rebound(p));
+    all.retain(|d| own.iter().all(|o| o.0 != d.0));
+    let new: String = all.iter().map(|(k, v)| format!(r#" {k}="{v}""#)).collect();
+    let (at, more) = (name_end(tag), more.join(" "));
+    match listed {
+        _ if more.is_empty() => (!new.is_empty()).then_some((at..at, new)),
+        None => Some((at..at, format!(r#"{new} {name}="{more}""#))),
+        Some((name, has)) => {
+            let open = replace_xml_attr(&tag[at..end], &name, &format!("{has} {more}"));
+            Some((at..end, new + &open))
+        }
+    }
+}
+
+/// The element `xml` with what [`missing_ns`] finds, for a place outside `from`.
+pub(crate) fn with_ns(xml: &str, from: &str) -> String {
+    splice(xml, missing_ns(xml, from).into_iter().collect())
 }
 
 fn text_xml(text: &str, tag: &str) -> String {
@@ -2247,8 +2276,8 @@ enum PrevRpr {
     Fresh(String),
 }
 
-/// A run's `<w:rPr>` without its `<w:rPrChange>` (nothing when that leaves it empty and it declares
-/// no namespace the record may use), and that `<w:rPrChange>`.
+/// A run's `<w:rPr>` without its `<w:rPrChange>` (nothing when that leaves it empty and it has no
+/// attribute, such as a namespace the record may use), and that `<w:rPrChange>`.
 fn split_change(rpr: &str) -> (String, &str) {
     if !rpr.contains("rPrChange") {
         return (rpr.to_string(), "");
@@ -2259,7 +2288,7 @@ fn split_change(rpr: &str) -> (String, &str) {
     };
     let range = change.range.clone();
     let live = match kids.len() {
-        1 if !rpr[..range.start].contains("xmlns") => String::new(),
+        1 if !rpr[..range.start].contains('=') => String::new(),
         _ => splice(rpr, vec![(range.clone(), String::new())]),
     };
     (live, &rpr[range])
@@ -2333,11 +2362,21 @@ impl<'a, 'b> Emit<'a, 'b> {
     fn unique(&mut self, rpr: &str) -> Result<String, DocxError> {
         let kids = crate::page_setup::children(rpr, "").unwrap_or_default();
         let record = kids.iter().find(|k| k.name == "rPrChange");
-        match record.and_then(|k| Some((k.range.clone(), k.attr("id")?))) {
-            Some((range, id)) if !self.seen.insert(id.to_string()) => {
-                let fresh = self.batch.take_id()?.to_string();
+        // the `id` with the prefix of the record, or one the part binds to WordprocessingML
+        let bound = |p: &str| self.xml.contains(&format!(r#"xmlns:{p}="{WML_NS}""#));
+        let id = |k: &crate::page_setup::Kid| {
+            let own = |p: &str| rpr[k.range.start + 1..].starts_with(&format!("{p}:"));
+            let wml = |p: &str| own(p) || bound(p);
+            let mut attrs = k.attrs.iter().cloned();
+            attrs.find(|a| a.0.strip_suffix(":id").is_some_and(wml))
+        };
+        match record.and_then(|k| Some((k.range.clone(), id(k)?))) {
+            Some((range, (name, mut id))) if !self.seen.insert(id.clone()) => {
+                while !self.seen.insert(id.clone()) {
+                    id = self.batch.take_id()?.to_string();
+                }
                 self.batch.outcome.tracked_revisions_added += 1;
-                let change = replace_xml_attr(&rpr[range.clone()], "id", &fresh);
+                let change = replace_xml_attr(&rpr[range.clone()], &name, &id);
                 Ok(splice(rpr, vec![(range, change)]))
             }
             _ => Ok(rpr.to_string()),
@@ -4549,6 +4588,8 @@ fn patch_cx_cy(tag: &str, cx: u64, cy: u64) -> String {
     out
 }
 
+/// `tag` with the value `val` for the attribute `name`: a qualified name, or a local name for the
+/// first attribute that has it with any prefix.
 pub(crate) fn replace_xml_attr(tag: &str, name: &str, val: &str) -> String {
     let bytes = tag.as_bytes();
     let mut i = 0;
@@ -4586,7 +4627,7 @@ pub(crate) fn replace_xml_attr(tag: &str, name: &str, val: &str) -> String {
                         val_end += 1;
                     }
                     if val_end < bytes.len() {
-                        if local == name {
+                        if local == name || attr_name == name {
                             let mut patched = String::with_capacity(tag.len() + val.len());
                             patched.push_str(&tag[..val_start]);
                             patched.push_str(val);

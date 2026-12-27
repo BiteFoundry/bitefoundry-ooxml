@@ -280,6 +280,8 @@ impl Batch<'_> {
             return Err(self.crossing(path, token, unit.raw.start, &unit.why));
         }
         let tracked = p.revised || self.track_all;
+        // a cell's runs also take their look from the table style, which is not looked up
+        let base = (!path.contains("/tbl[")).then(|| self.styles.para_props(p.style.as_deref()));
         let ppr = p.ppr.clone().map_or("", |r| &xml[r]);
         let mut emit = Emit::new(self, xml, p, p.tags(xml).0 + ppr);
         for unit in &p.units {
@@ -290,6 +292,18 @@ impl Batch<'_> {
             };
             let raw_rpr = &xml[run.rpr.clone()];
             let (live, record) = split_change(raw_rpr);
+            let styled = |style| {
+                let old = Some(live.as_str()).filter(|l| !l.is_empty());
+                crate::styles_edit::patch_rpr(old, &emit.batch.part, style)
+            };
+            let styled = change.style.map(styled).transpose()?;
+            let look = styled.as_deref().map(RunProps::read).transpose()?;
+            let same = |new| (emit.batch.styles).same_look(&run.props, &new, base.as_ref());
+            if tracked && look.is_some_and(same) {
+                // a format that the run already shows is no revision
+                emit.raw(link, wrap, &xml[unit.raw.clone()])?;
+                continue;
+            }
             let (open, joined) = emit.run_tags(run, wrap);
             for piece in &run.pieces {
                 let (k, raw) = match piece {
@@ -304,24 +318,22 @@ impl Batch<'_> {
                     emit.put(mode, link.clone(), None, (&joined, &live), None, c)?;
                 }
                 let old = k.filter(|k| change.touched[*k]);
-                let (mode, rpr, prev) = match (old, change.style) {
+                let (mode, rpr, prev) = match (old, &styled) {
                     (None, _) => (Mode::Text, raw_rpr.to_string(), None),
-                    (Some(_), Some(style)) => {
-                        let old = Some(live.as_str()).filter(|l| !l.is_empty());
-                        let rpr = crate::styles_edit::patch_rpr(old, &emit.batch.part, style)?;
+                    (Some(_), Some(rpr)) => {
                         // with tracking off, text of a pending insertion records no new change
                         let quiet = !tracked || (wrap.is_some() && !emit.batch.track_all);
                         let prev = match record {
-                            "" if quiet || live == rpr => None,
+                            "" if quiet || live == *rpr => None,
                             "" => Some(PrevRpr::Fresh(live.clone())),
                             // one run holds one record: ours, from the look recorded first
-                            record if emit.batch.track_all && live != rpr => {
+                            record if emit.batch.track_all && live != *rpr => {
                                 let old = crate::revisions::recorded_rpr(record, "")?;
                                 Some(PrevRpr::Fresh(old))
                             }
                             record => Some(PrevRpr::Record(record.to_string())),
                         };
-                        (Mode::Text, rpr, prev)
+                        (Mode::Text, rpr.clone(), prev)
                     }
                     (Some(_), None) if tracked => (Mode::Del, raw_rpr.to_string(), None),
                     (Some(_), None) => continue,
