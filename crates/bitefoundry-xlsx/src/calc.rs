@@ -12,6 +12,7 @@ pub use ironcalc_base::expressions::parser::{CompletionContext, ExpectedTokens};
 use ironcalc_base::expressions::{
     parser::{
         new_parser_english,
+        static_analysis::StaticResult,
         stringify::{to_excel_array_formula_string, to_excel_string},
         Node, Parser,
     },
@@ -46,13 +47,19 @@ pub struct CalcSession {
     spills: BTreeMap<Key, CellRange>,
     // Compare with XML on the first pass and the last successful evaluation thereafter.
     cached: BTreeMap<Key, (CellValue, Option<CellCoord>)>,
+    // Formulas with table references as written, which the model turns into cells.
+    written: BTreeMap<Key, String>,
 }
 
 impl CalcSession {
     fn evaluate(&mut self) {
         #[cfg(test)]
         EVALUATIONS.set(EVALUATIONS.get() + 1);
-        evaluate(&mut self.model);
+        for ((sheet, _), (at, old)) in evaluate(self) {
+            let ws = &mut self.model.workbook.worksheets[sheet];
+            point(ws, at, old);
+            self.model.parsed_formulas[sheet].truncate(ws.shared_formulas.len());
+        }
     }
 
     pub fn open(wb: &XlsxWorkbook) -> Result<Self, XlsxError> {
@@ -85,6 +92,7 @@ impl CalcSession {
             index_to_sheet_id: Vec::new(),
             spills: BTreeMap::new(),
             cached: BTreeMap::new(),
+            written: BTreeMap::new(),
         };
         for (idx, info) in wb.info().sheets.iter().enumerate() {
             let id = info.sheet_id;
@@ -151,12 +159,19 @@ impl CalcSession {
         }
         self.cached.clear();
         self.spills.clear();
+        self.written.clear();
         for info in &wb.info().sheets {
             let id = info.sheet_id;
             let cells = &wb.parsed[&info.part_path].cells;
             for raw in cells.iter().filter(|c| c.calc_formula().is_some()) {
                 let value = reader::cell_value(wb, &info.part_path, raw)?;
                 self.cached.insert((id, raw.coord), (value, None));
+                if let Some(f) = raw.calc_formula().filter(|f| f.contains('[')) {
+                    // Excel shows its newer functions without their prefix.
+                    let text = f.replace("_xlfn.", "").replace("_xlws.", "");
+                    let text = text.replace("_xlpm.", "").trim_start_matches('=').into();
+                    self.written.insert((id, raw.coord), text);
+                }
             }
             let arrays = wb.array_ranges(id);
             if arrays.is_empty() {
@@ -248,6 +263,7 @@ impl CalcSession {
             return Ok(CalcDiff::default());
         }
         let original = self.model.workbook.clone();
+        let written = self.written.clone();
         let ids: BTreeSet<_> = edits
             .iter()
             .filter_map(|edit| match edit {
@@ -274,6 +290,7 @@ impl CalcSession {
             if let Some(state) = saved {
                 (self.spills, self.cached) = state;
             }
+            self.written = written;
             self.model = Model::from_workbook(original, "en").map_err(engine_error)?;
         }
         result
@@ -337,6 +354,8 @@ impl CalcSession {
         }
         let (row, col) = position(coord);
         release_array(&mut self.model.workbook.worksheets[index as usize], coord)?;
+        // A new formula is saved as the model has it.
+        self.written.remove(&(sheet_id, coord));
         match value {
             EditValue::Error(s) => {
                 let error = get_error_by_english_name(crate::xml_util::error_literal(s, coord)?)
@@ -702,8 +721,10 @@ pub(crate) fn eval_boolean_formulas_working(
                 engine_error(e)
             })?;
     }
-    evaluate(model);
+    evaluate(&mut session);
+    place(&mut session);
     // Again, as `FORMULATEXT` in a predicate has read the formulas in use until now.
+    let model = &mut session.model;
     model.evaluate_conditional_formatting();
 
     // The CF cache stores dxf indices. Expose one marker at a time so a
@@ -771,7 +792,7 @@ pub(crate) fn eval_formula_values_working(
                 engine_error(e)
             })?;
     }
-    evaluate(&mut session.model);
+    evaluate(&mut session);
     let ws = &session.model.workbook.worksheets[index as usize];
     let value = |at: CellCoord| -> Result<CellValue, String> {
         let (row, col) = position(at);
@@ -882,12 +903,60 @@ fn replace(node: &mut Node, with: &dyn Fn(&Node) -> Option<Node>) {
     }
 }
 
+/// Makes the formula of the cell at `at` the one with index `to`. Returns the index it had.
+fn point(ws: &mut Worksheet, at: CellCoord, to: i32) -> Option<i32> {
+    let (row, col) = position(at);
+    let mut cell = ws.cell(row, col)?.into_owned();
+    let old = cell.get_formula()?;
+    if let Cell::CellFormula { f, .. } | Cell::ArrayFormula { f, .. } = &mut cell {
+        *f = to;
+    }
+    ws.sheet_data.set_cell(row, col, cell);
+    Some(old)
+}
+
+/// Cells by the sheet and index of a formula added for them, with the index they had.
+type Placed = BTreeMap<(usize, usize), (CellCoord, i32)>;
+
+/// Points each cell in `written` at a formula of its own that is only its text.
+fn place(session: &mut CalcSession) -> Placed {
+    let mut placed = Placed::new();
+    for (&(id, at), text) in &session.written {
+        let sheet = session.sheet_id_to_index[&id] as usize;
+        let formulas = &mut session.model.parsed_formulas[sheet];
+        let ws = &mut session.model.workbook.worksheets[sheet];
+        if let Some(old) = point(ws, at, formulas.len() as i32) {
+            placed.insert((sheet, formulas.len()), (at, old));
+            let mut own = Arc::clone(&formulas[old as usize].0);
+            let verbatim = |name: &str| Node::NamedVariableKind {
+                name: name.into(),
+                id: None,
+            };
+            // A total has to stay one, for the totals over it to leave it out.
+            let total = (text.strip_prefix("SUBTOTAL(")).and_then(|t| t.strip_suffix(')'));
+            match (Arc::make_mut(&mut own), total) {
+                (Node::FunctionKind { args, .. }, Some(t)) => *args = vec![verbatim(t)],
+                (node, _) => *node = verbatim(text),
+            }
+            formulas.push((own, StaticResult::Unknown));
+        }
+    }
+    placed
+}
+
 /// Evaluates with names inlined, then restores the formulas, which are what gets saved.
 /// Until then a changed formula is `SWITCH(0,mark,own,mark,0,new)`: it evaluates `new`, and
 /// `FORMULATEXT` cuts `own` out of its text, whichever cell its argument leads to.
-fn evaluate(model: &mut Model) {
+/// Cells stay on the texts returned, which cannot be evaluated.
+fn evaluate(session: &mut CalcSession) -> Placed {
+    let book = &session.model.workbook;
+    let shows = (book.worksheets.iter().flat_map(|ws| &ws.shared_formulas))
+        .chain(book.defined_names.iter().map(|n| &n.formula))
+        .any(|f| f.to_ascii_uppercase().contains("FORMULATEXT"));
+    let placed = if shows { place(session) } else { [].into() };
+    let model = &mut session.model;
     let (book, mut own) = (&model.workbook, vec![]);
-    if !book.defined_names.is_empty() {
+    if !book.defined_names.is_empty() || !placed.is_empty() {
         let functions = &get_default_language().functions;
         let [show, total] = ["FORMULATEXT", "SUBTOTAL"].map(|f| functions.lookup(f));
         let call = |name, args| Node::FunctionKind {
@@ -908,13 +977,19 @@ fn evaluate(model: &mut Model) {
             })
         };
         let mut parser = parser(book);
-        for (ws, formulas) in book.worksheets.iter().zip(&mut model.parsed_formulas) {
-            for (node, _) in formulas {
-                let old = node.clone();
+        for (sheet, ws) in book.worksheets.iter().enumerate() {
+            let formulas = &mut model.parsed_formulas[sheet];
+            let first = own.len();
+            own.extend(formulas.iter().map(|(node, _)| node.clone()));
+            for (i, (node, _)) in formulas.iter_mut().enumerate() {
+                let old = &own[first + i];
+                if let Some(&(_, source)) = placed.get(&(sheet, i)) {
+                    node.clone_from(&own[first + source as usize]);
+                }
                 let new = Arc::make_mut(node);
                 inline_names(new, &mut parser, ws, &mut vec![]);
                 replace(new, &cut);
-                if *new != *old {
+                if *new != **old {
                     // A total leaves out the cells whose formula is itself a `SUBTOTAL`.
                     let nested = matches!(new, Node::FunctionKind { kind, .. } if Some(&*kind) == total.as_ref());
                     let new = if nested {
@@ -922,17 +997,17 @@ fn evaluate(model: &mut Model) {
                     } else {
                         new
                     };
-                    let (zero, mark, own) = (Node::NumberKind(0.), mark.clone(), (*old).clone());
+                    let (zero, mark, own) = (Node::NumberKind(0.), mark.clone(), (**old).clone());
                     let args = [zero.clone(), mark.clone(), own, mark, zero, new.clone()];
                     *new = call("SWITCH", args.into());
                 }
-                own.push(old);
             }
         }
     }
     model.evaluate();
     let formulas = model.parsed_formulas.iter_mut().flatten();
     formulas.zip(own).for_each(|(f, own)| f.0 = own);
+    placed
 }
 
 /// Whether `node` reads a filtered sheet, following defined names and table names.
@@ -1413,6 +1488,7 @@ pub(crate) fn evaluate_working(
             }
         }
     }
+    session.written.retain(|k, _| !normalize.contains(k));
     session.evaluate();
     let diff = session.diff(wb, &normalize, None)?;
     Ok((diff, Some(session)))
@@ -1429,6 +1505,9 @@ pub(crate) fn evaluate_scoped(
         return Err(XlsxError::Date1904RecalcUnsupported.into());
     }
     let mut session = CalcSession::from_model(wb, from_reader(wb, w)?)?;
+    // As in `scoped`, a new formula is saved as the model has it.
+    let new = |k: &Key| w.keys.written.contains(k) && targets.contains(k);
+    (session.written).retain(|k, _| session.cached[k].0 != CellValue::Empty || !new(k));
     session.evaluate();
     session.scoped(wb, &w.keys.written, graph, targets)
 }
