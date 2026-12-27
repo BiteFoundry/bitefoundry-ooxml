@@ -169,8 +169,9 @@ pub(crate) fn bounds(scan: &StoryScan, field: &RawField) -> Option<Bounds> {
 
 /// Whether the entries of `field` hold anything a rewrite would lose: a content control, a
 /// drawing, a note or comment mark, or a field that is locked or not one generated there. Those
-/// are, under \h only, PAGEREF bookmark \h and HYPERLINK \l bookmark, with no other switch than
-/// a final \* MERGEFORMAT, to a heading's bookmark: one Word made (_Toc...) or one of `entries`.
+/// are, under \h only, PAGEREF bookmark \h and HYPERLINK \l "bookmark", quoted just so, with no
+/// other switch than a final \* MERGEFORMAT, to a heading's bookmark: one Word made (_Toc...) or
+/// one of `entries`.
 pub(crate) fn holds_protected(
     xml: &str,
     scan: &StoryScan,
@@ -206,8 +207,10 @@ pub(crate) fn holds_protected(
         };
         // any other switch or argument asks for something the new entries do not show
         let target = match (&f.kind, args) {
-            (FieldKind::PageRef { .. }, [name, h]) if is(h, "\\h") => name,
-            (FieldKind::Other(k), [l, name]) if k == "HYPERLINK" && is(l, "\\l") => name,
+            (FieldKind::PageRef { .. }, [name, h]) if !name.quoted && is(h, "\\h") => name,
+            (FieldKind::Other(k), [l, name]) if k == "HYPERLINK" && is(l, "\\l") && name.quoted => {
+                name
+            }
             _ => return false,
         };
         links && heading(&target.text)
