@@ -1868,6 +1868,9 @@ pub(crate) fn missing_ns(tag: &str, from: &str) -> String {
 
 /// The element `xml` with the declarations [`missing_ns`] finds, for a place outside `from`.
 pub(crate) fn with_ns(xml: &str, from: &str) -> String {
+    if xml.is_empty() {
+        return String::new();
+    }
     let (name, rest) = xml.split_at(name_end(xml));
     format!("{name}{}{rest}", missing_ns(xml, from))
 }
@@ -2244,8 +2247,8 @@ enum PrevRpr {
     Fresh(String),
 }
 
-/// A run's `<w:rPr>` without its `<w:rPrChange>` (nothing when that leaves it empty), and that
-/// `<w:rPrChange>`.
+/// A run's `<w:rPr>` without its `<w:rPrChange>` (nothing when that leaves it empty and it declares
+/// no namespace the record may use), and that `<w:rPrChange>`.
 fn split_change(rpr: &str) -> (String, &str) {
     if !rpr.contains("rPrChange") {
         return (rpr.to_string(), "");
@@ -2256,7 +2259,7 @@ fn split_change(rpr: &str) -> (String, &str) {
     };
     let range = change.range.clone();
     let live = match kids.len() {
-        1 => String::new(),
+        1 if !rpr[..range.start].contains("xmlns") => String::new(),
         _ => splice(rpr, vec![(range.clone(), String::new())]),
     };
     (live, &rpr[range])
@@ -2328,15 +2331,14 @@ impl<'a, 'b> Emit<'a, 'b> {
     /// `rpr` as one more run may carry it: a `<w:rPrChange>` id an earlier piece of the split run
     /// already has is replaced by a new one, with the author, date and recorded properties kept.
     fn unique(&mut self, rpr: &str) -> Result<String, DocxError> {
-        let id = rpr.find(":rPrChange ").and_then(|at| {
-            let from = at + rpr[at..].find(r#":id=""#)? + 5;
-            Some(from..from + rpr[from..].find('"')?)
-        });
-        match id {
-            Some(id) if !self.seen.insert(rpr[id.clone()].to_string()) => {
-                let fresh = self.batch.take_id()?;
+        let kids = crate::page_setup::children(rpr, "").unwrap_or_default();
+        let record = kids.iter().find(|k| k.name == "rPrChange");
+        match record.and_then(|k| Some((k.range.clone(), k.attr("id")?))) {
+            Some((range, id)) if !self.seen.insert(id.to_string()) => {
+                let fresh = self.batch.take_id()?.to_string();
                 self.batch.outcome.tracked_revisions_added += 1;
-                Ok(splice(rpr, vec![(id, fresh.to_string())]))
+                let change = replace_xml_attr(&rpr[range.clone()], "id", &fresh);
+                Ok(splice(rpr, vec![(range, change)]))
             }
             _ => Ok(rpr.to_string()),
         }
@@ -2442,13 +2444,14 @@ impl<'a, 'b> Emit<'a, 'b> {
     /// `rpr` with the `<w:rPrChange>` that records `prev`, and ids no other run has.
     fn recorded(&mut self, mut rpr: String, prev: Option<PrevRpr>) -> Result<String, DocxError> {
         // a pending record goes when the run looks as recorded again
+        let bare = crate::page_setup::children(&rpr, "")?.is_empty();
+        let back = |old: &str| old == rpr || (old.is_empty() && bare);
         let change = match prev {
             Some(PrevRpr::Record(c)) => {
-                let old = c.split_once('>').map_or("", |s| s.1);
-                let old = old.strip_suffix("</w:rPrChange>").unwrap_or(old);
-                let back = old == rpr || (old == "<w:rPr/>" && rpr.is_empty());
-                (!back).then_some(c)
+                let old = crate::revisions::recorded_rpr(&c, "")?;
+                (!back(&old)).then_some(c)
             }
+            Some(PrevRpr::Fresh(old)) if back(&old) => None,
             Some(PrevRpr::Fresh(old)) => {
                 let old = if old.is_empty() { "<w:rPr/>" } else { &old };
                 let open = self.revision("rPrChange", None)?;

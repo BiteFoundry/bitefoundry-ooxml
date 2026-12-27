@@ -98,6 +98,7 @@ pub(crate) fn raw_set(
         return Err(DocxError::Unsupported(why.into()));
     }
     check_locks(&view, &change.part, &change.at)?;
+    let old = view.part_bytes(&change.part)?;
     let (body, bom) = strip_utf8_bom(&change.bytes);
     let is_main = change.part == batch.main;
     if is_main && bom != batch.bom {
@@ -105,10 +106,14 @@ pub(crate) fn raw_set(
     }
     let text = std::str::from_utf8(body).map(str::to_owned);
     batch.forget_ids(&change.part);
+    for bytes in [&old[..], &change.bytes] {
+        if let Ok(xml) = std::str::from_utf8(&bytes[strip_utf8_bom(bytes).1..]) {
+            batch.reserve_para_ids(&change.part, xml)?;
+        }
+    }
     if is_main {
         let xml = text.map_err(|e| crate::reader::xml_err(&change.part, e))?;
         batch.sync_ids(&xml, &change.part)?;
-        batch.reserve_para_ids(&change.part, &xml)?;
         return Ok(xml);
     }
     batch.stage_part(change.part, change.bytes);
