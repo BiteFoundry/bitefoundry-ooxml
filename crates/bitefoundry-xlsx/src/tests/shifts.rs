@@ -682,3 +682,294 @@ fn a_shared_formula_is_split_when_part_of_it_shifts() {
         }
     }
 }
+
+#[test]
+fn a_whole_array_can_be_shifted_away() {
+    let cells = [
+        ("A1", "{A1:A2}=B1:B2|3"),
+        ("A2", "4"),
+        ("B1", "3"),
+        ("B2", "4"),
+        ("C1", "=SUM(B1:B2)|7"),
+    ];
+    let bytes = book(&[sheet(&cells, "")], "");
+    let cse = patched(&bytes, &[], &[(SHEET1, r#" cm="1""#, "")]);
+    for bytes in [bytes, cse] {
+        for defer in modes() {
+            let wb = open(&save(
+                &bytes,
+                &[shift("A1:A2", ShiftDirection::Left)],
+                defer,
+            ));
+            assert_eq!(all_shown(&wb, "A1 A2"), "3 4");
+            assert_eq!(formula(&wb, "B1"), "SUM(A1:A2)");
+            assert!(arrays(&wb).is_empty());
+            let wb = open(&save(&bytes, &[shift("A1:A2", ShiftDirection::Up)], defer));
+            assert_eq!(all_shown(&wb, "A1 A2 B1 B2"), "  3 4");
+        }
+    }
+}
+
+#[test]
+fn a_shifted_cell_goes_before_the_extensions_of_its_row() {
+    const EXT: &str = r#"<extLst><ext uri="{11111111-2222-3333-4444-555555555555}"/></extLst>"#;
+    let cells = [("A1", "5"), ("B1", "6"), ("D1", "7"), ("C2", "8")];
+    let bytes = book(&[sheet(&cells, "")], "");
+    let row = |row: &str| format!("{row}{EXT}</row>");
+    let c2 = r#"<c r="C2" s="0"><v>8</v></c>"#;
+    let full = patched(&bytes, &[], &[(SHEET1, &format!("{c2}</row>"), &row(c2))]);
+    let empty = patched(&full, &[], &[(SHEET1, c2, "")]);
+    for (bytes, address, order) in [
+        (&full, "B1", "B2 C2"),
+        (&full, "D1", "C2 D2"),
+        (&full, "A1:D1", "A2 B2 D2"),
+        (&empty, "A1:D1", "A2 B2 D2"),
+    ] {
+        for defer in modes() {
+            let edit = shift(address, ShiftDirection::Down);
+            let xml = part(&save(bytes, &[edit], defer), SHEET1);
+            let start = xml.find(r#"<row r="2""#).unwrap();
+            let row = &xml[start..start + xml[start..].find("</row>").unwrap()];
+            assert!(row.ends_with(EXT), "{row}");
+            let found: Vec<_> = (row.split("<c r=\"").skip(1))
+                .map(|c| c.split('"').next().unwrap())
+                .collect();
+            assert_eq!(found.join(" "), order);
+        }
+    }
+    let xml = part(&save(&full, &[num("D2", 1.)], true), SHEET1);
+    assert!(xml.contains(&format!("<v>1</v></c>{EXT}")), "{xml}");
+}
+
+/// [`pivots`] whose cache has records.
+fn recorded_pivots() -> Vec<u8> {
+    const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let records = r#"<pivotCacheRecords xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2"><r><x v="0"/><n v="1"/></r><r><x v="1"/><n v="2"/></r></pivotCacheRecords>"#;
+    let link = format!(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/pivotCacheRecords" Target="pivotCacheRecords1.xml"/></Relationships>"#
+    );
+    patched(
+        &pivots(),
+        &[
+            ("xl/pivotCache/pivotCacheRecords1.xml", records),
+            ("xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels", &link),
+        ],
+        &[
+            (
+                "[Content_Types].xml",
+                "</Types>",
+                r#"<Override PartName="/xl/pivotCache/pivotCacheRecords1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheRecords+xml"/></Types>"#,
+            ),
+            (
+                "xl/pivotCache/pivotCacheDefinition1.xml",
+                r#"refreshOnLoad="1" saveData="0""#,
+                r#"r:id="rId1" refreshOnLoad="1""#,
+            ),
+        ],
+    )
+}
+
+#[test]
+fn each_sheet_owns_its_pivot_tables() {
+    let bytes = recorded_pivots();
+    let copy = XlsxEdit::Sheet(SheetEdit::Duplicate {
+        source_sheet_id: 2,
+        new_name: "Copy".into(),
+        sheet_id: Some(3),
+    });
+    let delete = |sheet_id| XlsxEdit::Sheet(SheetEdit::Delete { sheet_id });
+    let names = |bytes: &[u8]| -> Vec<String> {
+        let package = OpcPackage::from_bytes(bytes.to_vec(), OpcConfig::default()).unwrap();
+        let names = package.entry_names().iter();
+        names.filter(|n| n.contains("pivot")).cloned().collect()
+    };
+    let gone = |bytes: &[u8]| {
+        assert!(names(bytes).is_empty(), "{:?}", names(bytes));
+        for name in [
+            "[Content_Types].xml",
+            "xl/workbook.xml",
+            "xl/_rels/workbook.xml.rels",
+        ] {
+            assert!(!part(bytes, name).contains("pivot"), "{name}");
+        }
+    };
+    let refs = |bytes: &[u8]| -> Vec<String> {
+        let tables = names(bytes).into_iter();
+        let mut refs: Vec<_> = tables
+            .filter(|n| n.starts_with("xl/pivotTables/pivotTable"))
+            .map(|n| {
+                let xml = part(bytes, &n);
+                let at = xml.find(" ref=\"").unwrap() + 6;
+                xml[at..at + 5].trim_end_matches('"').to_owned()
+            })
+            .collect();
+        refs.sort();
+        refs
+    };
+    for defer in modes() {
+        let copied = save(&bytes, std::slice::from_ref(&copy), defer);
+        assert_eq!(refs(&copied), ["A3:B6", "A3:B6", "D3:E6", "D3:E6"]);
+        let caches = |bytes: &[u8]| {
+            let names = names(bytes);
+            let own = |n: &&String| n.starts_with("xl/pivotCache/pivot");
+            names.iter().filter(own).count()
+        };
+        assert_eq!(caches(&copied), 2);
+        for (sheet, original) in [(2, ["A4:B7", "D4:E7"]), (3, ["A3:B6", "D3:E6"])] {
+            let out = save(&copied, &[rows(sheet, 1, 1, true)], defer);
+            assert_eq!(refs(&out), ["A3:B6", "A4:B7", "D3:E6", "D4:E7"]);
+            assert_eq!(pivot_refs(&out)[..2], original);
+        }
+        // the cache stays for as long as a pivot table reads it
+        for sheet in [2, 3] {
+            let left = save(&copied, &[delete(sheet)], defer);
+            assert_eq!(refs(&left), ["A3:B6", "D3:E6"]);
+            assert_eq!(caches(&left), 2);
+            gone(&save(&left, &[delete(5 - sheet)], defer));
+        }
+        gone(&save(&bytes, &[delete(2)], defer));
+        gone(&save(&bytes, &[rows(2, 3, 4, false)], defer));
+    }
+}
+
+#[test]
+fn a_shift_never_drops_what_lies_on_blank_cells() {
+    use ShiftDirection::*;
+    let plain = book(&[sheet(&[("A1", "1")], "")], "");
+    let note = |a1: &str| {
+        XlsxEdit::Comment(CommentEdit::SetNote {
+            sheet_id: 1,
+            note: LegacyComment {
+                coord: at(a1),
+                author: "a".into(),
+                text: "note".into(),
+                visible: false,
+            },
+        })
+    };
+    let noted = save(&plain, &[note("XFD5")], true);
+    let link = |range: &str| {
+        let tail =
+            format!(r#"<hyperlinks><hyperlink ref="{range}" location="Sheet1!A1"/></hyperlinks>"#);
+        book(&[sheet(&[("A1", "1")], &tail)], "")
+    };
+    let cell = [("B1048575", "{B1048575:C1048576}=A1|1")];
+    let dynamic = book(&[sheet(&cell, "")], "");
+    let cse = patched(&dynamic, &[], &[(SHEET1, r#" cm="1""#, "")]);
+    for (bytes, address, direction, message) in [
+        (&noted, "C5", Right, "XFD5"),
+        (&link("XFD5"), "C5", Right, "XFD5"),
+        (&link("B1048570:B1048576"), "B2", Down, "B1048576"),
+        (&cse, "B1:C1", Down, "C1048576"),
+        (&dynamic, "B1:C1", Down, "C1048576"),
+    ] {
+        for defer in modes() {
+            let (mut wb, opts) = (open(bytes), EditOptions::default());
+            let edits = [shift(address, direction)];
+            let err = match defer {
+                true => wb.apply_in_memory_deferred(&edits, opts).map(drop),
+                false => wb
+                    .apply_in_memory(&edits, &CalcDiff::default(), opts)
+                    .map(drop),
+            };
+            let err = err.unwrap_err().to_string();
+            assert!(err.contains(message), "{address}: {err}");
+            assert!(&wb.to_zip_bytes().unwrap() == bytes);
+        }
+    }
+    let up = save(&cse, &[shift("B1:C1", Up)], true);
+    assert_eq!(arrays(&open(&up)), ["B1048574:C1048575"]);
+    save(&noted, &[shift("C6", Right)], true);
+    // a link on a whole column covers the same cells after the shift
+    let column = link("B1:B1048576");
+    let xml = part(&save(&column, &[shift("B2", Down)], true), SHEET1);
+    assert!(xml.contains(r#"ref="B1:B1048576""#), "{xml}");
+}
+
+#[test]
+fn a_sort_leaves_foreign_validations_alone() {
+    let cells = [("A1", "2"), ("A2", "1"), ("B1", "1"), ("B2", "1")];
+    let foreign = r#"<extLst><ext uri="{11111111-2222-3333-4444-555555555555}" xmlns:q="urn:q"><q:dataValidations><q:dataValidation sqref="B1"><q:formula1>A1</q:formula1><q:f>A1</q:f><q:sqref>B1</q:sqref></q:dataValidation><dataValidation sqref="B1"><formula1>A1</formula1></dataValidation></q:dataValidations></ext></extLst>"#;
+    let own = |a1: &str, row| {
+        format!(
+            r#"<dataValidation type="custom" allowBlank="1" sqref="{a1}"><formula1>A{row}&lt;9</formula1></dataValidation>"#
+        )
+    };
+    let cells = if CALC { &cells[..] } else { &cells[..2] };
+    let tail = format!(
+        r#"<dataValidations count="1">{}</dataValidations>{foreign}"#,
+        own("B1", 1)
+    );
+    let bytes = book(&[sheet(cells, &tail)], "");
+    for defer in modes() {
+        let sort = sort_on(1, "A1:B2", 0, false, false);
+        let xml = part(&save(&bytes, &[sort], defer), SHEET1);
+        assert!(xml.contains(foreign), "{xml}");
+        assert!(xml.contains(&own("B2", 2)), "{xml}");
+    }
+}
+
+#[test]
+fn a_filter_that_is_shifted_away_shows_its_rows() {
+    use ShiftDirection::*;
+    let cells = [
+        ("A1", "'a"),
+        ("A2", "1"),
+        ("A3", "2"),
+        ("A4", "2"),
+        ("A5", "1"),
+        ("A8", "6"),
+        ("C1", "'b"),
+        ("C2", "1"),
+        ("C3", "1"),
+        ("C4", "2"),
+        ("C5", "1"),
+    ];
+    let column = r#"<filterColumn colId="0"><filters><filter val="1"/></filters></filterColumn>"#;
+    let tail = format!(r#"<autoFilter ref="A1:A5">{column}</autoFilter>"#);
+    let table = format!(
+        r#"<table name="T" displayName="T" ref="C1:C5" totalsRowShown="0"><autoFilter ref="C1:C5">{column}</autoFilter><tableColumns count="1"><tableColumn id="1" name="b"/></tableColumns></table>"#
+    );
+    // only the filter hides row 3, a table hides row 4 as well, and row 5 is hidden by hand
+    let first = Sheet {
+        hidden: &[3, 4, 5],
+        tables: &[&table],
+        ..sheet(&cells, &tail)
+    };
+    let bytes = book(&[first], "");
+    let count = book(
+        &[Sheet {
+            hidden: &[3],
+            ..sheet(
+                &[
+                    ("A1", "'a"),
+                    ("A2", "1"),
+                    ("A3", "2"),
+                    ("C3", "4"),
+                    ("A6", "6"),
+                    ("E1", "=SUBTOTAL(109,C1:C3)|0"),
+                ],
+                &tail.replace("A5", "A3"),
+            )
+        }],
+        "",
+    );
+    for defer in modes() {
+        for (edits, shown_row, value) in [
+            (vec![shift("A1:A5", Up)], "A3", "6"),
+            (vec![num("A3", 1.), shift("A1:A5", Up)], "A3", "6"),
+            (vec![shift("A1:B5", Left)], "A3", "1"),
+        ] {
+            let wb = open(&save(&bytes, &edits, defer));
+            assert_eq!(hidden(&wb, 1), [4, 5], "{edits:?}");
+            assert_eq!(shown(&wb, shown_row), value);
+        }
+        // clearing the table's filter leaves the rows of the other one
+        let wb = open(&save(&bytes, &[shift("C1:C5", Up)], defer));
+        assert_eq!(hidden(&wb, 1), [3, 4, 5]);
+        let wb = open(&save(&count, &[shift("A1:A3", Up)], defer));
+        assert!(hidden(&wb, 1).is_empty());
+        let total = if defer { "" } else { "4" };
+        assert_eq!(all_shown(&wb, "A3 E1"), format!("6 {total}"));
+    }
+}
