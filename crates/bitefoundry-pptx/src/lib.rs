@@ -9,6 +9,7 @@ pub mod media;
 pub mod notes_comments;
 pub mod overlay;
 pub mod package_transfer;
+mod raw;
 pub mod sanitize;
 pub mod shapes;
 pub mod slide_ops;
@@ -21,7 +22,10 @@ pub mod types;
 pub mod xml_util;
 
 use bitefoundry_opc::{self as opc, rels_path_for, OpcError};
-pub use bitefoundry_opc::{OpcConfig, OpcPackage, PackagePatch};
+pub use bitefoundry_opc::{
+    AddPart, OpcConfig, OpcPackage, PackagePatch, RawAction, RawSet, RawXml, ValidationIssue,
+    ValidationReport,
+};
 pub use blank::{blank_presentation_bytes, builtin_themes};
 pub use diff::{
     CommentChange, CommentDiff, DeckChanges, NotesChange, PropertyChange, ShapeChange, ShapeDiff,
@@ -30,6 +34,7 @@ pub use diff::{
 pub use inherit::{Background, Inheritance, SlideInheritance, SlideVisibility};
 pub use overlay::WorkingParts;
 pub use package_transfer::EmbeddedFontData;
+pub use raw::validate;
 pub use shapes::set_slide_background_ref;
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
@@ -304,6 +309,17 @@ impl PptxDeck {
     pub fn custom_shows_full(&self) -> Result<Vec<CustomShowSpec>> {
         slide_ops::read_custom_shows(&self.working_parts(), &self.main_part, self.custom_shows())
     }
+    /// The XML of any part, or the elements an XPath selects in it; see [opc::raw_xml].
+    pub fn raw_xml(
+        &self,
+        part_path: &str,
+        xpath: Option<&str>,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<RawXml> {
+        let package = &self.package;
+        Ok(opc::raw_xml(package, part_path, xpath, offset, limit)?)
+    }
     /// See [package_transfer::merge_deck].
     pub fn merge_from(
         &self,
@@ -388,12 +404,22 @@ impl PptxDeck {
         // Earlier edits can add, delete or reuse a slide ID in this batch: the list holds
         // until the main part, its relationships or the package relationships change.
         let mut slides = (None, OnceCell::new());
-        for edit in edits {
+        for (index, edit) in edits.iter().enumerate() {
             let stamps = Some(self.slide_stamps(&w));
             if stamps != slides.0 {
                 slides = (stamps, OnceCell::new());
             }
-            self.apply_edit(&mut w, edit, &slides.1)?;
+            match edit {
+                PptxEdit::RawSet(op) => {
+                    raw::raw_set(&mut w, &self.main_part, index, op, opts.strip_macros)?
+                }
+                PptxEdit::AddPart(op) => raw::add_part(&mut w, index, op)?,
+                _ => self.apply_edit(&mut w, edit, &slides.1)?,
+            }
+        }
+        if edits.iter().any(|e| matches!(e, PptxEdit::RawSet(_))) {
+            // every slide the raw edits list has to be there in the end
+            slide_ops::slides(&w, &self.main_part)?;
         }
         template::instantiate_fast(
             &mut w,
@@ -444,6 +470,8 @@ impl PptxDeck {
         };
         let slide = |id: &u32| resolve(self.batch_slides(w, slides)?, *id);
         match edit {
+            // they need the batch around them: see [PptxDeck::apply_edits]
+            RawSet(_) | AddPart(_) => {}
             SetCoreProperties(props) => Self::set_core(w, props)?,
             AddSlide { index, layout_part } => {
                 slide_ops::add_slide(w, main, *index, layout_part)?;

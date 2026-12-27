@@ -291,6 +291,7 @@ pub(crate) fn still_referenced(
 
 /// Takes `part` out of the staged package, whether it came with the source or with this batch.
 fn drop_part(batch: &mut Batch<'_>, part: &str) -> Result<(), DocxError> {
+    batch.added_parts.part_removed(part);
     batch.patch.added.remove(part);
     if batch.package.has_part(part) {
         batch.patch.remove(part);

@@ -190,7 +190,9 @@ fn classify(edit: &DocEdit) -> (Access, bool) {
         | DocEdit::SetSectionColumns { .. }
         | DocEdit::UpsertStyle { .. }
         | DocEdit::PatchStyleRun { .. }
-        | DocEdit::SetDocDefaults { .. } => (Other, true),
+        | DocEdit::SetDocDefaults { .. }
+        | DocEdit::RawSet(..)
+        | DocEdit::AddPart(..) => (Other, true),
         DocEdit::SetParagraph {
             runs,
             align,

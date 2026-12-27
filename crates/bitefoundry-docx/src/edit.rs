@@ -113,6 +113,7 @@ pub(super) fn build_patch(
         next_docpr: max_docpr.saturating_add(1),
         list_groups: HashMap::new(),
         detached: Vec::new(),
+        added_parts: Default::default(),
     };
     for edit in edits {
         let next_xml = batch.apply(&xml, edit)?;
@@ -225,7 +226,9 @@ fn is_story_edit_allowed(edit: &DocEdit) -> bool {
         | DocEdit::InsertSdt { .. }
         | DocEdit::UpsertStyle { .. }
         | DocEdit::PatchStyleRun { .. }
-        | DocEdit::SetDocDefaults { .. } => false,
+        | DocEdit::SetDocDefaults { .. }
+        | DocEdit::RawSet(..)
+        | DocEdit::AddPart(..) => false,
     }
 }
 
@@ -602,7 +605,9 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
         | DocEdit::DeleteSdt { .. }
         | DocEdit::SetWatermark { .. }
         | DocEdit::SetTrackRevisions { .. }
-        | DocEdit::SetDocumentProtection { .. } => return Ok(()),
+        | DocEdit::SetDocumentProtection { .. }
+        | DocEdit::RawSet(..)
+        | DocEdit::AddPart(..) => return Ok(()),
     };
     if let Some(n) = level.filter(|n| !(1..=9).contains(n)) {
         return invalid(format!("heading level {n} is not 1..=9"));
@@ -1442,6 +1447,8 @@ pub(crate) struct Batch<'a> {
     pub(crate) list_groups: HashMap<i32, i32>,
     /// Relationship ids this batch took out of the XML; `orphan_gc` reclaims them at the end.
     pub(crate) detached: Vec<crate::orphan_gc::DetachedCandidate>,
+    /// What the batch's [`DocEdit::AddPart`]s created and no edit deleted since.
+    pub(crate) added_parts: bitefoundry_opc::AddedParts,
 }
 
 pub(crate) fn canonical(path: &str) -> Result<String, DocxError> {
@@ -2600,6 +2607,11 @@ impl Batch<'_> {
         Ok(())
     }
 
+    /// Has [`Batch::sync_ids`] scan `part` again: something else than an edit of its text wrote it.
+    pub(crate) fn forget_ids(&mut self, part: &str) {
+        self.synced.remove(part);
+    }
+
     pub(crate) fn apply_story(
         &mut self,
         part: &str,
@@ -2625,6 +2637,11 @@ impl Batch<'_> {
 
     fn apply(&mut self, xml: &str, edit: &DocEdit) -> Result<String, DocxError> {
         match edit {
+            DocEdit::RawSet(op) => crate::raw::raw_set(self, xml, op),
+            DocEdit::AddPart(op) => {
+                crate::raw::add_part(self, xml, op)?;
+                Ok(xml.to_string())
+            }
             DocEdit::EditHeaderFooter { edits, .. } | DocEdit::EditNoteStory { edits, .. }
                 if edits.is_empty() =>
             {

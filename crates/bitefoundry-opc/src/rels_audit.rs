@@ -80,7 +80,7 @@ impl fmt::Display for RelationshipIssue {
 
 /// Part names compare ASCII case-insensitively, and a target may percent-encode what the ZIP
 /// entry name spells out (or the other way round).
-fn part_key(name: &str) -> String {
+pub(crate) fn part_key(name: &str) -> String {
     let (bytes, mut out, mut i) = (name.as_bytes(), Vec::new(), 0);
     while i < bytes.len() {
         let hex = bytes.get(i + 1..i + 3).filter(|_| bytes[i] == b'%');
@@ -114,14 +114,26 @@ impl OpcPackage {
     /// undeclared id is reported once per part. Fails only on a part that is not well-formed;
     /// legacy VML, which Office itself writes with unclosed HTML tags, is read past such faults.
     pub fn audit_relationships(&self) -> Result<Vec<RelationshipIssue>, OpcError> {
+        self.audit_except(&HashSet::new())
+    }
+
+    /// The audit without what only the `unreadable` parts could tell.
+    pub(crate) fn audit_except(
+        &self,
+        unreadable: &HashSet<String>,
+    ) -> Result<Vec<RelationshipIssue>, OpcError> {
         let names = self.entry_names();
         let parts: HashSet<String> = names.iter().map(|n| part_key(n)).collect();
         let mut declared: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut issues = Vec::new();
+        let (mut issues, mut unknown) = (Vec::new(), HashSet::new());
         for rels_part in names {
             let Some(source) = owner(rels_part) else {
                 continue;
             };
+            if unreadable.contains(rels_part) {
+                unknown.insert(part_key(&source));
+                continue;
+            }
             let ids = declared.entry(part_key(&source)).or_default();
             for rel in parse_relationships(rels_part, &self.read_part(rels_part)?)? {
                 let issue = |kind| RelationshipIssue {
@@ -149,7 +161,8 @@ impl OpcPackage {
             }
         }
         for part in names {
-            if !is_xml_part(part) || owner(part).is_some() {
+            let skip = unreadable.contains(part) || unknown.contains(&part_key(part));
+            if skip || !is_xml_part(part) || owner(part).is_some() {
                 continue;
             }
             let none = HashSet::new();

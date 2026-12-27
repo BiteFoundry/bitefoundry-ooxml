@@ -382,6 +382,7 @@ pub(crate) fn batch_calc_policy(edits: &[XlsxEdit], wb: &XlsxWorkbook) -> CalcPo
             | PageSetup(_)
             | Protection(_)
             | Freeze(_)
+            | AddPart(_)
             | Sheet(SheetEdit::SetTabColor { .. } | SheetEdit::SetVisibility { .. })
             | Rows(AxisEdit::Resize { .. } | AxisEdit::SetOutline { .. })
             | Columns(AxisEdit::Resize { .. } | AxisEdit::SetOutline { .. }) => {}
@@ -390,6 +391,7 @@ pub(crate) fn batch_calc_policy(edits: &[XlsxEdit], wb: &XlsxWorkbook) -> CalcPo
             | Columns(AxisEdit::SetHidden { .. } | AxisEdit::SetCollapsed { .. }) => {
                 visibility = true
             }
+            RawSet(op) if !crate::raw::affects_values(wb, &op.part_path) => {}
             _ => return CalcPolicy::Full,
         }
     }
@@ -578,6 +580,11 @@ impl Targets {
             }
             Chart(ChartEdit::Add { sheet_id, .. } | ChartEdit::Update { sheet_id, .. }) => {
                 self.affected.insert(new.sheet(*sheet_id)?.name.clone());
+            }
+            RawSet(_) => {
+                let cells = crate::raw::changed_cells(old, new);
+                self.affected.extend(cells.iter().map(|(s, _)| s.clone()));
+                self.touched.extend(cells);
             }
             _ => {}
         }
@@ -1052,6 +1059,11 @@ impl XlsxWorkbook {
                             _ => unreachable!(),
                         }
                     }
+                    RawSet(op) => {
+                        crate::raw::raw_set(w, live, i, op, opts)?;
+                        reasons.clear();
+                    }
+                    AddPart(op) => crate::raw::add_part(w, live, i, op, opts)?,
                     _ => {
                         w.apply(e, i + 1, opts)?;
                         if matches!(e, Rows(_) | Sheet(SheetEdit::Delete { .. })) {
@@ -1061,6 +1073,9 @@ impl XlsxWorkbook {
                 }
                 let mut next = reader::reload_working(live, w, &w.dirty, w.sst_items_changed)?;
                 next.manual_rows.clone_from(&live.manual_rows);
+                if matches!(e, RawSet(_)) {
+                    crate::raw::check_sheets(live, &next)?;
+                }
                 targets.structural(live, &next, e, i + 1)?;
                 Ok::<_, XlsxError>(next)
             })();

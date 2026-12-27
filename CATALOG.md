@@ -37,7 +37,9 @@
 - **Relationships** — `Relationship::is_external`, `rels_path_for`, `rels_source`, `parse_relationships`, `related_part`, `resolve_rel_target`, `next_rel_id`, `add_relationship`, `add_external_relationship`, `remove_relationship_by_id`, `remove_relationship_by_target`, `remove_relationships_by_resolved_target`.
 - **Core properties** — `CoreProperties`, `read_core_properties`, `create_core_properties_xml`, `patch_core_properties_xml`.
 - **Content types & XML** — `ContentTypeUpdate`, `ensure_content_type_default`, `ensure_content_type_override`, `remove_content_type_override`, `remove_content_type_default`, `reject_doctype`, `xml_escape_text`, `xml_escape_attr`, `is_valid_xml10_char`, `validate_xml10_str`.
-- **Errors** — `OpcError` (`Io`, `Zip`, `UnsafeEntryPath`, `DuplicatePart`, `UnpackedBudgetExceeded`, `DigitallySigned`, `DtdForbidden`, `PartNotFound`, `InvalidUtf8`, `Xml`).
+- **Raw XML** — `raw_xml` (XPath subset, namespaces by URI, `offset`/`limit`), `AddedParts::raw_set` with `RawSet`/`RawAction`, `add_part` with `AddPart`, all over a `PartView`; `check_xml`. Each format crate has them as `RawSet`/`AddPart` edits and a `raw_xml` method.
+- **Validation** — `validate_package(bytes) -> ValidationReport` (ZIP, well-formed XML, content types, relationships); `bitefoundry_docx::validate`, `bitefoundry_pptx::validate` and `bitefoundry_xlsx::validate` add their format's checks.
+- **Errors** — `OpcError` (`Io`, `Zip`, `UnsafeEntryPath`, `DuplicatePart`, `UnpackedBudgetExceeded`, `DigitallySigned`, `DtdForbidden`, `PartNotFound`, `InvalidUtf8`, `Xml`, `Raw`).
 
 ## Guarantees
 
@@ -52,7 +54,7 @@
 
 | Crate | Cargo Features | Allowed Dependencies |
 |---|---|---|
-| `bitefoundry-opc` | — (none) | `zip` (`deflate-flate2-zlib-rs` only) + `quick-xml`. No TUI, HTTP, font, image, CLI, or formula-calc crates — enforced by the `opc-dep-hygiene` CI job (`ratatui`, `reqwest`, `axum`, `fontdb`, `ironcalc`, `cosmic-text`, `image`). |
+| `bitefoundry-opc` | `serde` (default: none) | `zip` (`deflate-flate2-zlib-rs` only) + `quick-xml` by default; `serde` only behind `serde`. No TUI, HTTP, font, image, CLI, or formula-calc crates — enforced by the `opc-dep-hygiene` CI job (`ratatui`, `reqwest`, `axum`, `fontdb`, `ironcalc`, `cosmic-text`, `image`). |
 | `bitefoundry-xlsx` | `calc`, `serde`, `tui` (default: none) | `bitefoundry-opc` + `quick-xml` by default. `ironcalc` / `ironcalc_base` `=0.9.1` only behind `calc` (IronCalc's `.xlsx` exporter is never used); `ratatui`/`unicode-width`/`bitefoundry-theme` only behind `tui`. |
 | `bitefoundry-docx` | `serde`, `tui` (default: none) | `bitefoundry-opc` + `quick-xml` by default. `serde` only behind `serde`; `ratatui`/`unicode-width`/`bitefoundry-theme` only behind `tui`. |
 | `bitefoundry-pptx` | `default = []`, `serde`, `tui` | Only `bitefoundry-opc` and `quick-xml` by default. `serde` enables model serialization. `tui` adds `SlideDeckOutline` with `ratatui`, `unicode-width` and `bitefoundry-theme`. |
