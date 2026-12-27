@@ -778,3 +778,515 @@ fn format_span_wants_one_way_to_name_the_characters() {
         assert!(matches!(err, DocxError::InvalidEdit(_)), "{err}");
     }
 }
+
+// ---- 4. ids, tags and records of valid but unusual XML ----
+
+const URI14: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
+
+/// [`apply`] whose result is a valid document.
+fn sound(doc: &DocxDocument, edits: &[DocEdit], track: bool) -> (DocxDocument, EditOutcome) {
+    let (out, outcome) = apply(doc, edits, track);
+    let report = bitefoundry_docx::validate(&out.to_zip_bytes().unwrap());
+    assert!(report.valid, "{:?}\n{}", report.errors, main_xml(&out));
+    (out, outcome)
+}
+
+fn delete(path: &str) -> DocEdit {
+    DocEdit::DeleteParagraph { path: path.into() }
+}
+
+fn head(edits: Vec<DocEdit>) -> DocEdit {
+    DocEdit::EditHeaderFooter {
+        section_index: None,
+        kind: HeaderFooterKind::Header,
+        slot: HeaderFooterSlot::Default,
+        edits,
+    }
+}
+
+#[test]
+fn an_id_deleted_in_a_batch_is_not_given_out_again() {
+    let two = r#"<w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/>"#;
+    let d = doc(two);
+    let stale = |root: &str| {
+        vec![
+            delete(&format!("{root}/p[2]")),
+            insert(None, "new"),
+            set(&format!("{root}/p[@paraId=00000002]"), "stale"),
+        ]
+    };
+    let missing = |d: &DocxDocument, edits: &[DocEdit]| {
+        let err = d.apply_edits_bytes(edits, &opts(false)).unwrap_err();
+        assert!(matches!(err, DocxError::TargetNotFound(_)), "{err}");
+    };
+    missing(&d, &stale("/body"));
+    let (_, outcome) = sound(&d, &stale("/body")[..2], false);
+    assert_eq!(outcome.created_para_id_paths, ["/body/p[@paraId=00000003]"]);
+
+    // in a story, also when two edits of it do that
+    let set_head = DocEdit::SetHeaderFooter {
+        section_index: None,
+        kind: HeaderFooterKind::Header,
+        slot: HeaderFooterSlot::Default,
+        action: HeaderFooterAction::Set {
+            text_runs: vec![],
+            align: None,
+            page_numbers: None,
+        },
+    };
+    let (d, _) = apply(&d, &[set_head], false);
+    let d = with_part(
+        &d,
+        "word/header1.xml",
+        format!("<w:hdr {W} {W14}>{two}</w:hdr>"),
+    );
+    missing(&d, &[head(stale("/hdr"))]);
+    let mut edits = stale("/hdr");
+    let rest = edits.split_off(1);
+    missing(&d, &[head(edits), head(rest)]);
+}
+
+#[test]
+fn an_id_a_raw_edit_wrote_is_not_given_out_again() {
+    let d = doc(r#"<w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/>"#);
+    let edits = [
+        DocEdit::RawSet(bitefoundry_opc::RawSet {
+            part_path: "/word/document.xml".into(),
+            xpath: "/w:document/w:body/w:p[2]".into(),
+            action: bitefoundry_opc::RawAction::Replace,
+            xml_fragment: Some(r#"<w:p w14:paraId="00000005"/>"#.into()),
+            attr_name: None,
+            attr_value: None,
+            attr_value_from_op: None,
+        }),
+        delete("/body/p[@paraId=00000005]"),
+        insert(None, "new"),
+    ];
+    let (_, outcome) = sound(&d, &edits, false);
+    assert_eq!(outcome.created_para_id_paths, ["/body/p[@paraId=00000006]"]);
+}
+
+#[test]
+fn paired_run_children_keep_their_end_tag() {
+    let br = r#"<w:br w:type="textWrapping"></w:br>"#;
+    let sym = r#"<w:sym w:font="Wingdings" w:char="F0FC"></w:sym>"#;
+    let d = doc(&p(&format!("<w:r><w:t>ab</w:t>{br}<w:t>cd</w:t></w:r>")));
+    for (edit, first, bold_first) in [
+        (replace(None, "b", "x", None), "ax", false),
+        (chars(0, 1), "ab", true),
+    ] {
+        for track in [false, true] {
+            let (out, _) = sound(&d, std::slice::from_ref(&edit), track);
+            assert!(body(&out).contains(br), "{}", body(&out));
+            assert_eq!(para(&out, "/body/p[1]").text, format!("{first}\ncd"));
+            assert_eq!(body(&out).contains("<w:b/>"), bold_first);
+        }
+    }
+    let (out, _) = sound(&d, &[set("/body/p[1]", "ab\ncX")], false);
+    assert!(body(&out).contains(br), "{}", body(&out));
+
+    // the offsets are those of the text the reader gives
+    let d = doc(&p(&format!("<w:r><w:t>a</w:t>{sym}<w:t>b</w:t></w:r>")));
+    assert_eq!(para(&d, "/body/p[1]").text, "a✓b");
+    let (out, _) = sound(&d, &[chars(1, 2)], false);
+    let want = format!("{}<w:r>{B}{sym}</w:r>{}", w("", "a"), w("", "b"));
+    assert_eq!(body(&out), p(&want));
+}
+
+#[test]
+fn split_runs_keep_their_tag_prefix_attributes_and_namespaces() {
+    let wml = W.trim_start_matches("xmlns:w=");
+    let root = format!("{W} {W14} xmlns:x={wml}");
+    let d = rooted(
+        &root,
+        r#"<x:p w14:paraId="0000000A"><x:r><x:rPr><x:i/></x:rPr><x:t>abc</x:t></x:r></x:p>"#,
+    );
+    let (out, _) = sound(&d, &[chars(0, 1)], false);
+    let run = |rpr: &str, text: &str| {
+        format!(r#"<x:r><x:rPr>{rpr}<x:i/></x:rPr><w:t xml:space="preserve">{text}</w:t></x:r>"#)
+    };
+    let want = format!(
+        r#"<x:p w14:paraId="0000000A">{}{}</x:p>"#,
+        run("<w:b/>", "a"),
+        run("", "bc")
+    );
+    assert_eq!(body(&out), want);
+    // the recorded change leaves the properties the run had
+    let (out, _) = sound(&d, &[chars(0, 1)], true);
+    assert!(body(&out).contains("<x:rPr><w:b/><x:i/><w:rPrChange "));
+    let (back, _) = sound(&out, &[DocEdit::RejectAllRevisions], false);
+    assert_eq!(body(&back), want.replace("<w:b/>", ""));
+    let (out, _) = sound(&d, &[set("/body/p[1]", "abX")], false);
+    assert!(body(&out).ends_with("</x:p>"));
+    let (out, _) = sound(&rooted(&root, "<x:p/>"), &[set("/body/p[1]", "new")], false);
+    assert!(body(&out).starts_with("<x:p>") && body(&out).ends_with("</x:p>"));
+
+    let open = r#"<w:r w:rsidR="00AA00AA" xmlns:u="urn:u">"#;
+    let rpr = "<w:rPr><w:i/><u:y/></w:rPr>";
+    let run = |rpr: &str, inner: &str| format!("{open}{rpr}{inner}</w:r>");
+    let text = |t: &str| format!(r#"<w:t xml:space="preserve">{t}</w:t>"#);
+    let d = doc(&p(&run(rpr, "<w:t>abc</w:t><u:z/>")));
+    let (out, _) = sound(&d, &[chars(0, 1)], false);
+    let want = [
+        run("<w:rPr><w:b/><w:i/><u:y/></w:rPr>", &text("a")),
+        run(rpr, &text("bc")),
+        run(rpr, "<u:z/>"),
+    ];
+    assert_eq!(body(&out), p(&want.concat()));
+    for track in [false, true] {
+        let edits = [replace(None, "b", "x", None)];
+        let (out, _) = sound(&d, &edits, track);
+        assert!(body(&out).matches(open).count() >= 2);
+        let (out, _) = sound(&d, &[set("/body/p[1]", "aXc")], track);
+        assert!(body(&out).matches(open).count() >= 2);
+    }
+
+    // what an insertion around the run declares goes along with text that leaves it
+    let ins = format!(
+        r#"<w:ins w:id="7" w:author="Alice" xmlns:u="urn:u"><w:r>{rpr}<w:t>abc</w:t></w:r><w:r>{rpr}<w:t>d</w:t></w:r></w:ins>"#
+    );
+    sound(&doc(&p(&ins)), &[replace(None, "b", "x", None)], true);
+}
+
+#[test]
+fn joined_paragraphs_keep_the_namespaces_of_what_survives() {
+    let wml = W.trim_start_matches("xmlns:w=");
+    let text =
+        |prefix: &str, t: &str| format!("<{prefix}:r><{prefix}:t>{t}</{prefix}:t></{prefix}:r>");
+    let mark =
+        |kind: &str| format!(r#"<w:pPr><w:rPr><w:{kind} w:id="1" w:author="A"/></w:rPr></w:pPr>"#);
+    // the start tag of the first paragraph goes; its prefix may mean something else in the next
+    for (root, next) in [("", ""), (r#" xmlns:x="urn:x""#, "<x:other/>")] {
+        let d = rooted(
+            &format!("{W} {W14}{root}"),
+            &format!(
+                r#"<w:p xmlns:x={wml} w14:paraId="0000000A">{}{}</w:p><w:p w14:paraId="0000000B">{}{next}</w:p>"#,
+                mark("ins"),
+                text("x", "a"),
+                text("w", "b")
+            ),
+        );
+        let (out, _) = sound(&d, &[DocEdit::RejectAllRevisions], false);
+        assert_eq!(para(&out, "/body/p[@paraId=0000000B]").text, "ab");
+        assert!(body(&out).contains(r#"<w:p w14:paraId="0000000B">"#));
+    }
+    // the start tag of the next one goes
+    let next = format!(
+        r#"<x:p xmlns:x={wml} w14:paraId="0000000B"><x:pPr><x:rPr><x:ins x:id="2" x:author="A"/></x:rPr></x:pPr>{}</x:p>"#,
+        text("x", "b")
+    );
+    let empty = format!("<x:p xmlns:x={wml}/>");
+    for (next, joined) in [(next, "ab"), (empty, "a")] {
+        let first = format!(
+            r#"<w:p w14:paraId="0000000A">{}{}</w:p>"#,
+            mark("del"),
+            text("w", "a")
+        );
+        let edit = DocEdit::AcceptRevision { id: "1".into() };
+        let (out, _) = sound(&doc(&(first + &next)), &[edit], false);
+        assert_eq!(para(&out, "/body/p[@paraId=0000000A]").text, joined);
+    }
+}
+
+#[test]
+fn enforced_tracking_records_who_formatted_an_insertion() {
+    let tracked = DocEdit::SetDocumentProtection {
+        protection: Some(DocumentProtection {
+            kind: ProtectionKind::TrackedChanges,
+            enforced: true,
+            formatting: false,
+        }),
+    };
+    let ins = |inner: &str| {
+        p(&format!(
+            r#"<w:ins w:id="7" w:author="Alice" w:date="2026-01-01T00:00:00Z">{inner}</w:ins>"#
+        ))
+    };
+    let (d, _) = apply(&doc(&ins(&r(I, "abc"))), &[tracked], false);
+    let (out, outcome) = sound(&d, &[chars(1, 2)], false);
+    assert_eq!(outcome.tracked_revisions_added, 1);
+    let record = format!(
+        r#"<w:rPr><w:b/><w:i/><w:rPrChange w:id="8" w:author="Kim" w:date="2026-12-27T00:00:00Z">{I}</w:rPrChange></w:rPr>"#
+    );
+    let want = ins(&[w(I, "a"), w(&record, "b"), w(I, "c")].concat());
+    assert_eq!(body(&out), want);
+
+    // with tracking off there is no new record, and one that is there stays
+    let (out, outcome) = sound(&doc(&ins(&r(I, "abc"))), &[chars(1, 2)], false);
+    assert_eq!(outcome.tracked_revisions_added, 0);
+    assert!(!body(&out).contains("rPrChange"));
+    let (out, _) = sound(&doc(&want), &[replace(None, "b", "x", None)], false);
+    assert!(body(&out).contains(r#"w:author="Kim""#));
+    let underline = DocEdit::FormatSpan {
+        target: "/body/p[1]".into(),
+        style: StyleRunPatch {
+            underline: Some(true),
+            ..StyleRunPatch::default()
+        },
+        find: Some("b".into()),
+        regex: false,
+        case_sensitive: true,
+        match_index: None,
+        start_char: None,
+        end_char: None,
+    };
+    let (out, _) = sound(&doc(&want), &[underline], false);
+    assert!(body(&out).contains(r#"<w:rPrChange w:id="8" w:author="Kim""#));
+}
+
+#[test]
+fn paired_range_markers_keep_their_text() {
+    let comment = DocEdit::AddComment {
+        start_path: "/body/p[1]".into(),
+        end_path: None,
+        start_char: Some(1),
+        end_char: Some(3),
+        text: "why".into(),
+    };
+    let (d, _) = apply(&doc(&p(&r("", "abcd"))), &[comment], false);
+    let mut xml = main_xml(&d);
+    for name in ["commentRangeStart", "commentRangeEnd"] {
+        let from = xml.find(&format!("<w:{name}")).unwrap();
+        let to = from + xml[from..].find("/>").unwrap();
+        xml.replace_range(to..to + 2, &format!("></w:{name}>"));
+    }
+    let d = with_part(&d, "word/document.xml", xml);
+    assert_eq!(d.comments()[0].quoted_text.as_deref(), Some("bc"));
+    let (out, _) = sound(&d, &[replace(None, "abcd", "word", None)], false);
+    assert_eq!(out.comments()[0].quoted_text.as_deref(), Some("word"));
+
+    // a marker that moves to a neighbour moves whole
+    let start = r#"<w:bookmarkStart w:id="1" w:name="n"></w:bookmarkStart>"#;
+    let end = r#"<w:bookmarkEnd w:id="1"></w:bookmarkEnd>"#;
+    let d = doc(&[
+        p(&(start.to_string() + &r("", "a"))),
+        p(&(r("", "b") + end)),
+    ]
+    .concat());
+    let (out, _) = sound(&d, &[delete("/body/p[1]")], false);
+    assert_eq!(body(&out), p(&[start, &r("", "b"), end].concat()));
+}
+
+#[test]
+fn a_match_that_is_only_partly_in_a_hyperlink_is_refused() {
+    let link = |t: &str| format!(r#"<w:hyperlink w:anchor="dest">{}</w:hyperlink>"#, r("", t));
+    let d = doc(&p(&[
+        r("", "prefix "),
+        link("link"),
+        link("next"),
+        r("", " end"),
+    ]
+    .concat()));
+    for (find, with) in [
+        ("prefix link", "new link"),
+        ("prefix li", ""),
+        ("linknext", "x"),
+        ("next end", "x"),
+    ] {
+        for track in [false, true] {
+            let edit = replace(None, find, with, None);
+            let err = d.apply_edits_bytes(&[edit], &opts(track)).unwrap_err();
+            let shown = err.to_string();
+            assert!(
+                matches!(err, DocxError::TokenCrossesBoundary { .. })
+                    && shown.contains("/body/p[1]")
+                    && shown.contains("<w:hyperlink>"),
+                "{shown}"
+            );
+        }
+    }
+    // each side by itself is free, and a format goes across
+    let edits = [
+        replace(None, "prefix", "new", None),
+        replace(None, "link", "site", None),
+        chars(2, 6),
+    ];
+    let (out, _) = sound(&d, &edits, false);
+    assert_eq!(para(&out, "/body/p[1]").text, "new sitenext end");
+    assert_eq!(body(&out).matches("<w:hyperlink ").count(), 2);
+}
+
+#[test]
+fn a_section_break_takes_a_para_id() {
+    let cell = r#"<w:tbl><w:tr><w:tc><w:p w14:paraId="00000003"/></w:tc></w:tr></w:tbl>"#;
+    let d = doc(&format!(
+        r#"<w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/>{cell}<w:p/>"#
+    ));
+    let after = |path: &str| DocEdit::InsertSectionBreak {
+        after_path: path.into(),
+        break_type: bitefoundry_docx::SectionBreakType::NextPage,
+    };
+    // resolved where the paragraph is by then
+    let edits = [insert(None, "x"), after("/body/p[@paraId=00000001]")];
+    let (out, _) = sound(&d, &edits, false);
+    let (want, _) = apply(&d, &[insert(None, "x"), after("/body/p[2]")], false);
+    assert_eq!(main_xml(&out), main_xml(&want));
+    assert_eq!(main_xml(&out).matches("<w:sectPr").count(), 2);
+    for bad in [
+        "/body/p[@paraId=00000003]",
+        "/body/tbl[1]/tr[1]/tc[1]/p[1]",
+        "/body/tbl[1]",
+    ] {
+        assert!(fail(&d, after(bad)).contains("top-level"), "{bad}");
+    }
+    assert!(fail(&d, after("/body/p[@paraId=0000000F]")).contains("0000000F"));
+}
+
+#[test]
+fn ids_outside_the_range_name_nothing_and_every_element_takes_one() {
+    for bad in ["00000000", "80000000", "FFFFFFFF"] {
+        let d = doc(&format!(r#"<w:p w14:paraId="{bad}"/>"#));
+        assert_eq!(para(&d, "/body/p[1]").para_id, None);
+        let path = format!("/body/p[@paraId={bad}]");
+        assert!(matches!(
+            d.resolve_para_id(&path),
+            Err(DocxError::InvalidPath(_))
+        ));
+        assert!(fail(&d, set(&path, "x")).contains(bad));
+        let (_, outcome) = apply(&d, &[insert(None, "x")], false);
+        assert_eq!(outcome.created_para_id_paths, ["/body/p[@paraId=00000001]"]);
+    }
+
+    let comment = |text: &str| DocEdit::AddComment {
+        start_path: "/body/p[1]".into(),
+        end_path: None,
+        start_char: None,
+        end_char: None,
+        text: text.into(),
+    };
+    let (d, _) = apply(&doc(&p(&r("", "a"))), &[comment("one")], false);
+    let table = r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol/></w:tblGrid><w:tr w14:paraId="00000002"><w:tc><w:p/></w:tc></w:tr></w:tbl>"#;
+    let xml = part(&d, "word/comments.xml");
+    let at = xml.find("<w:p ").unwrap();
+    let d = with_part(
+        &d,
+        "word/comments.xml",
+        format!("{}{table}{}", &xml[..at], &xml[at..]),
+    );
+    let (out, _) = sound(&d, &[comment("two")], false);
+    let ids: Vec<_> = out.comments().iter().map(|c| c.para_id.clone()).collect();
+    assert_eq!(ids, [Some("00000001".into()), Some("00000003".into())]);
+}
+
+#[test]
+fn a_new_id_is_in_the_word_2010_namespace_where_w14_is_something_else() {
+    let blank = DocxDocument::create_blank().unwrap();
+    for root in [format!("{W} {W14}"), W.to_string()] {
+        let xml = format!(
+            r#"<w:document {root}><w:body xmlns:w14="urn:other"><w:p w14:paraId="00000001"/><w:sectPr/></w:body></w:document>"#
+        );
+        let d = with_part(&blank, "word/document.xml", xml);
+        assert_eq!(para(&d, "/body/p[1]").para_id, None);
+        let (out, outcome) = sound(&d, &[insert(None, "a"), insert(None, "b")], false);
+        let paths = outcome.created_para_id_paths;
+        assert_eq!(para(&out, &paths[0]).text, "a");
+        assert_eq!(para(&out, &paths[1]).text, "b");
+        let local = format!(r#"<w:p xmlns:w14="{URI14}" w14:paraId="00000003">"#);
+        assert!(main_xml(&out).contains(&local), "{}", main_xml(&out));
+    }
+}
+
+#[test]
+fn a_character_range_takes_no_search_options() {
+    let d = doc(&p(&r("", "abc")));
+    let ranged = |regex, case_sensitive, match_index| DocEdit::FormatSpan {
+        target: "/body/p[1]".into(),
+        style: bold(),
+        find: None,
+        regex,
+        case_sensitive,
+        match_index,
+        start_char: Some(0),
+        end_char: Some(2),
+    };
+    for bad in [
+        ranged(true, true, None),
+        ranged(false, false, None),
+        ranged(false, true, Some(0)),
+    ] {
+        assert!(fail(&d, bad).contains("need find"));
+    }
+    assert_eq!(apply(&d, &[ranged(false, true, None)], false).1.applied, 1);
+}
+
+#[cfg(feature = "serde")]
+mod serde_shape {
+    use super::*;
+    use serde::de::value::{Error, MapDeserializer};
+    use serde::de::{Deserialize, Deserializer, IntoDeserializer, Visitor};
+
+    /// A JSON-like value: `serde_json` is not a dependency of this crate.
+    enum Json {
+        Str(&'static str),
+        Num(u64),
+        Bool(bool),
+        Object(Vec<(&'static str, Json)>),
+    }
+
+    impl<'de> IntoDeserializer<'de, Error> for Json {
+        type Deserializer = Self;
+        fn into_deserializer(self) -> Self {
+            self
+        }
+    }
+
+    impl<'de> Deserializer<'de> for Json {
+        type Error = Error;
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+            match self {
+                Json::Str(text) => visitor.visit_str(text),
+                Json::Num(n) => visitor.visit_u64(n),
+                Json::Bool(b) => visitor.visit_bool(b),
+                Json::Object(fields) => visitor.visit_map(MapDeserializer::new(fields.into_iter())),
+            }
+        }
+        fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+            visitor.visit_some(self)
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+            unit unit_struct newtype_struct seq tuple tuple_struct map struct enum
+            identifier ignored_any
+        }
+    }
+
+    fn read(fields: Vec<(&'static str, Json)>) -> DocEdit {
+        DocEdit::deserialize(Json::Object(fields)).unwrap()
+    }
+
+    #[test]
+    fn span_edits_read_with_their_defaults_and_stay_exclusive() {
+        let span = |extra: Vec<(&'static str, Json)>| {
+            let mut fields = vec![
+                ("op", Json::Str("format_span")),
+                ("target", Json::Str("/body/p[1]")),
+                ("style", Json::Object(vec![("bold", Json::Bool(true))])),
+            ];
+            fields.extend(extra);
+            read(fields)
+        };
+        let range = || vec![("start_char", Json::Num(0)), ("end_char", Json::Num(2))];
+        assert_eq!(span(range()), chars(0, 2));
+        let found = span(vec![("find", Json::Str("b"))]);
+        assert_eq!(found, format(Some(("b", None)), (None, None)));
+        let text = read(vec![
+            ("op", Json::Str("replace_text")),
+            ("find", Json::Str("a")),
+            ("replace", Json::Str("b")),
+        ]);
+        assert_eq!(text, replace(None, "a", "b", None));
+
+        let d = doc(&p(&r("", "abc")));
+        for (name, value) in [
+            ("regex", Json::Bool(true)),
+            ("case_sensitive", Json::Bool(false)),
+            ("match_index", Json::Num(0)),
+            ("find", Json::Str("a")),
+        ] {
+            let mut fields = range();
+            fields.push((name, value));
+            let err = d.apply_edits_bytes(&[span(fields)], &opts(false));
+            assert!(matches!(err, Err(DocxError::InvalidEdit(_))), "{name}");
+        }
+    }
+}

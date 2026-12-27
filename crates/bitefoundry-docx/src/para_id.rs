@@ -13,9 +13,11 @@ use std::collections::BTreeSet;
 /// The largest id MS-DOCX §2.6.2.3 allows; the smallest is 1.
 const MAX: u32 = 0x7FFF_FFFF;
 
+/// The id `id` writes; `None` for one outside `00000001..=7FFFFFFF`, which names no paragraph.
 fn parse(id: &str) -> Option<u32> {
     let hex = id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit());
-    hex.then(|| u32::from_str_radix(id, 16).ok()).flatten()
+    let id = hex.then(|| u32::from_str_radix(id, 16).ok()).flatten();
+    id.filter(|id| (1..=MAX).contains(id))
 }
 
 /// The `w14:paraId` of the start tag `e` the reader just read, in upper case.
@@ -29,13 +31,16 @@ pub(crate) fn of(reader: &NsReader<&[u8]>, e: &BytesStart) -> Option<String> {
     parse(&id).map(|_| id.to_ascii_uppercase())
 }
 
-/// Every `w14:paraId` of a part, on whatever element.
+/// Every `paraId` of a part, on whatever element (`<w:p>`, `<w:tr>`, `<w15:commentEx>`) and in
+/// whatever namespace.
 pub(crate) fn used(xml: &str, part: &str) -> Result<BTreeSet<u32>, DocxError> {
     let (mut reader, mut ids) = (xml_reader(xml), BTreeSet::new());
     loop {
         match next(&mut reader, part)?.1 {
             Event::Start(e) | Event::Empty(e) => {
-                ids.extend(of(&reader, &e).and_then(|id| parse(&id)));
+                let named = e.attributes().flatten();
+                let named = named.filter(|a| a.key.local_name().as_ref() == "paraId");
+                ids.extend(named.filter_map(|a| parse(&a.value)));
             }
             Event::Eof => return Ok(ids),
             _ => {}
@@ -51,6 +56,10 @@ pub(crate) fn fresh(used: &BTreeSet<u32>) -> u32 {
     }
 }
 
+fn taken(part: &str) -> DocxError {
+    DocxError::Unsupported(format!("{part} uses the prefix w14: for another namespace"))
+}
+
 /// Declares the `w14` prefix on the `root` element of `xml` when it does not.
 pub(crate) fn bind_w14(xml: &mut String, part: &str, root: &str) -> Result<(), DocxError> {
     let mut reader = xml_reader(xml);
@@ -61,17 +70,44 @@ pub(crate) fn bind_w14(xml: &mut String, part: &str, root: &str) -> Result<(), D
                 let mut attrs = e.attributes().flatten();
                 match attrs.find(|a| a.key.as_ref() == "xmlns:w14") {
                     Some(a) if a.value.as_ref() == W14_NS => return Ok(()),
-                    Some(_) => {
-                        return Err(DocxError::Unsupported(format!(
-                            "{part} uses the prefix w14: for another namespace"
-                        )))
-                    }
+                    Some(_) => return Err(taken(part)),
                     None => break start + 1 + e.name().as_ref().len(),
                 }
             }
             Event::Start(_) | Event::Empty(_) | Event::Eof => {
                 return Err(xml_err(part, format!("no <{root}> root element")))
             }
+            _ => {}
+        }
+    };
+    xml.insert_str(at, &format!(r#" xmlns:w14="{W14_NS}""#));
+    Ok(())
+}
+
+/// Declares `w14` on the element with `w14:paraId="{id}"` itself when an element around it gives
+/// the prefix another namespace than the root of `xml` does.
+pub(crate) fn unshadow(xml: &mut String, part: &str, id: &str) -> Result<(), DocxError> {
+    let mut reader = xml_reader(xml);
+    let at = loop {
+        let start = reader.buffer_position() as usize;
+        match next(&mut reader, part)?.1 {
+            Event::Start(e) | Event::Empty(e) => {
+                let mut attrs = e.attributes().flatten();
+                let own = attrs.find(|a| a.key.as_ref() == "w14:paraId" && a.value.as_ref() == id);
+                let Some(own) = own else { continue };
+                let bound = reader.resolver().resolve_attribute(own.key).0;
+                if bound == ResolveResult::Bound(Namespace(W14_NS)) {
+                    return Ok(());
+                }
+                if e.attributes()
+                    .flatten()
+                    .any(|a| a.key.as_ref() == "xmlns:w14")
+                {
+                    return Err(taken(part));
+                }
+                break start + 1 + e.name().as_ref().len();
+            }
+            Event::Eof => return Ok(()),
             _ => {}
         }
     };

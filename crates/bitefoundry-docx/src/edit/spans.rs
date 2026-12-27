@@ -174,6 +174,13 @@ impl Batch<'_> {
                 if text == old {
                     continue;
                 }
+                let unit = |k: &usize| &p.units[p.unit_of[*k]];
+                let link = unit(&chars[0]).link;
+                if let Some(k) = chars.iter().find(|k| unit(k).link != link) {
+                    // the new text would be all in the link or all out of it
+                    let at = unit(k).raw.start;
+                    return Err(self.crossing(path, old.into(), at, "<w:hyperlink>"));
+                }
                 chars.iter().for_each(|k| change.touched[*k] = true);
                 if text.is_empty() {
                     continue;
@@ -274,17 +281,7 @@ impl Batch<'_> {
         }
         let tracked = p.revised || self.track_all;
         let ppr = p.ppr.clone().map_or("", |r| &xml[r]);
-        let mut emit = Emit {
-            batch: self,
-            xml,
-            para: p,
-            out: format!("{}{ppr}", &xml[p.open.clone()]),
-            open_link: None,
-            open: None,
-            used: vec![false; p.wraps.len()],
-            pending: None,
-            seen: HashSet::new(),
-        };
+        let mut emit = Emit::new(self, xml, p, p.tags(xml).0 + ppr);
         for unit in &p.units {
             let (link, wrap) = (unit.link.map(LinkOut::Orig), unit.ins);
             let Some(run) = unit.run.as_ref().filter(|_| hit(&unit)) else {
@@ -293,6 +290,7 @@ impl Batch<'_> {
             };
             let raw_rpr = &xml[run.rpr.clone()];
             let (live, record) = split_change(raw_rpr);
+            let (open, joined) = emit.run_tags(run, wrap);
             for piece in &run.pieces {
                 let (k, raw) = match piece {
                     Piece::Raw(raw) => (None, raw),
@@ -303,7 +301,7 @@ impl Batch<'_> {
                 let new = k.and_then(|k| change.new.get(&k));
                 for c in new.map_or("", String::as_str).chars() {
                     let mode = if tracked { Mode::Ins } else { Mode::Text };
-                    emit.put(mode, link.clone(), None, &live, None, c)?;
+                    emit.put(mode, link.clone(), None, (&joined, &live), None, c)?;
                 }
                 let old = k.filter(|k| change.touched[*k]);
                 let (mode, rpr, prev) = match (old, change.style) {
@@ -311,10 +309,10 @@ impl Batch<'_> {
                     (Some(_), Some(style)) => {
                         let old = Some(live.as_str()).filter(|l| !l.is_empty());
                         let rpr = crate::styles_edit::patch_rpr(old, &emit.batch.part, style)?;
-                        // text of a pending insertion records no formatting change
+                        // with tracking off, text of a pending insertion records no new change
+                        let quiet = !tracked || (wrap.is_some() && !emit.batch.track_all);
                         let prev = match record {
-                            _ if !tracked || wrap.is_some() => None,
-                            "" if live == rpr => None,
+                            "" if quiet || live == rpr => None,
                             "" => Some(PrevRpr::Fresh(live.clone())),
                             record => Some(PrevRpr::Record(record.to_string())),
                         };
@@ -324,15 +322,16 @@ impl Batch<'_> {
                     (Some(_), None) => continue,
                 };
                 match (raw, k) {
-                    (Some(raw), _) => emit.element(mode, link.clone(), wrap, rpr, prev, raw)?,
-                    (None, Some(k)) => emit.put(mode, link.clone(), wrap, &rpr, prev, p.old[k])?,
+                    (Some(raw), _) => {
+                        emit.element(mode, link.clone(), wrap, (open, rpr), prev, raw)?
+                    }
+                    (None, Some(k)) => {
+                        emit.put(mode, link.clone(), wrap, (open, &rpr), prev, p.old[k])?
+                    }
                     (None, None) => {}
                 }
             }
         }
-        emit.flush()?;
-        emit.wrapper(None)?;
-        emit.link_wrapper(None)?;
-        Ok(emit.out + "</w:p>")
+        emit.finish()
     }
 }

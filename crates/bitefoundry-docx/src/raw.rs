@@ -108,6 +108,7 @@ pub(crate) fn raw_set(
     if is_main {
         let xml = text.map_err(|e| crate::reader::xml_err(&change.part, e))?;
         batch.sync_ids(&xml, &change.part)?;
+        batch.reserve_para_ids(&change.part, &xml)?;
         return Ok(xml);
     }
     batch.stage_part(change.part, change.bytes);
