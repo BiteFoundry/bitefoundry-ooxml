@@ -532,3 +532,171 @@ fn the_main_part_stays_and_a_dropped_macro_project_is_reported() {
             .drops_macros
     );
 }
+
+#[test]
+fn a_macro_part_keeps_the_content_type_in_effect() {
+    const VBA: &str = "application/vnd.ms-office.vbaProject";
+    const TYPES: &str = "[Content_Types].xml";
+    let p = package(&[(DOC, "<a/>")]);
+    let types = p.read_part_xml_utf8(TYPES).unwrap();
+    let default = format!(r#"<Default Extension="bin" ContentType="{VBA}"/>"#);
+    let named =
+        |part: &str, ty: &str| format!(r#"<Override PartName="{part}" ContentType="{ty}"/>"#);
+    let drops = |extra: &str, xpath: &str, action, fragment: Option<&str>| {
+        let mut patch = PackagePatch::default();
+        patch.replace(
+            TYPES,
+            types.replace("</Types>", &format!("{extra}</Types>")),
+        );
+        patch.add("xl/vbaProject.bin", "x");
+        let op = RawSet {
+            part_path: TYPES.into(),
+            ..op(xpath, action, fragment)
+        };
+        let change = AddedParts::default().raw_set(&save(&p, &patch), 0, &op);
+        change.unwrap().drops_macros
+    };
+    let project = "/xl/vbaProject.bin";
+    let add = |extra: &str, new: &str| drops(extra, "/ct:Types", RawAction::Append, Some(new));
+    for name in [project, "/XL/VBAPROJECT.BIN", "/xl/%76baProject.bin"] {
+        assert!(
+            add(&default, &named(name, "application/octet-stream")),
+            "{name}"
+        );
+    }
+    // the same type, given another way
+    let same = named(project, VBA);
+    assert!(!add(&default, &same));
+    let both = format!("{default}{same}");
+    assert!(!drops(&both, "//ct:Override", RawAction::Remove, None));
+    // nothing else gives it
+    assert!(drops(&same, "//ct:Override", RawAction::Remove, None));
+    let bin = "//ct:Default[@Extension='bin']";
+    assert!(drops(&default, bin, RawAction::Remove, None));
+    assert!(!add(&default, &named("/word/document.xml", "a/b")));
+    let main = "application/vnd.ms-excel.sheet.macroEnabled.main+xml";
+    assert!(drops(
+        &named("/xl/workbook.xml", main),
+        "//ct:Override",
+        RawAction::Replace,
+        Some(&named("/xl/workbook.xml", "application/xml"))
+    ));
+    // an added part of the same extension gets a type of its own
+    let mut patch = PackagePatch::default();
+    patch.replace(
+        TYPES,
+        types.replace("</Types>", &format!("{default}</Types>")),
+    );
+    let p = save(&p, &patch);
+    let other = added(DOC, "word/other.bin", "application/octet-stream", b"x");
+    let patch = add_part(&p, &other).unwrap().0;
+    let after = String::from_utf8(patch.modified[TYPES].clone()).unwrap();
+    assert!(
+        after.contains(&default) && !after.contains("vbaProject.bin"),
+        "{after}"
+    );
+}
+
+#[test]
+fn applying_a_patch_that_removes_an_added_part_forgets_its_id() {
+    let add = |bytes| added(DOC, "word/media/i.png", "image/png", bytes);
+    let mut parts = AddedParts::default();
+    let (patch, part) = add_part(&doc(), &add(b"x")).unwrap();
+    let p = parts.apply_patch(&doc(), &patch).unwrap();
+    parts.record(0, part.clone());
+    assert_eq!(parts.live(&p).unwrap(), std::slice::from_ref(&part));
+    let take = RawSet {
+        part_path: DOC.into(),
+        attr_value: None,
+        attr_value_from_op: Some(0),
+        ..attr("//w:p[1]", "r:embed", "")
+    };
+    parts.raw_set(&p, 1, &take).unwrap();
+
+    let mut gone = PackagePatch::default();
+    gone.remove("word/media/i.png");
+    // a patch that is refused changes nothing
+    let mut refused = gone.clone();
+    refused.remove("word/none.png");
+    assert!(parts.apply_patch(&p, &refused).is_err());
+    parts.raw_set(&p, 1, &take).unwrap();
+    // the relationship stays, so that the part made anew has the same name and id
+    let p = parts.apply_patch(&p, &gone).unwrap();
+    let mut again = PackagePatch::default();
+    again.add("word/media/i.png", "y");
+    let p = parts.apply_patch(&p, &again).unwrap();
+    let e = parts.raw_set(&p, 3, &take).unwrap_err().to_string();
+    assert!(e.contains("deleted"), "{e}");
+    assert_eq!(parts.live(&p).unwrap(), []);
+}
+
+#[test]
+fn declarations_and_processing_instructions_are_checked() {
+    for good in [
+        "<?xml version='1.0'?><a/>",
+        "<?xml version=\"1.1\" encoding='utf-8' standalone = 'no' ?><a/>",
+        "<?xml version='1.0' standalone='yes'?><?xml-stylesheet href='a'?><a><?_é?></a>",
+    ] {
+        check_xml("a.xml", good.as_bytes()).unwrap_or_else(|e| panic!("{good}: {e}"));
+    }
+    for bad in [
+        "<?xml bogus?><root/>",
+        "<?xml?><a/>",
+        "<?xml encoding='UTF-8'?><a/>",
+        "<?xml version='1.0' bogus='1'?><a/>",
+        "<?xml version='1.0' bogus?><a/>",
+        "<?xml version='1.0' standalone='yes' encoding='UTF-8'?><a/>",
+        "<?xml version='1.0' version='1.0'?><a/>",
+        "<?xml version='2.0'?><a/>",
+        "<?xml version='1.'?><a/>",
+        "<?xml version=1.0?><a/>",
+        "<?xml version='1.0' encoding='8'?><a/>",
+        "<?xml version='1.0' standalone='maybe'?><a/>",
+        "<?XML version='1.0'?><a/>",
+        "<a/><?123?>",
+        "<a><? b?></a>",
+        "<a><?b:c?></a>",
+        "<a><?×?></a>",
+        "<a><?Xml b?></a>",
+    ] {
+        let e = check_xml("a.xml", bad.as_bytes()).unwrap_err();
+        assert!(matches!(e, OpcError::Xml { .. }), "{bad}: {e}");
+        let e = add_part(
+            &doc(),
+            &added(DOC, "word/n.xml", "application/xml", bad.as_bytes()),
+        );
+        assert!(matches!(e, Err(OpcError::Xml { .. })), "{bad}");
+    }
+    for bad in ["<?123?>", "<?xml bogus?>", "<?XML a?>"] {
+        let e = set("<a><b/></a>", op("//b", RawAction::InsertAfter, Some(bad))).unwrap_err();
+        assert!(matches!(e, OpcError::Xml { .. }), "{bad}: {e}");
+    }
+}
+
+#[test]
+fn a_known_prefix_means_its_namespace_whatever_the_part_binds_it_to() {
+    let xml = format!(
+        r#"<d:document xmlns:d="{W}" xmlns:q="{W14}" xmlns:w="urn:foreign" xmlns:my="urn:my"><d:p xmlns:w14="urn:foreign" w14:paraId="1" q:paraId="2"/><d:p q:paraId="1"/><w:p my:k="3"/></d:document>"#
+    );
+    let p = package(&[(DOC, &xml)]);
+    assert_eq!(
+        get(&p, DOC, "//w:p[@w14:paraId='1']"),
+        [r#"<d:p q:paraId="1"/>"#]
+    );
+    assert_eq!(get(&p, DOC, "/w:document/w:p").len(), 2);
+    assert_eq!(get(&p, DOC, "//w:p[@w14:paraId='2']").len(), 1);
+    // a prefix of the part's own means what the part declares
+    assert_eq!(get(&p, DOC, "//d:p").len(), 2);
+    assert_eq!(get(&p, DOC, "/w:document/w:p[@my:k='3']").len(), 0);
+    let rows = xml_attributes(DOC, xml.as_bytes(), "//w:p", &["w14:paraId"]).unwrap();
+    assert_eq!(rows, [[Some("2".to_string())], [Some("1".to_string())]]);
+    // set where it is, and never as the foreign attribute
+    let out = set(&xml, attr("(//w:p)[1]", "w14:paraId", "9")).unwrap();
+    assert_eq!(out, xml.replace(r#"q:paraId="2""#, r#"q:paraId="9""#));
+    let e = set(&xml, attr("(//w:p)[1]", "w14:textId", "9")).unwrap_err();
+    assert!(e.to_string().contains("urn:foreign"), "{e}");
+    // legacy drawings use some of these prefixes for namespaces of their own
+    let vml = r#"<xml xmlns:x="urn:schemas-microsoft-com:office:excel"><x:ClientData/></xml>"#;
+    let p = package(&[("a.xml", vml)]);
+    assert_eq!(get(&p, "a.xml", "//x:ClientData"), ["<x:ClientData/>"]);
+}

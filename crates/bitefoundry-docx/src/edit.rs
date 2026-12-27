@@ -124,6 +124,7 @@ pub(super) fn build_patch(
         batch.outcome.applied += 1;
     }
     crate::orphan_gc::reclaim_detached(&mut batch, &xml)?;
+    batch.outcome.added_parts = crate::raw::added_parts(&batch, &xml)?;
     let (mut patch, mut outcome) = (batch.patch, batch.outcome);
     if batch.main_dirty {
         let xml = if has_bom {

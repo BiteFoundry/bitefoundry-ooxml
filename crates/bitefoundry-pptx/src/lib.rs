@@ -23,8 +23,8 @@ pub mod xml_util;
 
 use bitefoundry_opc::{self as opc, rels_path_for, OpcError};
 pub use bitefoundry_opc::{
-    AddPart, OpcConfig, OpcPackage, PackagePatch, RawAction, RawSet, RawXml, ValidationIssue,
-    ValidationReport,
+    AddPart, AddedPart, OpcConfig, OpcPackage, PackagePatch, RawAction, RawSet, RawXml,
+    ValidationIssue, ValidationReport,
 };
 pub use blank::{blank_presentation_bytes, builtin_themes};
 pub use diff::{
@@ -428,7 +428,15 @@ impl PptxDeck {
             self.index.presentation_ct.as_deref(),
             self.has_vba_macros(),
         )?;
-        w.into_patch_and_replay(opts.strip_signatures)
+        let added_parts = w.added.live(&w)?;
+        let (patch, replay) = w.into_patch_and_replay(opts.strip_signatures)?;
+        Ok((
+            patch,
+            EditReplay {
+                added_parts,
+                ..replay
+            },
+        ))
     }
     fn slide_stamps(&self, w: &WorkingParts<'_>) -> [u64; 3] {
         let main = &self.main_part;

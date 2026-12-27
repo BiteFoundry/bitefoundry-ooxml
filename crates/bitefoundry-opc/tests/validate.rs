@@ -109,3 +109,17 @@ fn a_format_check_needs_a_main_part() {
     let report = validate_package_with(&bytes, "/a", |_, _, _| panic!("no main part"));
     assert_eq!(codes(&report), [("_rels/.rels", "missing_main_part")]);
 }
+
+#[test]
+fn a_bogus_declaration_is_malformed() {
+    for xml in ["<?xml bogus?><root/>", "<root><?123?></root>"] {
+        let bytes = zip(&[
+            ("[Content_Types].xml", TYPES.as_bytes()),
+            ("a.xml", xml.as_bytes()),
+        ]);
+        assert_eq!(
+            codes(&validate_package(&bytes)),
+            [("a.xml", "malformed_xml")]
+        );
+    }
+}

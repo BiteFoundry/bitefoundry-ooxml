@@ -363,3 +363,121 @@ fn validate_reports_document_faults() {
     });
     assert_eq!(codes(&undeclared), own(DOC, "undeclared_rel_ref"));
 }
+
+#[test]
+fn locked_content_controls_are_kept() {
+    let control = |lock: &str, content: &str| {
+        format!(
+            r#"<w:sdt><w:sdtPr><w:alias w:val="x"/><w:lock w:val="{lock}"/></w:sdtPr><w:sdtContent>{content}</w:sdtContent></w:sdt>"#
+        )
+    };
+    let run = "<w:r><w:t>one</w:t></w:r>";
+    let para = format!("<w:p>{run}</w:p>");
+    let new = Some("<w:t>new</w:t>");
+    let change = raw(DOC, "(//w:t)[1]", RawAction::Replace, new);
+    let insert = raw(
+        DOC,
+        "(//w:sdtContent)[1]",
+        RawAction::Append,
+        Some("<w:p/>"),
+    );
+    let unlock = DocEdit::RawSet(RawSet {
+        attr_name: Some("w:val".into()),
+        attr_value: Some("unlocked".into()),
+        ..RawSet::new(DOC, "//w:lock", RawAction::SetAttr)
+    });
+    let remove = |xpath: &str| raw(DOC, xpath, RawAction::Remove, None);
+    for lock in ["sdtLocked", "contentLocked", "sdtContentLocked"] {
+        // block and inline
+        for body in [
+            control(lock, &para),
+            format!("<w:p>{}</w:p>", control(lock, run)),
+        ] {
+            let bytes = with(two(), DOC, |xml| xml.replacen(&para, &body, 1));
+            let is_free = |edit: &DocEdit| match apply(&bytes, std::slice::from_ref(edit)) {
+                Ok(_) => true,
+                Err(DocxError::InvalidEdit(why)) => {
+                    assert!(why.contains("w:lock"), "{why}");
+                    false
+                }
+                Err(e) => panic!("{e}"),
+            };
+            assert_eq!(is_free(&change), lock == "sdtLocked", "{lock}");
+            assert_eq!(is_free(&insert), lock == "sdtLocked", "{lock}");
+            for edit in [
+                unlock.clone(),
+                remove("//w:sdt"),
+                remove("//w:sdtContent"),
+                remove("//w:lock"),
+                remove("/w:document/w:body"),
+                raw(DOC, "//w:sdt", RawAction::Replace, Some(&para)),
+            ] {
+                assert!(!is_free(&edit), "{lock}: {edit:?}");
+            }
+            // what is beside it is free
+            assert!(is_free(&raw(DOC, "(//w:t)[2]", RawAction::Replace, new)));
+            assert!(is_free(&raw(
+                DOC,
+                "//w:sdt",
+                RawAction::InsertAfter,
+                Some("<w:bookmarkEnd w:id=\"9\"/>")
+            )));
+        }
+    }
+    // a lock counts for its own control only
+    let nested = control("unlocked", &control("sdtContentLocked", &para));
+    let bytes = with(two(), DOC, |xml| {
+        xml.replacen(&para, &format!("{nested}{}", control("unlocked", &para)), 1)
+    });
+    apply(&bytes, &[remove("(//w:sdt)[3]")]).unwrap();
+    apply(
+        &bytes,
+        &[raw(
+            DOC,
+            "(//w:sdtContent)[1]",
+            RawAction::Append,
+            Some("<w:p/>"),
+        )],
+    )
+    .unwrap();
+    assert!(apply(&bytes, &[remove("(//w:sdt)[1]")]).is_err());
+    assert!(apply(&bytes, &[change]).is_err());
+}
+
+#[test]
+fn the_outcome_lists_the_added_parts() {
+    let run = |edits: &[DocEdit]| {
+        open(two())
+            .apply_edits_bytes(edits, &EditOptions::default())
+            .unwrap()
+            .1
+    };
+    let edits = [
+        image("word/media/a.png"),
+        text("/body/p[1]", "x"),
+        image("word/media/b.png"),
+    ];
+    let outcome = run(&edits);
+    let rels = open(two())
+        .apply_edits_bytes(&edits, &EditOptions::default())
+        .unwrap()
+        .0;
+    let rels = open(rels).raw_xml(RELS, None, None, None).unwrap().xml;
+    let paths: Vec<_> = outcome
+        .added_parts
+        .iter()
+        .map(|a| a.part_path.as_str())
+        .collect();
+    assert_eq!(paths, ["word/media/a.png", "word/media/b.png"]);
+    for a in &outcome.added_parts {
+        assert_eq!(a.parent_part, DOC);
+        assert!(rels.contains(&format!(r#"Id="{}""#, a.rel_id)), "{rels}");
+    }
+    let unlink = format!(
+        "//rel:Relationship[@Id='{}']",
+        outcome.added_parts[0].rel_id
+    );
+    let last = [&edits[..], &[raw(RELS, &unlink, RawAction::Remove, None)]].concat();
+    assert_eq!(run(&last).added_parts, outcome.added_parts[1..]);
+    assert_eq!(run(&edits[1..2]).added_parts, []);
+}

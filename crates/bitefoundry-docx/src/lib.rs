@@ -44,7 +44,7 @@ pub mod watermark;
 pub mod tui;
 
 pub use bitefoundry_opc::{
-    AddPart, OpcConfig, RawAction, RawSet, RawXml, ValidationIssue, ValidationReport,
+    AddPart, AddedPart, OpcConfig, RawAction, RawSet, RawXml, ValidationIssue, ValidationReport,
 };
 pub use fields::{FieldItem, FieldKind};
 pub use layout_fields::{

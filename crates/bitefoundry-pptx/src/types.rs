@@ -1484,4 +1484,11 @@ pub struct PartDelta {
 pub struct EditReplay {
     pub deltas: Vec<PartDelta>,
     pub notes: Vec<String>,
+    /// What each [PptxEdit::AddPart] created, in the order of the edits, as long as no later edit
+    /// deleted it again.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub added_parts: Vec<bitefoundry_opc::AddedPart>,
 }

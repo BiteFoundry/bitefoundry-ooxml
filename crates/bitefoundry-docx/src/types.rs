@@ -3733,6 +3733,13 @@ pub struct EditOutcome {
     /// across the batch. Examples include `w:cellIns`, `w:cellDel`, `w:cellMerge` and `w:numberingChange`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub skipped_revisions: usize,
+    /// What each [`DocEdit::AddPart`] created, in the order of the edits, as long as no later edit
+    /// deleted it again.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub added_parts: Vec<bitefoundry_opc::AddedPart>,
 }
 
 /// Errors produced by `bitefoundry-docx`.
