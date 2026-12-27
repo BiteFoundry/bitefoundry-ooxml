@@ -1,14 +1,15 @@
 //! WordprocessingML reader: resolves the main part through `_rels/.rels`, then reads styles, the
 //! `<w:body>` tree (paragraphs, tables, revisions, bookmarks, comment anchors) and comments.
 
+use crate::page_setup::children;
 use crate::para_box::{ParaBox, Shd};
 use crate::theme::Theme;
 use crate::types::{
     BodyBlock, BorderSpec, CellBorders, CellVAlign, ChartSummary, CoreProperties, DocDefaults,
     DocOutline, DocStats, DocTarget, DocxError, GetContent, HeadingItem, InlineSegment, NoteKind,
-    PageFieldKind, ParagraphAlign, ParagraphData, ParagraphIndent, ParagraphSpacing, RevisionItem,
-    RevisionKind, SectionSetup, StyleSummary, SymbolItem, TableCellData, TableData, TableRowData,
-    TableWidth, VMerge, VertAlign,
+    PageFieldKind, ParagraphAlign, ParagraphData, ParagraphIndent, ParagraphSpacing, RawImage,
+    RevisionItem, RevisionKind, SectionSetup, StyleLink, StyleSummary, SymbolItem, TableCellData,
+    TableData, TableRowData, TableWidth, VMerge, VertAlign,
 };
 use crate::DocxDocument;
 use bitefoundry_opc::{parse_relationships, rels_path_for, resolve_rel_target, OpcPackage};
@@ -911,6 +912,34 @@ struct StyleDef {
     ppr: ParaFmt,
 }
 
+/// Every `<w:style>` of the styles part as it is written, in order.
+pub(crate) fn style_links(
+    package: &OpcPackage,
+    main_part: &str,
+) -> Result<Vec<StyleLink>, DocxError> {
+    let found = related_part(package, main_part, "/styles")?;
+    let Some(part) = found.filter(|p| package.has_part(p)) else {
+        return Ok(Vec::new());
+    };
+    let whole = package.read_part_xml_utf8(&part)?;
+    let xml = whole.trim_start_matches('\u{feff}');
+    let mut out = Vec::new();
+    for k in children(xml, &part)?.iter().filter(|k| k.name == "style") {
+        let inner = children(&xml[k.range.clone()], &part)?;
+        let val = |name: &str| {
+            let kid = inner.iter().find(|k| k.name == name)?;
+            kid.attr("val").map(str::to_string)
+        };
+        out.push(StyleLink {
+            style_id: k.attr("styleId").unwrap_or_default().to_string(),
+            name: val("name"),
+            based_on: val("basedOn"),
+            kind: k.attr("type").unwrap_or("paragraph").to_string(),
+        });
+    }
+    Ok(out)
+}
+
 /// Paragraph and character styles by id, the `<w:docDefaults>` formatting, the default paragraph
 /// style and the document's theme.
 #[derive(Default)]
@@ -1537,7 +1566,7 @@ fn apply_border_edge(borders: &mut Option<CellBorders>, local: &str, e: &BytesSt
 }
 
 #[derive(Default)]
-struct BodyWalk {
+pub(crate) struct BodyWalk {
     leading_checkboxes: HashSet<String>,
     page_background: Option<String>,
     tracker: Tracker,
@@ -1566,6 +1595,40 @@ struct BodyWalk {
     symbols: Vec<SymbolItem>,
     /// every chart drawing, with its chart part when its relationship resolves
     charts: Vec<(ChartSummary, Option<String>)>,
+    /// the ChartEx charts of `<mc:AlternateContent>`, which `charts` does not count
+    pub(crate) chart_ex: Vec<AlternateChart>,
+    /// every picture; `story` is left to the caller
+    pub(crate) images: Vec<RawImage>,
+}
+
+/// A ChartEx chart in the `<mc:Choice>` of an `<mc:AlternateContent>`.
+pub(crate) struct AlternateChart {
+    pub(crate) para_path: String,
+    pub(crate) part: Option<String>,
+    pub(crate) extent: Option<(u64, u64)>,
+    /// how many addressable charts come before it
+    pub(crate) after: usize,
+}
+
+/// Reads one story as [`crate::fields::stories`] lists them, for what only audits ask for.
+pub(crate) fn walk_story(
+    package: &OpcPackage,
+    part: &str,
+    root: &'static str,
+    prefix: &'static str,
+    styles: &Styles,
+) -> Result<BodyWalk, DocxError> {
+    let xml_root = if root == "body" { "document" } else { root };
+    parse_root(
+        part,
+        &package.read_part_xml_utf8(part)?,
+        styles,
+        internal_targets(package, part)?,
+        external_targets(package, part)?,
+        xml_root,
+        root,
+        prefix,
+    )
 }
 
 /// Parses block-level content (`<w:p>`, `<w:tbl>`) from a header (`"hdr"`), footer (`"ftr"`),
@@ -1628,6 +1691,8 @@ fn parse_root(
     container: &'static str,
     prefix: &'static str,
 ) -> Result<BodyWalk, DocxError> {
+    // positions count from after the BOM
+    let xml = xml.trim_start_matches('\u{feff}');
     let mut reader = xml_reader(xml);
     let mut walk = BodyWalk {
         tracker: Tracker::for_root(container, prefix),
@@ -1681,9 +1746,12 @@ fn parse_root(
                 }
                 if walk.para.is_some() && is_opaque(ns, local) {
                     if matches!(event, Event::Start(_)) {
-                        reader
+                        let inner = reader
                             .read_to_end(e.name())
                             .map_err(|err| xml_err(part, err))?;
+                        if ns == Ns::Mc {
+                            walk.alternate(&xml[inner.start as usize..inner.end as usize], part)?;
+                        }
                     }
                     walk.tracker.close();
                     continue;
@@ -1721,12 +1789,18 @@ struct Drawing {
     ext: Option<(u64, u64)>,
     /// `r:id` of its `<c:chart>`
     chart: Option<String>,
+    /// `descr` of its first `<wp:docPr>` as written
+    descr: Option<String>,
+    inline: bool,
+    /// whether it holds a picture, embedded or linked
+    picture: bool,
 }
 
 /// Reads to the end of the `<w:drawing>` whose start tag was just read. Text boxes inside it are
 /// passed over like the rest of its content.
 fn read_drawing(reader: &mut NsReader<&[u8]>, part: &str) -> Result<Drawing, DocxError> {
     let (mut drawing, mut depth) = (Drawing::default(), 1usize);
+    let mut described = false;
     while depth > 0 {
         let event = next(reader, part)?.1;
         let e = match &event {
@@ -1747,7 +1821,12 @@ fn read_drawing(reader: &mut NsReader<&[u8]>, part: &str) -> Result<Drawing, Doc
             side("cx").zip(side("cy"))
         };
         let filled = |v: &String| !v.is_empty();
-        match e.local_name().as_ref() {
+        let local = e.local_name();
+        if local.as_ref() == "docPr" && !std::mem::replace(&mut described, true) {
+            drawing.descr = attr(e, "descr");
+        }
+        match local.as_ref() {
+            "inline" => drawing.inline = true,
             "extent" => drawing.extent = drawing.extent.or_else(size),
             "ext" => drawing.ext = drawing.ext.or_else(size),
             "docPr" if drawing.name.is_none() => {
@@ -1755,7 +1834,10 @@ fn read_drawing(reader: &mut NsReader<&[u8]>, part: &str) -> Result<Drawing, Doc
                     .filter(filled)
                     .or_else(|| attr(e, "name").filter(filled));
             }
-            "blip" => drawing.rel_id = drawing.rel_id.take().or_else(|| attr(e, "embed")),
+            "blip" => {
+                drawing.picture = true;
+                drawing.rel_id = drawing.rel_id.take().or_else(|| attr(e, "embed"));
+            }
             "chart" => drawing.chart = drawing.chart.take().or_else(|| attr(e, "id")),
             _ => {}
         }
@@ -1810,6 +1892,12 @@ impl BodyWalk {
                     p.data.widow_control = fmt.widow_control.unwrap_or(true);
                     p.data.spacing =
                         Some(fmt.spacing).filter(|s| *s != ParagraphSpacing::default());
+                    let of_para = |i: &&mut RawImage| i.para_path == p.data.path;
+                    for image in self.images.iter_mut().rev().take_while(of_para) {
+                        let spacing = p.data.spacing.as_ref();
+                        image.line_rule = spacing.and_then(|s| s.line_rule.clone());
+                        image.line = spacing.and_then(|s| s.line);
+                    }
                     p.data.indent = Some(fmt.indent).filter(|i| *i != ParagraphIndent::default());
                     (p.data.tabs, p.data.borders, p.data.shading) = fmt.boxes.resolve();
                     let resolved_num = match p.direct_num_id {
@@ -2023,6 +2111,45 @@ impl BodyWalk {
         self.revisions.push(item);
     }
 
+    /// Records the ChartEx chart the choice of an `<mc:AlternateContent>` (its content is `inner`)
+    /// shows. It gets no path and no index: edits count only what is outside.
+    fn alternate(&mut self, inner: &str, part: &str) -> Result<(), DocxError> {
+        let Some(p) = self.para.as_ref().filter(|p| !p.deleted()) else {
+            return Ok(());
+        };
+        if !inner.contains("/chartex") {
+            return Ok(());
+        }
+        let (mut reader, mut extent, mut chart_ex) = (xml_reader(inner), None, false);
+        loop {
+            let event = next(&mut reader, part)?.1;
+            let (Event::Start(e) | Event::Empty(e)) = &event else {
+                match event {
+                    Event::Eof => return Ok(()),
+                    _ => continue,
+                }
+            };
+            let side = |name: &str| attr(e, name).and_then(|v| v.parse::<u64>().ok());
+            match e.local_name().as_ref() {
+                "Fallback" => return Ok(()),
+                "extent" => extent = side("cx").zip(side("cy")),
+                "graphicData" => {
+                    chart_ex = attr(e, "uri").is_some_and(|uri| uri.ends_with("/chartex"));
+                }
+                "chart" if chart_ex => {
+                    self.chart_ex.push(AlternateChart {
+                        para_path: p.data.path.clone(),
+                        part: attr(e, "id").and_then(|id| self.rels.get(&id).cloned()),
+                        extent,
+                        after: self.charts.len(),
+                    });
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Counts a `<w:drawing>` of the open paragraph and records it when it shows a picture or a
     /// chart.
     fn drawing(&mut self, drawing: Drawing) {
@@ -2047,10 +2174,23 @@ impl BodyWalk {
             };
             self.charts.push((chart, self.rels.get(rel_id).cloned()));
         }
+        let (width_emu, height_emu) = drawing.extent.or(drawing.ext).unwrap_or((0, 0));
+        if drawing.picture && !p.deleted() {
+            let target = drawing.rel_id.as_ref().and_then(|id| self.rels.get(id));
+            self.images.push(RawImage {
+                para_path: p.data.path.clone(),
+                drawing_index,
+                target_path: target.cloned(),
+                descr: drawing.descr,
+                is_inline: drawing.inline,
+                width_emu,
+                height_emu,
+                ..RawImage::default()
+            });
+        }
         let (Some(rel_id), false) = (drawing.rel_id, p.deleted()) else {
             return;
         };
-        let (width_emu, height_emu) = drawing.extent.or(drawing.ext).unwrap_or((0, 0));
         p.data.segments.push(InlineSegment::Image {
             part_path: self.rels.get(&rel_id).cloned(),
             rel_id,

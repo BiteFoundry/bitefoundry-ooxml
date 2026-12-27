@@ -66,6 +66,18 @@ pub struct FieldItem {
     pub cached_result: String,
     /// Whether the field is a <w:fldSimple>.
     pub is_simple: bool,
+    /// Whether the field is locked against updates (w:fldLock).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub locked: bool,
+    /// Whether the stored result is marked out of date (w:dirty).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub dirty: bool,
 }
 
 // ---- instructions ----
@@ -228,10 +240,12 @@ pub(crate) struct SimpleSpan {
 }
 
 pub(crate) struct RawField {
-    locked: bool,
-    dirty: Option<Range<usize>>,
+    pub(crate) locked: bool,
+    /// the w:dirty attribute, whatever it says
+    pub(crate) dirty: Option<Range<usize>>,
+    pub(crate) is_dirty: bool,
     /// Replacing a whole result is safe only for plain runs.
-    plain_result: bool,
+    pub(crate) plain_result: bool,
     /// byte offset the field starts at
     pub(crate) at: usize,
     pub(crate) kind: FieldKind,
@@ -733,9 +747,11 @@ impl RawField {
                 let end = xml.substr_range(&a.value)?.end + 1;
                 Some(xml[..start].trim_end().len()..end)
             });
+        let on = |name| matches!(attr(e, name).as_deref(), Some("1" | "true" | "on"));
         RawField {
-            locked: matches!(attr(e, "fldLock").as_deref(), Some("1" | "true" | "on")),
+            locked: on("fldLock"),
             dirty,
+            is_dirty: on("dirty"),
             plain_result: true,
             at,
             kind: FieldKind::Other(String::new()),
@@ -848,6 +864,8 @@ fn story_fields(
         raw_instr: f.instr.clone(),
         cached_result: f.result.clone(),
         is_simple: f.simple.is_some(),
+        locked: f.locked,
+        dirty: f.is_dirty,
     });
     Ok((items.collect(), scan.bookmarks))
 }
@@ -964,36 +982,58 @@ fn refresh(
         let value = match (&field.kind, now, bookmarks) {
             (FieldKind::Date { format }, Some(now), _) => evaluate_date(format.as_deref(), now)?,
             (FieldKind::Ref { bookmark, .. }, _, Some(items)) => {
-                let tokens = tokenize(&field.instr);
-                if [r"\p", r"\n", r"\r", r"\w", r"\t"]
-                    .iter()
-                    .any(|s| has_switch(&tokens, s))
-                {
-                    continue;
+                match ref_text(field, bookmark, items) {
+                    Some(text) => text.to_string(),
+                    None => continue,
                 }
-                let Some(item) = items.iter().find(|b| b.name == *bookmark) else {
-                    continue;
-                };
-                item.text.clone()
             }
             _ => continue,
         };
-        // Shared delimiter runs and cross-paragraph results have no single safe splice.
-        let Ok((span, mut result)) = result_edit(xml, scan, field, &value) else {
-            continue;
-        };
-        if let Some(dirty) = &field.dirty {
-            if span.contains(&dirty.start) {
-                // A self-closing fldSimple is expanded by the result splice itself.
-                result.replace_range(dirty.start - span.start..dirty.end - span.start, "");
-            } else {
-                edits.push((dirty.clone(), String::new()));
-            }
+        if push_result(xml, scan, field, &value, &mut edits) {
+            patched.push(field.span(scan));
         }
-        edits.push((span, result));
-        patched.push(field.span(scan));
     }
     Ok((edits, patched.len()))
+}
+
+/// The bookmarked text a REF field shows; `None` when there is no such bookmark or a switch asks
+/// for its paragraph number or position instead.
+pub(crate) fn ref_text<'b>(
+    field: &RawField,
+    bookmark: &str,
+    items: &'b [BookmarkItem],
+) -> Option<&'b str> {
+    let tokens = tokenize(&field.instr);
+    let numbered = [r"\p", r"\n", r"\r", r"\w", r"\t"];
+    if numbered.iter().any(|s| has_switch(&tokens, s)) {
+        return None;
+    }
+    let item = items.iter().find(|b| b.name == bookmark)?;
+    Some(&item.text)
+}
+
+/// Queues `value` as the stored result of `field` and takes its w:dirty mark off. Shared delimiter
+/// runs and cross-paragraph results have no single safe splice: `false`, nothing queued.
+pub(crate) fn push_result(
+    xml: &str,
+    scan: &StoryScan,
+    field: &RawField,
+    value: &str,
+    edits: &mut Vec<Edit>,
+) -> bool {
+    let Ok((span, mut result)) = result_edit(xml, scan, field, value) else {
+        return false;
+    };
+    if let Some(dirty) = &field.dirty {
+        if span.contains(&dirty.start) {
+            // A self-closing fldSimple is expanded by the result splice itself.
+            result.replace_range(dirty.start - span.start..dirty.end - span.start, "");
+        } else {
+            edits.push((dirty.clone(), String::new()));
+        }
+    }
+    edits.push((span, result));
+    true
 }
 
 // ---- story edits ----
@@ -1035,7 +1075,7 @@ fn bookmark_markers(xml: &str, part: &str, name: &str) -> Result<Vec<Range<usize
     Ok(markers)
 }
 
-fn paragraph<'s>(
+pub(crate) fn paragraph<'s>(
     batch: &edit::Batch,
     xml: &str,
     scan: &'s edit::Scan,
