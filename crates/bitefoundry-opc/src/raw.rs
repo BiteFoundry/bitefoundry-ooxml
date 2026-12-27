@@ -2,6 +2,7 @@
 //! one element ([`RawSet`]), and add a part with its relationship ([`AddPart`]). The format crates run
 //! these inside their edit batches through [`PartView`]; nothing here writes a package.
 
+use crate::rels_audit::part_key;
 use crate::{
     add_relationship, check_entry_name, ensure_content_type_default, ensure_content_type_override,
     is_signature_prefix, is_valid_xml10_char, next_rel_id, parse_relationships, rels_path_for,
@@ -108,6 +109,7 @@ pub struct AddPart {
 
 /// What an [`AddPart`] of the running batch created.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AddedPart {
     pub parent_part: String,
     pub part_path: String,
@@ -119,7 +121,10 @@ pub struct AddedPart {
 pub struct RawChange {
     pub part: String,
     pub bytes: Vec<u8>,
-    /// The change takes the VBA project's relationship or content type away.
+    /// The bytes of the part before the change that it replaces; empty where it only inserts.
+    pub at: Range<usize>,
+    /// The change takes the VBA project's relationship away, or gives a macro part another
+    /// content type.
     pub drops_macros: bool,
 }
 
@@ -195,17 +200,29 @@ struct Doc<'x> {
     undeclared: Vec<(usize, String, usize)>,
 }
 
-fn is_name(name: &str) -> bool {
-    let part = |s: &str| {
-        !s.is_empty()
-            && !s.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '.'))
-            && !s.contains(|c: char| {
-                c.is_ascii() && !c.is_ascii_alphanumeric() && !"-._".contains(c)
-            })
+/// `NameStartChar` of XML 1.0 without the colon.
+fn starts_name(c: char) -> bool {
+    matches!(c, 'A'..='Z' | '_' | 'a'..='z' | '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}'
+        | '\u{F8}'..='\u{2FF}' | '\u{370}'..='\u{37D}' | '\u{37F}'..='\u{1FFF}'
+        | '\u{200C}'..='\u{200D}' | '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}'
+        | '\u{3001}'..='\u{D7FF}' | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}'
+        | '\u{10000}'..='\u{EFFFF}')
+}
+
+/// A name without a colon.
+fn is_ncname(name: &str) -> bool {
+    let more = |c| {
+        starts_name(c)
+            || matches!(c, '-' | '.' | '0'..='9' | '\u{B7}' | '\u{300}'..='\u{36F}'
+                | '\u{203F}'..='\u{2040}')
     };
+    name.starts_with(starts_name) && name.chars().all(more)
+}
+
+fn is_name(name: &str) -> bool {
     match name.split_once(':') {
-        Some((prefix, local)) => part(prefix) && part(local),
-        None => part(name),
+        Some((prefix, local)) => is_ncname(prefix) && is_ncname(local),
+        None => is_ncname(name),
     }
 }
 
@@ -262,6 +279,32 @@ fn attributes(xml: &str, span: Range<usize>) -> Result<Vec<Attr<'_>>, Fault> {
     }
 }
 
+/// The XML declaration at `span` has a version, then maybe an encoding, then maybe standalone.
+fn check_declaration(xml: &str, span: Range<usize>) -> Result<(), Fault> {
+    let attrs = attributes(xml, span.start + "<?xml".len()..span.end - "?>".len())?;
+    if attrs.first().is_none_or(|a| a.name != "version") {
+        let why = "the XML declaration has to start with a version";
+        return Err(Fault::new(span.start, why));
+    }
+    let mut order = ["version", "encoding", "standalone"].into_iter();
+    for a in attrs {
+        let valid = match a.name {
+            "version" => (a.raw.strip_prefix("1."))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+            "encoding" => {
+                a.raw.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && (a.raw.bytes()).all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            }
+            _ => matches!(a.raw, "yes" | "no"),
+        };
+        if !order.any(|name| name == a.name) || !valid {
+            let why = format!("invalid {}={:?} in the XML declaration", a.name, a.raw);
+            return Err(Fault::new(span.start, why));
+        }
+    }
+    Ok(())
+}
+
 /// Entity and character references have to be predefined and give XML characters.
 fn check_references(raw: &str, at: usize) -> Result<(), Fault> {
     let text = unescape(raw).map_err(|e| Fault::new(at, e))?;
@@ -304,6 +347,16 @@ impl<'x> Doc<'x> {
                 Event::DocType(_) => return Err(Fault { at, why: None }),
                 Event::Decl(_) if at != bom => {
                     return Err(Fault::new(at, "XML declaration after the start"))
+                }
+                Event::Decl(_) => check_declaration(xml, at..end)?,
+                Event::PI(_) => {
+                    let inside = &xml[at + "<?".len()..end - "?>".len()];
+                    let target = inside.split([' ', '\t', '\r', '\n']).next();
+                    let target = target.unwrap_or_default();
+                    if !is_ncname(target) || target.eq_ignore_ascii_case("xml") {
+                        let why = format!("invalid processing instruction target {target:?}");
+                        return Err(Fault::new(at, why));
+                    }
                 }
                 Event::Start(ref e) | Event::Empty(ref e) => {
                     if outside && std::mem::replace(&mut rooted, true) {
@@ -460,27 +513,32 @@ impl<'x> Doc<'x> {
         attributes(self.xml, self.attr_span(i)).unwrap_or_default()
     }
 
-    /// The attribute of `i` that `name` means, by namespace and local name.
-    fn attr(&self, i: usize, name: &str) -> Option<Attr<'x>> {
-        let (prefix, local) = split(name);
-        let uris = match prefix {
-            "" | "xmlns" => Vec::new(),
-            _ => match self.lookup(Some(i), prefix) {
-                Some(uri) => vec![self.uris[uri].clone()],
-                None => well_known(prefix),
-            },
-        };
+    /// The namespaces of attribute `name` in an XPath, as for a step; `None` for a name that
+    /// is compared as it is.
+    fn attr_uris(&self, name: &str) -> Option<Vec<usize>> {
+        match split(name).0 {
+            "" | "xml" | "xmlns" => None,
+            prefix => Some(self.step_uris(prefix).unwrap_or_default()),
+        }
+    }
+
+    /// The attribute of `i` with the local name of `name` in one of the namespaces `uris`.
+    fn attr(&self, i: usize, name: &str, uris: &Option<Vec<usize>>) -> Option<Attr<'x>> {
         self.attrs(i).into_iter().find(|a| {
-            let (p, l) = split(a.name);
-            a.name == name && uris.is_empty()
-                || l == local
-                    && !p.is_empty()
-                    && (self.lookup(Some(i), p)).is_some_and(|u| uris.contains(&self.uris[u]))
+            let (prefix, local) = split(a.name);
+            match uris {
+                None => a.name == name,
+                Some(uris) => {
+                    local == split(name).1
+                        && !prefix.is_empty()
+                        && (self.lookup(Some(i), prefix)).is_some_and(|u| uris.contains(&u))
+                }
+            }
         })
     }
 
-    fn attr_value(&self, i: usize, name: &str) -> Option<String> {
-        let a = self.attr(i, name)?;
+    fn attr_value(&self, i: usize, name: &str, uris: &Option<Vec<usize>>) -> Option<String> {
+        let a = self.attr(i, name, uris)?;
         unescape(a.raw).ok().map(|v| v.into_owned())
     }
 
@@ -489,20 +547,21 @@ impl<'x> Doc<'x> {
     }
 
     /// The URIs an XPath name with `prefix` stands for. No prefix means the default namespace of
-    /// the root element, or the root's own when it has no default. A prefix means what the root
-    /// declares, else what it stands for in OOXML, else what any element declares.
+    /// the root element, or the root's own when it has no default. A prefix means what it stands
+    /// for in OOXML, whatever the part binds it to; another one what the root declares, else what
+    /// any element declares.
     fn step_uris(&self, prefix: &str) -> Option<Vec<usize>> {
+        let known = well_known(prefix);
+        if !known.is_empty() {
+            let ids = 0..self.uris.len();
+            return Some(ids.filter(|i| known.contains(&self.uris[*i])).collect());
+        }
         let root = self.lookup(Some(0), prefix);
         if prefix.is_empty() {
             return Some(vec![root.unwrap_or(self.nodes[0].ns)]);
         }
         if let Some(uri) = root {
             return Some(vec![uri]);
-        }
-        let known = well_known(prefix);
-        if !known.is_empty() {
-            let ids = 0..self.uris.len();
-            return Some(ids.filter(|i| known.contains(&self.uris[*i])).collect());
         }
         let decls = self.nodes.iter().flat_map(|n| &n.decls);
         let found: BTreeSet<usize> = decls.filter(|d| d.0 == prefix).map(|d| d.1).collect();
@@ -533,19 +592,28 @@ impl<'x> Doc<'x> {
             }
             let mut next = vec![false; current.len()];
             let mut counts = vec![HashMap::<usize, usize>::new(); step.tests.len()];
+            let attr_uris = |test: &Test| match test {
+                Test::Attr(name, _) => self.attr_uris(name),
+                Test::Index(_) => None,
+            };
+            let named: Vec<_> = step.tests.iter().map(attr_uris).collect();
             for (i, node) in self.nodes.iter().enumerate() {
                 let parent = slot(node);
                 next[i + 1] = current[parent]
                     && uris.contains(&node.ns)
                     && split(&self.xml[node.name.clone()]).1 == local
-                    && (step.tests.iter().zip(&mut counts)).all(|(test, counts)| match test {
-                        Test::Attr(name, value) => self.attr_value(i, name).as_ref() == Some(value),
-                        Test::Index(n) => {
-                            let count = counts.entry(parent).or_default();
-                            *count += 1;
-                            count == n
-                        }
-                    });
+                    && (step.tests.iter().zip(&named).zip(&mut counts)).all(
+                        |((test, uris), counts)| match test {
+                            Test::Attr(name, value) => {
+                                self.attr_value(i, name, uris).as_ref() == Some(value)
+                            }
+                            Test::Index(n) => {
+                                let count = counts.entry(parent).or_default();
+                                *count += 1;
+                                count == n
+                            }
+                        },
+                    );
             }
             current = next;
         }
@@ -609,15 +677,25 @@ impl<'x> Doc<'x> {
         let value = xml_escape_attr(value)
             .replace('\n', "&#10;")
             .replace('\t', "&#9;");
-        if let Some(old) = self.attr(i, name) {
+        let prefix = split(name).0;
+        let bound = self.lookup(Some(i), prefix);
+        let uris = match well_known(prefix).is_empty() {
+            // a name of the part's own means what it does at that element
+            true => (self.attr_uris(name)).map(|_| bound.into_iter().collect()),
+            false => self.attr_uris(name),
+        };
+        if let Some(old) = self.attr(i, name, &uris) {
             return Ok((old.at..old.at + old.raw.len(), value));
         }
-        let prefix = split(name).0;
-        let bound =
-            matches!(prefix, "" | "xml" | "xmlns") || self.lookup(Some(i), prefix).is_some();
-        let decl = match bound {
-            true => String::new(),
-            false => self.declaration(part, prefix)?,
+        let decl = match (&uris, bound) {
+            (None, _) => String::new(),
+            (Some(_), None) => self.declaration(part, prefix)?,
+            (Some(uris), Some(uri)) if uris.contains(&uri) => String::new(),
+            (Some(_), Some(uri)) => {
+                let uri = &self.uris[uri];
+                let why = format!("{name} cannot be set where {prefix:?} is bound to {uri:?}");
+                return Err(raw_error(part, why));
+            }
         };
         let at = self.attr_span(i).end;
         Ok((at..at, format!(r#"{decl} {name}="{value}""#)))
@@ -633,12 +711,19 @@ fn well_known(prefix: &str) -> Vec<String> {
         }]
     };
     let one = |uri: &str| vec![uri.to_owned()];
+    // legacy drawings (VML) use the prefix of the format for a namespace of their own
+    let vml = |path: &str, kind: &str| {
+        let mut uris = both(path);
+        uris.push(format!("urn:schemas-microsoft-com:office:{kind}"));
+        uris
+    };
     let ms = |path: &str| vec![format!("http://schemas.microsoft.com/office/{path}")];
     match prefix {
         "w" => both("wordprocessingml/2006/main"),
-        "p" => both("presentationml/2006/main"),
+        "p" => vml("presentationml/2006/main", "powerpoint"),
         "a" => both("drawingml/2006/main"),
-        "x" | "s" | "sml" => both("spreadsheetml/2006/main"),
+        "x" => vml("spreadsheetml/2006/main", "excel"),
+        "s" | "sml" => both("spreadsheetml/2006/main"),
         "r" => both("officeDocument/2006/relationships"),
         "c" => both("drawingml/2006/chart"),
         "pic" => both("drawingml/2006/picture"),
@@ -762,8 +847,9 @@ pub fn check_xml(part: &str, bytes: &[u8]) -> Result<(), OpcError> {
 /// The XPath subset has element paths (`/a/b`, `//b`, `a//b`) with positions (`b[2]`) and
 /// attribute values (`b[@r:id='rId1']`). As in XPath, a position counts among siblings, and
 /// `(//b)[2]` takes the second match of all. A path without a leading `/` starts at the document
-/// or at its root element. Names match by namespace URI: a prefix means what the part declares or
-/// what it customarily means in OOXML, and a name without one is in the part's default namespace.
+/// or at its root element. Names match by namespace URI: a customary OOXML prefix (`w`, `r`, `x`)
+/// means that namespace, whatever the part binds the prefix to, any other prefix what the part
+/// declares, and a name without one is in the part's default namespace.
 pub fn raw_xml(
     view: &impl PartView,
     part_path: &str,
@@ -806,7 +892,8 @@ pub fn xml_attributes(
 ) -> Result<Vec<Vec<Option<String>>>, OpcError> {
     let doc = Doc::parse(part, bytes, true)?;
     let hits = doc.select(part, xpath)?;
-    let row = |i: usize| names.iter().map(|n| doc.attr_value(i, n)).collect();
+    let names: Vec<_> = names.iter().map(|n| (*n, doc.attr_uris(n))).collect();
+    let row = |i: usize| (names.iter().map(|(n, uris)| doc.attr_value(i, n, uris))).collect();
     Ok(hits.into_iter().map(row).collect())
 }
 
@@ -826,8 +913,36 @@ impl AddedParts {
         self.0.insert(index, Some(added));
     }
 
-    /// Has to be called whenever the batch deletes a part. A part created later under the same
-    /// name, even with the same relationship id, is not the one the [`AddPart`] added.
+    /// [`OpcPackage::apply_patch_in_memory`], after which the parts `patch` removes count as
+    /// deleted here too.
+    pub fn apply_patch(
+        &mut self,
+        package: &OpcPackage,
+        patch: &PackagePatch,
+    ) -> Result<OpcPackage, OpcError> {
+        let patch = package.resolve_effective_patch(patch)?;
+        let next = package.apply_patch_in_memory(&patch)?;
+        patch
+            .removed
+            .iter()
+            .for_each(|part| self.part_removed(part));
+        Ok(next)
+    }
+
+    /// What the batch added and `view` still has, by the order of the edits.
+    pub fn live(&self, view: &impl PartView) -> Result<Vec<AddedPart>, OpcError> {
+        let mut live = Vec::new();
+        for added in self.0.values().flatten() {
+            if is_live(view, added)? {
+                live.push(added.clone());
+            }
+        }
+        Ok(live)
+    }
+
+    /// Has to be called whenever a batch that stages its parts itself deletes one;
+    /// [`AddedParts::apply_patch`] does so. A part created later under the same name, even with
+    /// the same relationship id, is not the one the [`AddPart`] added.
     pub fn part_removed(&mut self, part: &str) {
         for added in self.0.values_mut() {
             if (added.as_ref()).is_some_and(|a| a.part_path.eq_ignore_ascii_case(part)) {
@@ -864,14 +979,7 @@ impl AddedParts {
                 "has a relationship of {parent_part:?}, not of this part"
             ));
         }
-        let rels = read_rels(view, parent_part)?.1;
-        let mut live = rels.iter().filter(|r| r.id == *rel_id);
-        let leads = |r: &Relationship| {
-            !r.is_external()
-                && resolve_rel_target(parent_part, &r.target)
-                    .is_ok_and(|p| p.eq_ignore_ascii_case(part_path))
-        };
-        if !live.next().is_some_and(leads) || live.next().is_some() {
+        if !is_live(view, added)? {
             return fail(format!(
                 "has {rel_id}, which no longer leads to {part_path}"
             ));
@@ -941,7 +1049,7 @@ impl AddedParts {
                 doc.set_attr(i, &part, name, value.unwrap_or_default())?
             }
         };
-        let new = [&xml[..at.start], &new, &xml[at.end..]]
+        let new = [&xml[..at.start], new.as_str(), &xml[at.end..]]
             .concat()
             .into_bytes();
         check_xml(&part, &new)?;
@@ -955,12 +1063,11 @@ impl AddedParts {
                 return refuse("the officeDocument relationship has to stay as it is".into());
             }
         }
-        let macros = macro_marks(&part, &bytes)?;
-        let drops_macros = !macros.is_subset(&macro_marks(&part, &new)?);
         Ok(RawChange {
+            drops_macros: drops_macros(&part, &bytes, &new)?,
             part,
             bytes: new,
-            drops_macros,
+            at,
         })
     }
 }
@@ -969,29 +1076,79 @@ pub(crate) fn is_main_rel(rel: &Relationship) -> bool {
     !rel.is_external() && rel.rel_type.ends_with("/officeDocument")
 }
 
-/// What marks a VBA project in `part`: its relationships, or its and the main part's content type.
-fn macro_marks(part: &str, xml: &[u8]) -> Result<BTreeSet<String>, OpcError> {
-    if part.eq_ignore_ascii_case(CONTENT_TYPES) {
-        let mut marks = BTreeSet::new();
-        for (path, name) in [
-            ("/Types/Override", "PartName"),
-            ("/Types/Default", "Extension"),
+/// Whether the relationship `added` got still leads from its parent to the added part.
+fn is_live(view: &impl PartView, added: &AddedPart) -> Result<bool, OpcError> {
+    let rels = read_rels(view, &added.parent_part)?.1;
+    let mut named = rels.iter().filter(|r| r.id == added.rel_id);
+    let leads = |r: &Relationship| {
+        !r.is_external()
+            && resolve_rel_target(&added.parent_part, &r.target)
+                .is_ok_and(|p| p.eq_ignore_ascii_case(&added.part_path))
+    };
+    Ok(named.next().is_some_and(leads) && named.next().is_none())
+}
+
+/// The content types `[Content_Types].xml` gives, in lower case, by part and by extension.
+#[derive(Default)]
+struct ContentTypes {
+    parts: BTreeMap<String, BTreeSet<String>>,
+    extensions: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl ContentTypes {
+    fn parse(xml: &[u8]) -> Result<Self, OpcError> {
+        let mut types = Self::default();
+        for (map, path, name) in [
+            (&mut types.parts, "/Types/Override", "PartName"),
+            (&mut types.extensions, "/Types/Default", "Extension"),
         ] {
-            for row in xml_attributes(part, xml, path, &[name, "ContentType"])? {
-                let kind = row[1].as_deref().unwrap_or_default();
-                if kind.contains("macroEnabled") || kind.ends_with(".vbaProject") {
-                    marks.insert(format!("{:?}", row));
-                }
+            for row in xml_attributes(CONTENT_TYPES, xml, path, &[name, "ContentType"])? {
+                let [name, kind] = [0, 1].map(|i| row[i].as_deref().unwrap_or_default());
+                let kinds = map.entry(part_key(name.trim_start_matches('/')));
+                kinds.or_default().insert(kind.to_ascii_lowercase());
             }
         }
-        return Ok(marks);
+        Ok(types)
+    }
+
+    /// What applies to `part`: its Override, else the Default of its extension.
+    fn of(&self, part: &str) -> Option<&BTreeSet<String>> {
+        let extension = || {
+            part.rsplit('/')
+                .next()?
+                .rsplit_once('.')
+                .map(|(_, ext)| ext)
+        };
+        (self.parts.get(part)).or_else(|| self.extensions.get(extension()?))
+    }
+}
+
+/// Whether changing `part` from `old` to `new` takes a VBA project's relationship away, or gives
+/// a macro part another content type than the one in effect: also by an Override above the Default
+/// of its extension.
+fn drops_macros(part: &str, old: &[u8], new: &[u8]) -> Result<bool, OpcError> {
+    if part.eq_ignore_ascii_case(CONTENT_TYPES) {
+        let (old, new) = (ContentTypes::parse(old)?, ContentTypes::parse(new)?);
+        let is_macro = |kinds: &BTreeSet<String>| {
+            (kinds.iter()).any(|k| k.contains("vba") || k.contains("macro"))
+        };
+        let lost = |was: Option<&BTreeSet<String>>, now| was.is_some_and(is_macro) && was != now;
+        // a Default stands for the parts no Override names
+        let mut extensions = old.extensions.keys();
+        return Ok(
+            (old.parts.keys().chain(new.parts.keys())).any(|p| lost(old.of(p), new.of(p)))
+                || extensions.any(|e| lost(old.extensions.get(e), new.extensions.get(e))),
+        );
     }
     if !part.to_ascii_lowercase().ends_with(".rels") {
-        return Ok(BTreeSet::new());
+        return Ok(false);
     }
-    let mut rels = parse_relationships(part, xml)?;
-    rels.retain(|r| r.rel_type.ends_with("/vbaProject") && !r.is_external());
-    Ok(rels.into_iter().map(|r| r.target).collect())
+    let projects = |xml: &[u8]| -> Result<BTreeSet<String>, OpcError> {
+        let mut rels = parse_relationships(part, xml)?;
+        rels.retain(|r| r.rel_type.ends_with("/vbaProject") && !r.is_external());
+        Ok(rels.into_iter().map(|r| r.target).collect())
+    };
+    Ok(!projects(old)?.is_subset(&projects(new)?))
 }
 
 /// Name, relationships and, when it is stored, XML of a `.rels` part.

@@ -2,12 +2,14 @@
 
 use crate::edit::Batch;
 use crate::reader::{parse_styles, related_part};
+use crate::sdt::range_hits_locked_sdt;
 use crate::types::DocxError;
 use bitefoundry_opc::{
-    resolve_rel_target, strip_utf8_bom, validate_package_with, xml_attributes, AddPart, OpcError,
-    PartView, RawSet, ValidationReport,
+    raw_xml, resolve_rel_target, strip_utf8_bom, validate_package_with, xml_attributes, AddPart,
+    AddedPart, OpcError, PartView, RawSet, ValidationReport,
 };
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// The batch's parts, with the main part as the edits before this one left it.
@@ -38,6 +40,46 @@ impl PartView for Staged<'_, '_> {
     }
 }
 
+/// Refuses a change of the bytes `at` of `part` that touches a locked content control (`w:lock`),
+/// its lock included. One locked against deletion only still takes changes of what it holds.
+fn check_locks(view: &Staged<'_, '_>, part: &str, at: &Range<usize>) -> Result<(), DocxError> {
+    const LOCK: &str = "//w:sdt/w:sdtPr/w:lock";
+    let xml = view.part_bytes(part)?;
+    if !xml.windows(5).any(|w| w == b"ocked") {
+        return Ok(());
+    }
+    let spans = |xpath| raw_xml(view, part, Some(xpath), None, None).map(|r| r.spans);
+    let (sdts, contents) = (spans("//w:sdt")?, spans("//w:sdt/w:sdtContent")?);
+    let holds = |outer: &Range<usize>, inner: &Range<usize>| {
+        outer.start <= inner.start && inner.end <= outer.end
+    };
+    let kinds = xml_attributes(part, &xml, LOCK, &["w:val"])?;
+    for (lock, kind) in spans(LOCK)?.iter().zip(kinds) {
+        let why = match kind[0].as_deref() {
+            Some("sdtLocked") => "deletion",
+            Some("contentLocked" | "sdtContentLocked") => "content changes",
+            _ => continue,
+        };
+        // in document order the last control around the lock is its own, and the first content in
+        // that control is the control's
+        let Some(sdt) = sdts.iter().rfind(|s| holds(s, lock)) else {
+            continue;
+        };
+        let content = contents.iter().find(|c| holds(sdt, c));
+        let inside =
+            content.is_some_and(|c| c.start < at.start && at.start < c.end && at.end <= c.end);
+        if range_hits_locked_sdt(std::slice::from_ref(sdt), at.clone())
+            && !(inside && why == "deletion")
+        {
+            return crate::edit::invalid(format!(
+                "raw_set would change a content control of {part} that is locked against {why} \
+                 (w:lock)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Applies `op` and returns the main part's XML.
 pub(crate) fn raw_set(
     batch: &mut Batch<'_>,
@@ -52,6 +94,7 @@ pub(crate) fn raw_set(
         let why = "raw_set cannot take the document's macros away";
         return Err(DocxError::Unsupported(why.into()));
     }
+    check_locks(&view, &change.part, &change.at)?;
     let (body, bom) = strip_utf8_bom(&change.bytes);
     let is_main = change.part == batch.main;
     if is_main && bom != batch.bom {
@@ -81,6 +124,11 @@ pub(crate) fn add_part(
     }
     batch.added_parts.record(batch.outcome.applied, added);
     reload_styles(batch)
+}
+
+/// What the batch's added parts are in the end.
+pub(crate) fn added_parts(batch: &Batch<'_>, main_xml: &str) -> Result<Vec<AddedPart>, DocxError> {
+    Ok(batch.added_parts.live(&Staged { batch, main_xml })?)
 }
 
 /// Has the edits after this one see the styles part as it is staged now.

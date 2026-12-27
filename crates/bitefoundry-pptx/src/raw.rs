@@ -3,8 +3,8 @@
 use crate::overlay::WorkingParts;
 use crate::{PptxError, Result};
 use bitefoundry_opc::{
-    rel_target, rels_path_for, resolve_rel_target, validate_package_with, xml_attributes, AddPart,
-    RawSet, ValidationReport,
+    has_root, rel_target, rels_path_for, resolve_rel_target, validate_package_with, xml_attributes,
+    AddPart, RawSet, ValidationReport,
 };
 use std::collections::{BTreeSet, HashSet};
 
@@ -85,7 +85,10 @@ pub fn validate(bytes: &[u8]) -> ValidationReport {
                 }
             }
             let rel = slide[1].as_deref().unwrap_or_default();
-            if !rel_target(package, main, rel).is_some_and(|(kind, _)| kind == "slide") {
+            let leads = |(kind, part): (String, String)| {
+                kind == "slide" && has_root(package, &part, "/p:sld")
+            };
+            if !rel_target(package, main, rel).is_some_and(leads) {
                 let why = format!("slide {}: r:id {rel:?} leads to no slide part", i + 1);
                 report.push(main, "missing_slide_part", why);
             }

@@ -372,6 +372,7 @@ fn hidden_formulas_of_a_protected_sheet_are_not_read() {
         (Some("//c[@r='B1']"), None),
         (Some("//f"), None),
         (Some("(//f)[2]"), None),
+        (Some("//sheetData"), None),
     ] {
         for part in [SHEET, "/XL/worksheets/SHEET1.xml"] {
             match read(&bytes, part, xpath, limit) {
@@ -385,6 +386,11 @@ fn hidden_formulas_of_a_protected_sheet_are_not_read() {
     assert_eq!(
         read(&bytes, SHEET, Some("//c[@r='A1']/f"), None).unwrap(),
         "<f>1+1</f>"
+    );
+    // the value beside a hidden formula is on show
+    assert_eq!(
+        read(&bytes, SHEET, Some("//c[@r='B1']/v"), None).unwrap(),
+        "<v>4</v>"
     );
     assert_eq!(
         read(&bytes, SHEET, Some("//sheetProtection"), None).unwrap(),
@@ -424,7 +430,13 @@ fn hidden_formulas_of_a_protected_sheet_are_not_read() {
     let bytes = apply(&book(ROWS, ""), &edits).unwrap();
     assert!(read(&bytes, path, None, Some(5)).is_err());
     assert!(read(&bytes, path, Some("//tableColumn[2]"), None).is_err());
-    read(&bytes, path, Some("//tableColumn[1]"), None).unwrap();
+    for path in [path, "/XL/Tables/TABLE1.xml"] {
+        read(&bytes, path, Some("//tableColumn[1]"), None).unwrap();
+        assert!(matches!(
+            read(&bytes, path, Some("//tableColumn[2]"), None),
+            Err(XlsxError::ProtectedSheet { .. })
+        ));
+    }
 }
 
 #[test]
@@ -562,6 +574,12 @@ fn sheets_signatures_and_macros_are_respected() {
         None,
     );
     refused(&macros, &[drop], "macros");
+    // an Override goes before the Default that marks the project
+    let types = "[Content_Types].xml";
+    let hide =
+        r#"<Override PartName="/xl/vbaProject.bin" ContentType="application/octet-stream"/>"#;
+    let hide = raw(types, "/ct:Types", RawAction::Append, Some(hide));
+    refused(&macros, &[hide], "macros");
 }
 
 #[test]
@@ -609,9 +627,178 @@ fn validate_reports_workbook_faults() {
         )
     });
     assert_ne!(chartsheet, bytes);
+    // the relationship and the root element have to agree on the kind of sheet
+    assert_eq!(codes(&chartsheet), ["missing_sheet_part"]);
+    let chartsheet = with(&chartsheet, "xl/worksheets/sheet2.xml", |_| {
+        CHARTSHEET.into()
+    });
     assert_eq!(codes(&chartsheet), [""; 0]);
+    let styles = with(&bytes, BOOK_RELS, |x| {
+        x.replace("worksheets/sheet2.xml", "styles.xml")
+    });
+    assert_eq!(codes(&styles), ["missing_sheet_part"]);
     let gone = with(&bytes, BOOK_RELS, |x| {
         x.replace("worksheets/sheet2.xml", "worksheets/gone.xml")
     });
     assert_eq!(codes(&gone), ["missing_target_part", "missing_sheet_part"]);
+}
+
+const CHARTSHEET: &str =
+    r#"<chartsheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>"#;
+
+#[test]
+fn a_chart_sheet_is_not_detached() {
+    let ty = "application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml";
+    let first = open(book("", "")).raw_xml(BOOK, Some("//sheet[1]"), None, None);
+    let entry = first.unwrap().xml.replace("Sheet1", "Chart");
+    let entry = entry.replace(r#"sheetId="1""#, r#"sheetId="7""#);
+    let edits = [
+        add(
+            BOOK,
+            "xl/chartsheets/sheet1.xml",
+            ty,
+            "chartsheet",
+            CHARTSHEET.as_bytes(),
+        ),
+        raw(BOOK, "//sheets", RawAction::Append, Some(&entry)),
+        take_id(BOOK, "//sheet[@sheetId='7']", 0),
+    ];
+    let bytes = apply(&book("", ""), &edits).unwrap();
+    let rel = "//rel:Relationship[@Target='chartsheets/sheet1.xml']";
+    let id = open(bytes.clone())
+        .raw_xml(BOOK, Some("//sheet[1]"), None, None)
+        .unwrap()
+        .xml;
+    let id = id
+        .split("r:id=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_owned();
+    for edit in [
+        attr(BOOK_RELS, rel, "Target", "worksheets/sheet1.xml"),
+        attr(BOOK_RELS, rel, "Target", "styles.xml"),
+        attr(BOOK_RELS, rel, "Type", &format!("{REL}/dialogsheet")),
+        raw(BOOK_RELS, rel, RawAction::Remove, None),
+        attr(BOOK, "//sheet[@sheetId='7']", "r:id", &id),
+        raw(BOOK, "//sheet[@sheetId='7']", RawAction::Remove, None),
+    ] {
+        refused(&bytes, &[edit], "would detach a sheet");
+    }
+    apply(
+        &bytes,
+        &[attr(BOOK, "//sheet[@sheetId='7']", "name", "Other")],
+    )
+    .unwrap();
+}
+
+#[test]
+fn raw_values_are_validated_and_blamed_on_their_edit() {
+    let rule = r#"<dataValidations count="1"><dataValidation type="decimal" operator="greaterThan" showErrorMessage="1" sqref="A1:B9"><formula1>0</formula1></dataValidation></dataValidations>"#;
+    let bytes = book(
+        r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>1</v></c></row>"#,
+        rule,
+    );
+    let value = |cell: &str, n: &str| {
+        let (path, v) = (format!("//c[@r='{cell}']/v"), format!("<v>{n}</v>"));
+        raw(SHEET, &path, RawAction::Replace, Some(&v))
+    };
+    let blamed = |edits: &[XlsxEdit]| match apply(&bytes, edits) {
+        Err(XlsxError::ValidationFailed { index, coord, .. }) => (index, coord),
+        other => panic!("{other:?}"),
+    };
+    let a1 = |index| (index, "A1".to_string());
+    assert_eq!(blamed(&[value("A1", "-5")]), a1(1));
+    assert_eq!(blamed(&[set(1, "A1", 2.), value("A1", "-5")]), a1(2));
+    assert_eq!(
+        blamed(&[set(1, "A1", 2.), value("A1", "-5"), set(1, "B1", 3.)]),
+        a1(2)
+    );
+    assert_eq!(blamed(&[value("A1", "5"), set(1, "A1", -2.)]), a1(2));
+    apply(&bytes, &[value("A1", "-5"), set(1, "A1", 2.)]).unwrap();
+    // a cell the raw edit leaves alone stays the matter of the edit that wrote it
+    assert_eq!(blamed(&[set(1, "A1", -2.), value("B1", "5")]), a1(1));
+}
+
+#[test]
+fn formulas_follow_a_shared_string_changed_in_place() {
+    const SST: &str = "xl/sharedStrings.xml";
+    let ty = "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml";
+    let table = r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>abc</t></si><si><t>x</t></si></sst>"#;
+    let bytes = apply(
+        &book("", ""),
+        &[add(BOOK, SST, ty, "sharedStrings", table.as_bytes())],
+    );
+    let rows = r#"<sheetData><row r="2"><c r="A2" t="s"><v>0</v></c><c r="B2"><f>LEN(A2)</f><v>3</v></c><c r="C2" t="s"><v>1</v></c><c r="D2"><f>LEN(C2)</f><v>1</v></c></row></sheetData>"#;
+    let bytes = with(&bytes.unwrap(), SHEET, |x| {
+        x.replace("<sheetData></sheetData>", rows)
+    });
+    let edit = raw(
+        SST,
+        "/sst/si[1]/t",
+        RawAction::Replace,
+        Some("<t>abcdefgh</t>"),
+    );
+    let shown = |wb: &XlsxWorkbook, cell: &str| {
+        let path = format!("//c[@r='{cell}']/v");
+        wb.raw_xml(SHEET, Some(&path), None, None).unwrap().xml
+    };
+    let mut wb = open(bytes.clone());
+    assert_eq!(shown(&wb, "B2"), "<v>3</v>");
+    wb.apply_in_memory_deferred(std::slice::from_ref(&edit), EditOptions::default())
+        .unwrap();
+    // the stale value goes, and only that one
+    assert_eq!(
+        (shown(&wb, "B2"), shown(&wb, "D2")),
+        ("".into(), "<v>1</v>".into())
+    );
+    assert!(wb.full_calc_on_load());
+    let now = open(apply(&bytes, &[edit]).unwrap());
+    let want = if cfg!(feature = "calc") {
+        "<v>8</v>"
+    } else {
+        ""
+    };
+    assert_eq!(
+        (shown(&now, "B2").as_str(), shown(&now, "D2").as_str()),
+        (want, "<v>1</v>")
+    );
+}
+
+#[test]
+fn the_outcome_lists_the_added_parts() {
+    let run = |edits: &[XlsxEdit]| {
+        let wb = open(book("", ""));
+        wb.apply_edits_bytes(edits, EditOptions::default())
+            .unwrap()
+            .1
+            .added_parts
+    };
+    let png = |name: &str| add(SHEET, name, "image/png", "image", b"x");
+    let edits = [
+        png("xl/media/a.png"),
+        set(1, "A1", 1.),
+        png("xl/media/b.png"),
+    ];
+    let part = |name: &str, id: &str| AddedPart {
+        parent_part: SHEET.into(),
+        part_path: name.into(),
+        rel_id: id.into(),
+    };
+    let (a, b) = (
+        part("xl/media/a.png", "rId1"),
+        part("xl/media/b.png", "rId2"),
+    );
+    assert_eq!(run(&edits), [a, b.clone()]);
+    let rels = "xl/worksheets/_rels/sheet1.xml.rels";
+    let unlink = raw(
+        rels,
+        "//rel:Relationship[@Id='rId1']",
+        RawAction::Remove,
+        None,
+    );
+    assert_eq!(run(&[&edits[..], &[unlink]].concat()), [b]);
+    assert_eq!(run(&edits[1..2]), []);
 }

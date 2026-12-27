@@ -582,9 +582,11 @@ impl Targets {
                 self.affected.insert(new.sheet(*sheet_id)?.name.clone());
             }
             RawSet(_) => {
-                let cells = crate::raw::changed_cells(old, new);
-                self.affected.extend(cells.iter().map(|(s, _)| s.clone()));
-                self.touched.extend(cells);
+                for (id, name, c) in crate::raw::changed_cells(old, new) {
+                    self.inputs.insert((id, c), index);
+                    self.affected.insert(name.clone());
+                    self.touched.insert((name, c));
+                }
             }
             _ => {}
         }
@@ -827,6 +829,7 @@ impl XlsxWorkbook {
         });
         let live = staged_live.as_ref().unwrap_or(self);
         let charts_changed = targets.finish(w, self, live, &mut batch.outcome)?;
+        batch.outcome.added_parts = w.added.live(&*w).map_err(XlsxError::from)?;
         let mut patch = self.part_patch(&w.parts)?;
         if opts.strip_signatures && self.info.digitally_signed {
             patch.strip_signatures();
@@ -924,6 +927,7 @@ impl XlsxWorkbook {
             calc_chain_removed: false,
             deferred_recalc: false,
             validation_alerts: vec![],
+            added_parts: vec![],
         };
         let mut targets = Targets::default();
         let reapply = edits
@@ -1073,9 +1077,6 @@ impl XlsxWorkbook {
                 }
                 let mut next = reader::reload_working(live, w, &w.dirty, w.sst_items_changed)?;
                 next.manual_rows.clone_from(&live.manual_rows);
-                if matches!(e, RawSet(_)) {
-                    crate::raw::check_sheets(live, &next)?;
-                }
                 targets.structural(live, &next, e, i + 1)?;
                 Ok::<_, XlsxError>(next)
             })();
@@ -1800,7 +1801,12 @@ impl XlsxWorkbook {
                 let key = (id, c.coord);
                 if plan.is_none()
                     && old.remove(&c.coord).is_none_or(|a| {
-                        a.formula != c.formula || a.v != c.v || a.inline != c.inline || a.t != c.t
+                        a.formula != c.formula
+                            || a.v != c.v
+                            || a.inline != c.inline
+                            || a.t != c.t
+                            // the item behind an index can change as well
+                            || crate::raw::shared_text(self, a) != crate::raw::shared_text(live, c)
                     })
                 {
                     dirty.insert(key);
@@ -2252,6 +2258,7 @@ impl XlsxWorkbook {
                 calc_chain_removed: chain,
                 deferred_recalc: changed && diff.deferred,
                 validation_alerts: Vec::new(),
+                added_parts: Vec::new(),
             },
             inverse_edits: Vec::new(),
             inverse_calc_diff: CalcDiff::default(),

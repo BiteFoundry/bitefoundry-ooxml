@@ -378,3 +378,56 @@ fn validate_reports_deck_faults() {
         ["duplicate_slide_id"]
     );
 }
+
+#[test]
+fn validate_wants_a_slide_behind_the_slide_list() {
+    let deck = blank();
+    let target = deck.slides()[0].part_path.replace("ppt/", "");
+    let bytes = with(&deck, MAIN_RELS, |xml| {
+        assert!(xml.contains(&target), "{xml}");
+        xml.replace(&target, "theme/theme1.xml")
+    });
+    let codes: Vec<_> = validate(&bytes)
+        .errors
+        .into_iter()
+        .map(|e| e.code)
+        .collect();
+    assert_eq!(codes, ["missing_slide_part"]);
+}
+
+#[test]
+fn the_replay_lists_the_added_parts() -> Result<()> {
+    let deck = blank();
+    let added = |edits: &[PptxEdit]| -> Result<Vec<AddedPart>> {
+        Ok(deck
+            .apply_edits(edits, &EditOptions::default())?
+            .1
+            .added_parts)
+    };
+    let edits = [
+        image("ppt/media/a.png", png(40)),
+        image("ppt/media/b.png", png(41)),
+    ];
+    let parts = added(&edits)?;
+    let paths: Vec<_> = parts.iter().map(|a| a.part_path.as_str()).collect();
+    assert_eq!(paths, ["ppt/media/a.png", "ppt/media/b.png"]);
+    assert!(parts.iter().all(|a| a.parent_part == SLIDE));
+    let rels = apply(&deck, &edits)?
+        .raw_xml(SLIDE_RELS, None, None, None)?
+        .xml;
+    assert!(
+        parts
+            .iter()
+            .all(|a| rels.contains(&format!(r#"Id="{}""#, a.rel_id))),
+        "{rels}"
+    );
+    let unlink = format!("//rel:Relationship[@Id='{}']", parts[0].rel_id);
+    let last = [
+        &edits[..],
+        &[raw(SLIDE_RELS, &unlink, RawAction::Remove, None)],
+    ]
+    .concat();
+    assert_eq!(added(&last)?, parts[1..]);
+    assert_eq!(added(&[])?, []);
+    Ok(())
+}

@@ -50,7 +50,8 @@ pub use raw::{
 };
 pub use rels_audit::{RelationshipIssue, RelationshipIssueKind};
 pub use validate::{
-    rel_target, validate_package, validate_package_with, ValidationIssue, ValidationReport,
+    has_root, rel_target, validate_package, validate_package_with, ValidationIssue,
+    ValidationReport,
 };
 
 /// Default total number of bytes all entries of one package may inflate to (512 MiB).

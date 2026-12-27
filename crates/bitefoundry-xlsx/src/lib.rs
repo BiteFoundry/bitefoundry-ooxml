@@ -22,7 +22,9 @@ pub mod calc;
 #[cfg(feature = "tui")]
 pub mod tui;
 
-pub use bitefoundry_opc::{AddPart, RawAction, RawSet, RawXml, ValidationIssue, ValidationReport};
+pub use bitefoundry_opc::{
+    AddPart, AddedPart, RawAction, RawSet, RawXml, ValidationIssue, ValidationReport,
+};
 pub use format::format_excel_date;
 pub use patch::{AppliedBatch, BatchReplay};
 pub use raw::validate;

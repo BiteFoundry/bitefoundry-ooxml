@@ -990,6 +990,13 @@ pub struct EditOutcome {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub validation_alerts: Vec<ValidationNotice>,
+    /// What each [`XlsxEdit::AddPart`] created, in the order of the edits, as long as no later edit
+    /// deleted it again.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub added_parts: Vec<bitefoundry_opc::AddedPart>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

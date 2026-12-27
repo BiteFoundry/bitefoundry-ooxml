@@ -73,9 +73,7 @@ pub fn validate_package_with(
     if let Some(package) = package {
         match main_part(&package) {
             Some(main) => {
-                let xml = package.read_part(&main).unwrap_or_default();
-                let root = xml_attributes(&main, &xml, root_xpath, &[]);
-                if root.is_ok_and(|r| r.is_empty()) {
+                if !has_root(&package, &main, root_xpath) {
                     let why = format!("the main part is not a {root_xpath}");
                     report.push(&main, "wrong_main_part", why);
                 }
@@ -104,8 +102,7 @@ fn check(bytes: &[u8]) -> (ValidationReport, Option<OpcPackage>) {
     };
     let mut malformed = HashSet::new();
     for part in package.entry_names() {
-        let lower = part.to_ascii_lowercase();
-        if !(lower.ends_with(".xml") || lower.ends_with(".rels")) {
+        if !is_checked(part) {
             continue;
         }
         let checked = (package.read_part(part)).and_then(|xml| check_xml(part, &utf8(xml)));
@@ -134,6 +131,20 @@ fn check(bytes: &[u8]) -> (ValidationReport, Option<OpcPackage>) {
         }
     }
     (report, Some(package))
+}
+
+/// Whether `part` has to be well-formed XML.
+fn is_checked(part: &str) -> bool {
+    let lower = part.to_ascii_lowercase();
+    lower.ends_with(".xml") || lower.ends_with(".rels")
+}
+
+/// Whether `xpath` (`/p:sld`) names the root element of `part`, by namespace and local name.
+/// True as well for a malformed part, which [`validate_package`] reports already.
+pub fn has_root(package: &OpcPackage, part: &str, xpath: &str) -> bool {
+    let xml = package.read_part(part);
+    let root = xml.and_then(|xml| xml_attributes(part, &utf8(xml), xpath, &[]));
+    root.map_or(is_checked(part), |root| !root.is_empty())
 }
 
 /// Custom XML may be stored as UTF-16, which is well-formed too.

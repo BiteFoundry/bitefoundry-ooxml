@@ -6,12 +6,13 @@ use crate::struct_edit::{check_workbook_protection, WorkingParts};
 use crate::types::{CellCoord, CellRange, EditOptions, ProtectionEdit, XlsxError};
 use crate::XlsxWorkbook;
 use bitefoundry_opc::{
-    self as opc, rel_target, rels_path_for, resolve_rel_target, validate_package_with,
+    self as opc, has_root, rel_target, rels_path_for, resolve_rel_target, validate_package_with,
     xml_attributes, AddPart, OpcError, PartView, RawSet, RawXml, ValidationReport,
 };
 use std::collections::BTreeSet;
 
 const CONTENT_TYPES: &str = "[Content_Types].xml";
+const SHEETS: &str = "/x:workbook/x:sheets/x:sheet";
 
 impl PartView for WorkingParts<'_> {
     fn stored_name(&self, name: &str) -> Option<String> {
@@ -44,8 +45,33 @@ pub(crate) fn raw_set(
         return Err(XlsxError::UnsupportedStructuralOp(why.into()));
     }
     w.sst_items_changed |= wb.strings_path.as_ref() == Some(&change.part);
+    let book = &wb.workbook_part;
+    let lists_sheets = [book, &rels_path_for(book)].contains(&&change.part);
+    let before = lists_sheets.then(|| listed(w, book)).transpose()?;
     w.put(&change.part, change.bytes);
+    if let Some(before) = before {
+        if !before.is_subset(&listed(w, book)?) {
+            let why = "raw_set would detach a sheet; use SheetEdit::Delete";
+            return Err(XlsxError::UnsupportedStructuralOp(why.into()));
+        }
+    }
     Ok(())
+}
+
+/// Every id of the sheet list and every part it leads to, with the kind of sheet: chart, dialog
+/// and macro sheets too. All have to stay, as `SheetEdit::Delete` also rewrites what refers to a
+/// sheet.
+fn listed(w: &WorkingParts, book: &str) -> Result<BTreeSet<(String, String)>, XlsxError> {
+    let rels = w.rels(book)?;
+    let mut found = BTreeSet::new();
+    for sheet in xml_attributes(book, w.xml(book)?.as_bytes(), SHEETS, &["sheetId", "r:id"])? {
+        if let Some(rel) = rels.iter().find(|r| Some(&r.id) == sheet[1].as_ref()) {
+            let kind = rel.rel_type.rsplit('/').next().unwrap_or_default();
+            found.insert((kind.into(), resolve_rel_target(book, &rel.target)?));
+        }
+        found.extend(sheet[0].clone().map(|id| ("sheetId".into(), id)));
+    }
+    Ok(found)
 }
 
 /// Stages the part `op` adds as edit `index` (0-based) of its batch.
@@ -68,20 +94,6 @@ pub(crate) fn add_part(
     Ok(())
 }
 
-/// Every sheet has to stay in its part: taking one out is `SheetEdit::Delete`, which also
-/// rewrites what refers to it.
-pub(crate) fn check_sheets(old: &XlsxWorkbook, new: &XlsxWorkbook) -> Result<(), XlsxError> {
-    let kept = |s: &crate::SheetInfo| {
-        let mut sheets = new.info.sheets.iter();
-        sheets.any(|n| n.part_path == s.part_path)
-    };
-    if old.tab_ids.is_subset(&new.tab_ids) && old.info.sheets.iter().all(kept) {
-        return Ok(());
-    }
-    let why = "raw_set would detach a sheet; use SheetEdit::Delete";
-    Err(XlsxError::UnsupportedStructuralOp(why.into()))
-}
-
 /// Whether raw changes to `part` can change what formulas give.
 pub(crate) fn affects_values(wb: &XlsxWorkbook, part: &str) -> bool {
     let part = part.trim_start_matches('/');
@@ -97,17 +109,19 @@ pub(crate) fn affects_values(wb: &XlsxWorkbook, part: &str) -> bool {
             .any(|p| p.eq_ignore_ascii_case(part))
 }
 
-/// The cells whose stored value or formula differs, by sheet name.
+/// The shared string `c` shows.
+pub(crate) fn shared_text<'a>(wb: &'a XlsxWorkbook, c: &RawCell) -> Option<&'a String> {
+    let index = c.v.as_deref().filter(|_| c.t.as_deref() == Some("s"))?;
+    wb.shared_strings.get(index.parse::<usize>().ok()?)
+}
+
+/// The cells whose stored value or formula differs, by sheet id and name.
 pub(crate) fn changed_cells(
     old: &XlsxWorkbook,
     new: &XlsxWorkbook,
-) -> BTreeSet<(String, CellCoord)> {
+) -> BTreeSet<(u32, String, CellCoord)> {
     fn stored<'a>(wb: &'a XlsxWorkbook, c: &'a RawCell) -> [Option<&'a str>; 3] {
-        let shared = (c.t.as_deref() == Some("s")).then(|| c.v.as_deref()?.parse().ok());
-        let shared = shared
-            .flatten()
-            .and_then(|i: usize| wb.shared_strings.get(i));
-        let v = shared.or(c.v.as_ref()).or(c.inline.as_ref());
+        let v = shared_text(wb, c).or(c.v.as_ref()).or(c.inline.as_ref());
         [c.t.as_deref(), v.map(String::as_str), c.formula.as_deref()]
     }
     let mut changed = BTreeSet::new();
@@ -119,7 +133,7 @@ pub(crate) fn changed_cells(
         for (a, a_book, b, b_book) in [(before, old, after, new), (after, new, before, old)] {
             for c in &a.cells {
                 if b.cell(c.coord).map(|d| stored(b_book, d)) != Some(stored(a_book, c)) {
-                    changed.insert((s.name.clone(), c.coord));
+                    changed.insert((s.sheet_id, s.name.clone(), c.coord));
                 }
             }
         }
@@ -204,6 +218,7 @@ impl XlsxWorkbook {
         limit: Option<usize>,
     ) -> Result<RawXml, XlsxError> {
         let part = part_path.trim_start_matches('/');
+        let part = self.package.find_part_ci(part).unwrap_or(part);
         let raw = opc::raw_xml(&*self.package, part, xpath, offset, limit)?;
         for s in &self.info.sheets {
             let d: &ParsedSheet = &self.parsed[&s.part_path];
@@ -215,10 +230,12 @@ impl XlsxWorkbook {
             };
             let shown = if s.part_path.eq_ignore_ascii_case(part) {
                 let mut cells = d.cells.iter().filter(hidden);
+                // the value beside a hidden formula is what the sheet shows
                 cells.find(|c| {
-                    let overlaps =
-                        |r: &std::ops::Range<usize>| r.start < c.span.end && c.span.start < r.end;
-                    raw.spans.iter().any(overlaps)
+                    c.f_span.as_ref().is_some_and(|f| {
+                        let mut spans = raw.spans.iter();
+                        spans.any(|r| r.start < f.end && f.start < r.end)
+                    })
                 })
             } else if d.table_paths.iter().any(|p| p.eq_ignore_ascii_case(part)) {
                 // a table repeats the formulas of its columns
@@ -250,19 +267,28 @@ impl XlsxWorkbook {
 pub fn validate(bytes: &[u8]) -> ValidationReport {
     validate_package_with(bytes, "/x:workbook", |package, main, report| {
         let xml = package.read_part(main).unwrap_or_default();
-        let list = "/x:workbook/x:sheets/x:sheet";
         // a part that cannot be read is reported already
-        let sheets = xml_attributes(main, &xml, list, &["name", "r:id"]).unwrap_or_default();
+        let sheets = xml_attributes(main, &xml, SHEETS, &["name", "r:id"]).unwrap_or_default();
         for sheet in sheets {
             let [name, id] = [0, 1].map(|i| sheet[i].as_deref().unwrap_or_default());
-            match rel_target(package, main, id) {
+            let target = rel_target(package, main, id).filter(|(kind, part)| {
+                let is = |root| has_root(package, part, root);
+                match kind.as_str() {
+                    "worksheet" => is("/x:worksheet"),
+                    // dialog and macro sheets are legacy kinds Excel still writes
+                    "chartsheet" => is("/x:chartsheet"),
+                    "dialogsheet" => is("/x:dialogsheet"),
+                    kind => {
+                        kind.ends_with("Macrosheet")
+                            && (is("/xm:macrosheet") || is("/x:macrosheet"))
+                    }
+                }
+            });
+            match target {
                 Some((kind, part)) if kind == "worksheet" => check_merges(package, &part, report),
-                // dialog and macro sheets are legacy kinds Excel still writes
-                Some((kind, _))
-                    if matches!(kind.as_str(), "chartsheet" | "dialogsheet")
-                        || kind.ends_with("Macrosheet") => {}
-                _ => {
-                    let why = format!("sheet {name:?}: r:id {id:?} leads to no sheet part");
+                Some(_) => {}
+                None => {
+                    let why = format!("sheet {name:?}: r:id {id:?} leads to no such sheet part");
                     report.push(main, "missing_sheet_part", why);
                 }
             }
