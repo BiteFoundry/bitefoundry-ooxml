@@ -624,6 +624,11 @@ fn is_false(flag: &bool) -> bool {
 }
 
 #[cfg(feature = "serde")]
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+#[cfg(feature = "serde")]
 fn is_true(flag: &bool) -> bool {
     *flag
 }
@@ -1964,6 +1969,17 @@ pub struct BookmarkItem {
     pub end_path: Option<String>,
     /// Visible text, with a line feed between paragraphs.
     pub text: String,
+    /// Visible characters (Unicode scalars) before the start marker in the paragraph at
+    /// `start_path`: text, tabs, line breaks and cached field results, but not inline page
+    /// breaks, deleted text or field instructions. `None` outside a paragraph.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub start_char: Option<usize>,
+    /// Inline page breaks (`<w:br w:type="page"/>`) before the start marker in that paragraph.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+    pub page_breaks_before: usize,
 }
 
 /// One user footnote or endnote parsed from `word/footnotes.xml` / `word/endnotes.xml`.
