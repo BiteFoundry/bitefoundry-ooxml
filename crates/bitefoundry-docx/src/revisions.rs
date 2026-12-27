@@ -17,7 +17,8 @@
 //! (`<w:cellIns>`, `<w:cellDel>`, `<w:cellMerge>`) and `<w:numberingChange>` are left as they are
 //! and counted as unsupported.
 
-use crate::edit::{splice, Batch};
+use crate::comments::name_end;
+use crate::edit::{close_tag, missing_ns, splice, with_ns, Batch};
 use crate::reader::{attr, is_opaque, next, xml_err, xml_reader, Ns};
 use crate::table_ops::promote_vmerge;
 use crate::types::DocxError;
@@ -547,25 +548,43 @@ impl Scan {
             let b = &self.paras[j];
             // the next paragraph's own mark revisions stay pending on the joined paragraph
             let marks = self.revs.iter().filter(|m| m.kind == Kind::Mark(j));
-            edits.push((r.full(), marks.map(|m| &xml[m.full()]).collect()));
             // of a paragraph that goes whole, not even its `w14:paraId` stays on the next one
             let from = a.ppr.as_ref().map_or(a.open.end, |ppr| ppr.end);
             let left = &xml[from..a.close.start];
-            if !r.del || !(left.contains(":r>") || left.contains(":r ")) {
-                let open = &xml[b.open.clone()];
-                let open = open.strip_suffix("/>").map(|tag| format!("{tag}>"));
-                let open = open.unwrap_or_else(|| xml[b.open.clone()].to_string());
-                edits.push((a.open.clone(), open));
-            }
+            let keeps = r.del && (left.contains(":r>") || left.contains(":r "));
+            let b_open = &xml[b.open.clone()];
+            // what moves from the next paragraph takes along the namespaces its start tag declares
+            let moved = |span: Range<usize>| match keeps {
+                true => with_ns(&xml[span], b_open),
+                false => xml[span].to_string(),
+            };
+            edits.push((r.full(), marks.map(|m| moved(m.full())).collect()));
             if let (None, Some(sect)) = (&a.sect, &b.sect) {
-                edits.push((a.tail..a.tail, xml[sect.clone()].to_string()));
+                edits.push((a.tail..a.tail, moved(sect.clone())));
+            }
+            let (to, close) = match &b.ppr {
+                _ if b.close.is_empty() && keeps => (b.open.end, close_tag(&xml[a.open.clone()])),
+                _ if b.close.is_empty() => (b.open.end, close_tag(b_open)),
+                Some(ppr) => (ppr.end, String::new()),
+                None => (b.open.end, String::new()),
+            };
+            let gone = if keeps { b } else { a };
+            let (from, tag) = (gone.open.start, &xml[gone.open.clone()]);
+            for (_, kid) in children(&xml[from..gone.close.end], part)? {
+                let (start, kid) = (from + kid.start, &xml[from + kid.start..from + kid.end]);
+                let (at, declared) = (start + name_end(kid), missing_ns(kid, tag));
+                // the properties of the next paragraph are gone
+                if !declared.is_empty() && (!keeps || start >= to) {
+                    edits.push((at..at, declared));
+                }
+            }
+            if !keeps {
+                let open = b_open.strip_suffix("/>").map(|tag| format!("{tag}>"));
+                edits.push((a.open.clone(), open.unwrap_or_else(|| b_open.to_string())));
+            } else if !b.close.is_empty() {
+                edits.push((b.close.clone(), close_tag(&xml[a.open.clone()])));
             }
             let between = &xml[a.close.end..b.open.start];
-            let (to, close) = match &b.ppr {
-                _ if b.close.is_empty() => (b.open.end, &xml[a.close.clone()]),
-                Some(ppr) => (ppr.end, ""),
-                None => (b.open.end, ""),
-            };
             edits.push((a.close.start..to, format!("{between}{close}")));
         }
         if count > 0 {

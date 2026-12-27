@@ -47,9 +47,9 @@ fn name_end(open: &str) -> usize {
 }
 
 /// Namespace declarations of a start tag as `(xmlns:prefix, escaped value)`.
-type Decls = Vec<(String, String)>;
+pub(crate) type Decls = Vec<(String, String)>;
 
-fn declarations(e: &BytesStart) -> Decls {
+pub(crate) fn declarations(e: &BytesStart) -> Decls {
     let all = e.attributes().flatten().filter_map(|a| {
         let key = a.key.as_ref().to_string();
         let value = a.normalized_value(XmlVersion::Implicit1_0).ok()?;
@@ -518,9 +518,7 @@ pub(crate) fn apply_edit_story(
     let el = user_note(els, tag, id)?;
     batch.sync_ids(&part.xml, &part.name)?;
     // the edits see one note only: they get the ids of the others, and the prefix new ids need
-    let ids = crate::para_id::used(&part.xml, &part.name)?;
-    let known = batch.para_ids.entry(part.name.clone()).or_default();
-    known.extend(ids);
+    batch.reserve_para_ids(&part.name, &part.xml)?;
     if !decls.iter().any(|d| d.0 == "xmlns:w14") {
         decls.push(("xmlns:w14".into(), W14_NS.into()));
     }

@@ -7,6 +7,7 @@
 //! Table edits work on the direct rows and cells of the addressed table only. Images go in as
 //! inline pictures: the media part, its relationship and its content type join the same patch.
 
+use crate::comments::name_end;
 use crate::fill::{illegal_xml_char, track_fld};
 use crate::reader::{
     attr, decode_ref, hex_color, is_opaque, next, xml_err, xml_reader, Mark, Ns, RunProps, Styles,
@@ -117,7 +118,7 @@ pub(super) fn build_patch(
         detached: Vec::new(),
         added_parts: Default::default(),
         para_ids: HashMap::new(),
-        gave_para_id: false,
+        gave_para_id: None,
     };
     for edit in edits {
         let next_xml = batch.apply(&xml, edit)?;
@@ -416,11 +417,12 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
             }
             return Ok(());
         }
-        DocEdit::InsertSectionBreak { after_path, .. } => {
-            if !matches!(DocTarget::parse(after_path)?, DocTarget::Paragraph(_)) {
-                return invalid("a section break needs a top-level /body/p[N]".into());
-            }
+        // where a `p[@paraId=...]` is shows when the edit runs
+        DocEdit::InsertSectionBreak { after_path, .. } if after_path.contains("/p[@") => {
             return Ok(());
+        }
+        DocEdit::InsertSectionBreak { after_path, .. } => {
+            return crate::page_setup::check_break_target(after_path);
         }
         DocEdit::DeleteSectionBreak { .. } => return Ok(()),
         DocEdit::SetPageDecorations {
@@ -653,8 +655,8 @@ fn format_target(edit: &DocEdit) -> Result<Option<spans::Span<'_>>, DocxError> {
     else {
         return Ok(None);
     };
-    if find.is_none() && match_index.is_some() {
-        return invalid("match_index needs find".into());
+    if find.is_none() && (*regex || !*case_sensitive || match_index.is_some()) {
+        return invalid("regex, case_sensitive and match_index need find".into());
     }
     let find = find.as_deref().map(|text| spans::Find {
         text,
@@ -958,6 +960,8 @@ struct Unit {
 
 #[derive(Default)]
 struct Run {
+    /// its start tag
+    open: Range<usize>,
     rpr: Range<usize>,
     props: RunProps,
     pieces: Vec<Piece>,
@@ -997,7 +1001,8 @@ pub(crate) struct Para {
     active_link: Option<usize>,
     link_depth: Option<usize>,
     units: Vec<Unit>,
-    /// depth of the open unit, and what its open direct child is (1 `<w:rPr>`, 2 raw piece)
+    /// depth of the open unit, and what its open direct child is (1 `<w:rPr>`, 2 raw piece, 3 the
+    /// kept element of a character)
     cur: Option<usize>,
     child: u8,
     pub(crate) old: Vec<char>,
@@ -1133,7 +1138,7 @@ impl Para {
         }
         let marker =
             matches!(local, "bookmarkStart" | "bookmarkEnd") || local.starts_with("commentRange");
-        if empty && marker {
+        if marker {
             let id = attr(e, "id").unwrap_or_default();
             self.markers.push((local.to_string(), id, span.clone()));
         }
@@ -1150,7 +1155,7 @@ impl Para {
                 "br" if visible && !page_br => Some('\n'),
                 "cr" if visible => Some('\n'),
                 // the character the reader shows for it; its element is kept as written
-                "sym" if visible && empty => {
+                "sym" if visible => {
                     let (font, code) = (attr(e, "font"), attr(e, "char"));
                     let (font, code) = (font.unwrap_or_default(), code.unwrap_or_default());
                     crate::symbols::map_sym(&font, &code)
@@ -1160,6 +1165,7 @@ impl Para {
             if local == "t" && visible && !empty {
                 self.text = Some(depth);
             }
+            let keep = ch.is_some() && e.attributes().next().is_some();
             if let Some(run) = unit.run.as_mut() {
                 if parent == "r" && matches!(local, "footnoteRef" | "endnoteRef") {
                     self.note_mark = Some((local.into(), run.rpr.clone()));
@@ -1171,13 +1177,12 @@ impl Para {
                         run.pieces.push(Piece::Raw(span.clone()));
                         self.child = 2;
                     }
-                    (1, _) => self.child = 0,
+                    (1, _) => self.child = if keep { 3 } else { 0 },
                     (2, _) if parent == "rPr" => run.props.apply(local, e),
                     _ => {}
                 }
             }
             if let Some(c) = ch {
-                let keep = e.attributes().next().is_some();
                 self.ch(c, if keep { span } else { 0..0 }, depth);
             }
         } else if (rel, local) == (1, "pPr") {
@@ -1200,7 +1205,10 @@ impl Para {
             || (rel == 2 && (self.wrap.is_some() || self.active_link.is_some()))
             || (rel == 3 && self.active_link.is_some() && self.wrap.is_some())
         {
-            let run = (local == "r" && fld == 0).then(Run::default);
+            let run = (local == "r" && fld == 0).then(|| Run {
+                open: span.clone(),
+                ..Run::default()
+            });
             let why = if fld > 0 {
                 "<w:fldChar>".to_string()
             } else {
@@ -1287,6 +1295,14 @@ impl Para {
 
     fn end(&mut self, depth: usize, span: Range<usize>) {
         let name = self.names.pop();
+        // a range marker holds no other one, so the last is the one that closes
+        if let Some(m) = self
+            .markers
+            .last_mut()
+            .filter(|m| name.as_ref() == Some(&m.0))
+        {
+            m.2.end = span.end;
+        }
         self.hidden.pop_if(|d| *d == depth);
         if self.opaque.take_if(|d| *d == depth).is_some() && name.as_deref() == Some("drawing") {
             if let Some(drawing) = self.drawings.last_mut() {
@@ -1302,7 +1318,7 @@ impl Para {
             } else if let (true, Some(run)) = (depth == unit_depth + 1, unit.run.as_mut()) {
                 match (self.child, run.pieces.last_mut()) {
                     (1, _) => run.rpr.end = span.end,
-                    (2, Some(Piece::Raw(raw))) => raw.end = span.end,
+                    (2, Some(Piece::Raw(raw))) | (3, Some(Piece::Ch(_, raw))) => raw.end = span.end,
                     _ => {}
                 }
                 self.child = 0;
@@ -1403,11 +1419,21 @@ impl Para {
         (pick(false), pick(true))
     }
 
+    /// The start tag, one that is no empty element, and the end tag.
+    fn tags(&self, xml: &str) -> (String, String) {
+        let open = &xml[self.open.clone()];
+        let start = match self.empty {
+            true => format!("{}>", open.trim_end_matches("/>")),
+            false => open.to_string(),
+        };
+        (start, close_tag(open))
+    }
+
     /// Where `markers` go to sit at the start (after `<w:pPr>`) or end of this paragraph.
     fn inject(&self, xml: &str, at_start: bool, markers: &str) -> (Range<usize>, String) {
         if self.empty {
-            let open = xml[self.open.clone()].trim_end_matches("/>");
-            return (self.open.clone(), format!("{open}>{markers}</w:p>"));
+            let (open, close) = self.tags(xml);
+            return (self.open.clone(), format!("{open}{markers}{close}"));
         }
         let at = match (at_start, &self.ppr) {
             (true, Some(ppr)) => ppr.end,
@@ -1573,10 +1599,11 @@ pub(crate) struct Batch<'a> {
     pub(crate) detached: Vec<crate::orphan_gc::DetachedCandidate>,
     /// What the batch's [`DocEdit::AddPart`]s created and no edit deleted since.
     pub(crate) added_parts: bitefoundry_opc::AddedParts,
-    /// by story part, every `w14:paraId` the batch has seen in it: one it deleted stays taken
+    /// by story part, every `w14:paraId` it had in the opened document or the batch has seen in it:
+    /// one it deleted stays taken
     pub(crate) para_ids: HashMap<String, BTreeSet<u32>>,
-    /// the running edit called [`Batch::new_para_id`]
-    gave_para_id: bool,
+    /// the id [`Batch::new_para_id`] gave the running edit
+    gave_para_id: Option<String>,
 }
 
 pub(crate) fn canonical(path: &str) -> Result<String, DocxError> {
@@ -1721,8 +1748,8 @@ pub(crate) fn splice_ppr_tracked(
 
 fn put_ppr(xml: &str, para: &Para, span: Range<usize>, ppr: String) -> String {
     if para.empty {
-        let open = &xml[para.open.start..para.open.end - 2];
-        return splice(xml, vec![(span, format!("{open}>{ppr}</w:p>"))]);
+        let (open, close) = para.tags(xml);
+        return splice(xml, vec![(span, format!("{open}{ppr}{close}"))]);
     }
     let edit_span = match &para.ppr {
         Some(r) => r.clone(),
@@ -1812,7 +1839,41 @@ fn ppr_child<const N: usize>(name: &str, attrs: [(&str, Option<String>); N]) -> 
 /// `<w:r>` holding `text` in `<w:t>` / `<w:delText>` pieces, with `\n` as `<w:br/>` and `\t` as
 /// `<w:tab/>`.
 pub(crate) fn run_xml(rpr: &str, text: &str, tag: &str) -> String {
-    let mut out = format!("<w:r>{rpr}");
+    whole_run("<w:r>", &(rpr.to_string() + &text_xml(text, tag)))
+}
+
+/// The end tag of the start tag `open`.
+pub(crate) fn close_tag(open: &str) -> String {
+    format!("</{}>", &open[1..name_end(open)])
+}
+
+/// The run with the start tag `open` that holds `inner`.
+fn whole_run(open: &str, inner: &str) -> String {
+    format!("{open}{inner}{}", close_tag(open))
+}
+
+/// The namespace declarations of the start tag `from` that the one `tag` starts with lacks.
+pub(crate) fn missing_ns(tag: &str, from: &str) -> String {
+    let declared = |tag: &str| match next(&mut xml_reader(tag), "") {
+        Ok((_, Event::Start(e) | Event::Empty(e))) => crate::notes::declarations(&e),
+        _ => Vec::new(),
+    };
+    if !from.contains("xmlns") {
+        return String::new();
+    }
+    let (own, mut all) = (declared(tag), declared(from));
+    all.retain(|d| own.iter().all(|o| o.0 != d.0));
+    all.iter().map(|(k, v)| format!(r#" {k}="{v}""#)).collect()
+}
+
+/// The element `xml` with the declarations [`missing_ns`] finds, for a place outside `from`.
+pub(crate) fn with_ns(xml: &str, from: &str) -> String {
+    let (name, rest) = xml.split_at(name_end(xml));
+    format!("{name}{}{rest}", missing_ns(xml, from))
+}
+
+fn text_xml(text: &str, tag: &str) -> String {
+    let mut out = String::new();
     for piece in text.split_inclusive(['\n', '\t']) {
         let plain = piece.trim_end_matches(['\n', '\t']);
         if !plain.is_empty() {
@@ -1827,7 +1888,7 @@ pub(crate) fn run_xml(rpr: &str, text: &str, tag: &str) -> String {
             _ => {}
         }
     }
-    out + "</w:r>"
+    out
 }
 
 /// [`gen_rpr`] for a new run, whose direct formatting is written against the character style it
@@ -2186,23 +2247,27 @@ enum PrevRpr {
 /// A run's `<w:rPr>` without its `<w:rPrChange>` (nothing when that leaves it empty), and that
 /// `<w:rPrChange>`.
 fn split_change(rpr: &str) -> (String, &str) {
-    let Some(at) = rpr.find("<w:rPrChange") else {
+    if !rpr.contains("rPrChange") {
+        return (rpr.to_string(), "");
+    }
+    let kids = crate::page_setup::children(rpr, "").unwrap_or_default();
+    let Some(change) = kids.iter().find(|k| k.name == "rPrChange") else {
         return (rpr.to_string(), "");
     };
-    let live = match &rpr[..at] {
-        "<w:rPr>" => String::new(),
-        open => format!("{open}</w:rPr>"),
+    let range = change.range.clone();
+    let live = match kids.len() {
+        1 => String::new(),
+        _ => splice(rpr, vec![(range.clone(), String::new())]),
     };
-    (
-        live,
-        rpr[at..].strip_suffix("</w:rPr>").unwrap_or(&rpr[at..]),
-    )
+    (live, &rpr[range])
 }
 
 struct PendingRun {
     mode: Mode,
     link: Option<LinkOut>,
     wrap: Option<usize>,
+    /// start tag
+    open: String,
     rpr: String,
     prev: Option<PrevRpr>,
     text: String,
@@ -2215,20 +2280,56 @@ struct Emit<'a, 'b> {
     xml: &'a str,
     para: &'a Para,
     out: String,
+    /// the open wrappers, and the end tag of each
     open_link: Option<LinkOut>,
     open: Option<usize>,
+    close_link: String,
+    close: String,
     used: Vec<bool>,
     pending: Option<PendingRun>,
     /// ids of the `<w:rPrChange>` records written so far
     seen: HashSet<String>,
 }
 
-impl Emit<'_, '_> {
+impl<'a, 'b> Emit<'a, 'b> {
+    /// Writes after `out`, the start of the paragraph.
+    fn new(batch: &'a mut Batch<'b>, xml: &'a str, para: &'a Para, out: String) -> Self {
+        Self {
+            batch,
+            xml,
+            para,
+            out,
+            open_link: None,
+            open: None,
+            close_link: String::new(),
+            close: String::new(),
+            used: vec![false; para.wraps.len()],
+            pending: None,
+            seen: HashSet::new(),
+        }
+    }
+
+    /// The whole paragraph.
+    fn finish(mut self) -> Result<String, DocxError> {
+        self.flush()?;
+        self.wrapper(None)?;
+        self.link_wrapper(None)?;
+        Ok(self.out + &self.para.tags(self.xml).1)
+    }
+
+    /// The start tag of `run`, and the one for new text that joins it outside its `<w:ins>`
+    /// `wrap`.
+    fn run_tags(&self, run: &Run, wrap: Option<usize>) -> (&'a str, String) {
+        let open = &self.xml[run.open.clone()];
+        let wrap = wrap.map_or("", |k| &self.xml[self.para.wraps[k].0.clone()]);
+        (open, with_ns(open, wrap))
+    }
+
     /// `rpr` as one more run may carry it: a `<w:rPrChange>` id an earlier piece of the split run
     /// already has is replaced by a new one, with the author, date and recorded properties kept.
     fn unique(&mut self, rpr: &str) -> Result<String, DocxError> {
-        let id = rpr.find("<w:rPrChange ").and_then(|at| {
-            let from = at + rpr[at..].find(r#" w:id=""#)? + 7;
+        let id = rpr.find(":rPrChange ").and_then(|at| {
+            let from = at + rpr[at..].find(r#":id=""#)? + 5;
             Some(from..from + rpr[from..].find('"')?)
         });
         match id {
@@ -2257,13 +2358,14 @@ impl Emit<'_, '_> {
         // Always close inner `<w:ins>` before closing `<w:hyperlink>`.
         self.wrapper(None)?;
         if self.open_link.is_some() {
-            self.out.push_str("</w:hyperlink>");
+            self.out.push_str(&self.close_link);
         }
         if let Some(link) = &want {
             let tag = match link {
                 LinkOut::Orig(k) => self.xml[self.para.links[*k].0.clone()].to_string(),
                 LinkOut::New(target) => self.batch.hyperlink_open_tag(target)?,
             };
+            self.close_link = close_tag(&tag);
             self.out.push_str(&tag);
         }
         self.open_link = want;
@@ -2277,16 +2379,17 @@ impl Emit<'_, '_> {
             return Ok(());
         }
         if self.open.is_some() {
-            self.out.push_str("</w:ins>");
+            self.out.push_str(&self.close);
         }
         if let Some(k) = want {
             let para = self.para;
             let (tag, author, date) = &para.wraps[k];
-            let tag = if std::mem::replace(&mut self.used[k], true) {
-                self.revision("ins", Some((author.as_deref(), date.as_deref())))?
-            } else {
-                self.xml[tag.clone()].to_string()
-            };
+            let mut tag = self.xml[tag.clone()].to_string();
+            if std::mem::replace(&mut self.used[k], true) {
+                let by = Some((author.as_deref(), date.as_deref()));
+                tag = with_ns(&self.revision("ins", by)?, &tag);
+            }
+            self.close = close_tag(&tag);
             self.out.push_str(&tag);
         }
         self.open = want;
@@ -2306,18 +2409,19 @@ impl Emit<'_, '_> {
         Ok(())
     }
 
+    /// One character of a run with the start tag `open` and the properties `rpr`.
     fn put(
         &mut self,
         mode: Mode,
         link: Option<LinkOut>,
         wrap: Option<usize>,
-        rpr: &str,
+        (open, rpr): (&str, &str),
         prev: Option<PrevRpr>,
         c: char,
     ) -> Result<(), DocxError> {
         let same = |p: &PendingRun| {
             (p.mode == mode && p.link == link && p.wrap == wrap)
-                && (p.rpr.as_str() == rpr && p.prev == prev)
+                && (p.open == open && p.rpr == rpr && p.prev == prev)
         };
         if !self.pending.as_ref().is_some_and(same) {
             self.flush()?;
@@ -2326,6 +2430,7 @@ impl Emit<'_, '_> {
             mode,
             link,
             wrap,
+            open: open.to_string(),
             rpr: rpr.to_string(),
             prev,
             text: String::new(),
@@ -2352,8 +2457,10 @@ impl Emit<'_, '_> {
             None => None,
         };
         if let Some(change) = change {
-            let open = rpr.strip_suffix("</w:rPr>").unwrap_or("<w:rPr>");
-            rpr = format!("{open}{change}</w:rPr>");
+            rpr = match rpr.rfind("</") {
+                Some(at) => format!("{}{change}{}", &rpr[..at], &rpr[at..]),
+                None => format!("<w:rPr>{change}</w:rPr>"),
+            };
         }
         self.unique(&rpr)
     }
@@ -2365,12 +2472,11 @@ impl Emit<'_, '_> {
         self.link_wrapper(p.link)?;
         self.wrapper(p.wrap)?;
         let rpr = self.recorded(p.rpr, p.prev)?;
+        let run = |tag| whole_run(&p.open, &(rpr + &text_xml(&p.text, tag)));
         let run = match p.mode {
-            Mode::Text => run_xml(&rpr, &p.text, "t"),
-            Mode::Ins => self.revision("ins", None)? + &run_xml(&rpr, &p.text, "t") + "</w:ins>",
-            Mode::Del => {
-                self.revision("del", None)? + &run_xml(&rpr, &p.text, "delText") + "</w:del>"
-            }
+            Mode::Text => run("t"),
+            Mode::Ins => self.revision("ins", None)? + &run("t") + "</w:ins>",
+            Mode::Del => self.revision("del", None)? + &run("delText") + "</w:del>",
         };
         self.out.push_str(&run);
         Ok(())
@@ -2382,12 +2488,12 @@ impl Emit<'_, '_> {
         mode: Mode,
         link: Option<LinkOut>,
         wrap: Option<usize>,
-        rpr: String,
+        (open, rpr): (&str, String),
         prev: Option<PrevRpr>,
         raw: &str,
     ) -> Result<(), DocxError> {
         self.flush()?;
-        let run = format!("<w:r>{}{raw}</w:r>", self.recorded(rpr, prev)?);
+        let run = whole_run(open, &(self.recorded(rpr, prev)? + raw));
         let run = match mode {
             Mode::Del => self.revision("del", None)? + &run + "</w:del>",
             _ => run,
@@ -2786,22 +2892,38 @@ impl Batch<'_> {
         result
     }
 
+    /// Keeps the ids `xml`, the text of `part`, has from being given out in this batch, and those
+    /// `part` had when the document was opened.
+    pub(crate) fn reserve_para_ids(&mut self, part: &str, xml: &str) -> Result<(), DocxError> {
+        let mut ids = crate::para_id::used(xml, part)?;
+        if !self.para_ids.contains_key(part) {
+            // a part the batch adds had none
+            let first = self.package.read_part_xml_utf8(part).ok();
+            let first = first.and_then(|xml| crate::para_id::used(&xml, part).ok());
+            ids.extend(first.unwrap_or_default());
+        }
+        self.para_ids.entry(part.into()).or_default().extend(ids);
+        Ok(())
+    }
+
     /// The attribute that gives the paragraph this edit inserts into `xml` an id the part has not
     /// used, which the outcome's `created_para_id_paths` reports.
     fn new_para_id(&mut self, xml: &str) -> Result<String, DocxError> {
-        self.gave_para_id = true;
+        self.reserve_para_ids(&self.part.clone(), xml)?;
         let used = self.para_ids.entry(self.part.clone()).or_default();
-        used.extend(crate::para_id::used(xml, &self.part)?);
         let id = crate::para_id::fresh(used);
         used.insert(id);
-        let path = format!("{}/p[@paraId={id:08X}]", self.root.prefix());
+        let id = format!("{id:08X}");
+        let path = format!("{}/p[@paraId={id}]", self.root.prefix());
         self.outcome.created_para_id_paths.push(path);
-        Ok(format!(r#" w14:paraId="{id:08X}""#))
+        let attr = format!(r#" w14:paraId="{id}""#);
+        self.gave_para_id = Some(id);
+        Ok(attr)
     }
 
     /// Runs `edit` with every `p[@paraId=...]` it names resolved against `xml`.
     fn apply(&mut self, xml: &str, edit: &DocEdit) -> Result<String, DocxError> {
-        let outer = std::mem::replace(&mut self.gave_para_id, false);
+        let outer = self.gave_para_id.take();
         let mut own;
         let edit = match edit {
             DocEdit::RawSet(..)
@@ -2818,8 +2940,9 @@ impl Batch<'_> {
             }
         };
         let mut out = self.apply_resolved(xml, edit)?;
-        if std::mem::replace(&mut self.gave_para_id, outer) {
+        if let Some(id) = std::mem::replace(&mut self.gave_para_id, outer) {
             crate::para_id::bind_w14(&mut out, &self.part, self.root.names().2)?;
+            crate::para_id::unshadow(&mut out, &self.part, &id)?;
         }
         Ok(out)
     }
@@ -2874,6 +2997,7 @@ impl Batch<'_> {
                     crate::HeaderFooterKind::Footer => EditRoot::Footer,
                 };
                 self.sync_ids(&story.xml, &story.part)?;
+                self.reserve_para_ids(&story.part, &story.xml)?;
                 story.xml =
                     self.apply_story(&story.part, root, story.bom.len(), 0, story.xml, edits)?;
                 story.save(self);
@@ -3968,28 +4092,14 @@ impl Batch<'_> {
             (i0, j0) = (i + 1, j + 1);
         }
 
-        let open = &xml[p.open.clone()];
-        let mut head = match p.empty {
-            true => format!("{}>", open.trim_end_matches("/>")),
-            false => open.to_string(),
-        };
+        let (mut head, _) = p.tags(xml);
         head.push_str(&self.ppr_tracked(xml, p, ppr)?);
 
         let tracked = p.revised || self.track_all;
         // how each run looks now: direct formatting, its character style, then the paragraph
         let look = |u: &Unit| Some(self.styles.run_props(&u.run.as_ref()?.props, &base));
         let looks: Vec<Option<RunProps>> = p.units.iter().map(look).collect();
-        let mut emit = Emit {
-            batch: self,
-            xml,
-            para: p,
-            out: head,
-            open_link: None,
-            open: None,
-            used: vec![false; p.wraps.len()],
-            pending: None,
-            seen: HashSet::new(),
-        };
+        let mut emit = Emit::new(self, xml, p, head);
         let link_for = |orig: Option<usize>, target: Option<&str>| -> Option<LinkOut> {
             let url = target?;
             if let Some(k) = orig {
@@ -4000,17 +4110,13 @@ impl Batch<'_> {
             Some(LinkOut::New(url.to_string()))
         };
         // New text takes the `<w:rPr>` of the run it lands in when it asks for that run's look.
-        type Host<'h> = Option<(&'h dyn Fn(usize) -> Option<String>, Option<usize>)>;
+        type Host<'h> = Option<(&'h dyn Fn(usize) -> Option<String>, Option<usize>, &'h str)>;
         let insert = |emit: &mut Emit, range: &Range<usize>, host: Host| -> Result<(), DocxError> {
             for &(c, r) in &new[range.clone()] {
-                let (rpr, orig_link) = match host {
-                    Some((hosted, orig)) => {
-                        let styles = &emit.batch.styles;
-                        let rpr = hosted(r).unwrap_or_else(|| new_rpr(styles, &runs[r], &base));
-                        (rpr, orig)
-                    }
-                    None => (new_rpr(&emit.batch.styles, &runs[r], &base), None),
-                };
+                let hosted = host.and_then(|h| Some((h.0(r)?, h.2)));
+                let (rpr, open) = hosted
+                    .unwrap_or_else(|| (new_rpr(&emit.batch.styles, &runs[r], &base), "<w:r>"));
+                let orig_link = host.and_then(|h| h.1);
                 let link = if p.edit_hyperlinks {
                     link_for(orig_link, runs[r].hyperlink.as_deref())
                 } else {
@@ -4020,7 +4126,7 @@ impl Batch<'_> {
                     if tracked { Mode::Ins } else { Mode::Text },
                     link,
                     None,
-                    &rpr,
+                    (open, &rpr),
                     None,
                     c,
                 )?;
@@ -4085,12 +4191,13 @@ impl Batch<'_> {
                 let fits = !preserve && same_link(r) && !differs(&now, &runs[r]);
                 fits.then(|| restyle(&live_rpr, r, true))
             };
-            let host: Host = Some((&hosted, unit.link));
+            let (open, joined) = emit.run_tags(run, unit.ins);
+            let host: Host = Some((&hosted, unit.link, &joined));
             for piece in &run.pieces {
                 let (k, raw) = match piece {
                     Piece::Raw(raw) => {
                         let rpr = emit.unique(raw_rpr)?;
-                        let raw = format!("<w:r>{rpr}{}</w:r>", &xml[raw.clone()]);
+                        let raw = whole_run(open, &(rpr + &xml[raw.clone()]));
                         emit.raw(orig_link.clone(), unit.ins, &raw)?;
                         continue;
                     }
@@ -4114,20 +4221,20 @@ impl Batch<'_> {
                             "" => Some(PrevRpr::Fresh(live)),
                             change => Some(PrevRpr::Record(change.to_string())),
                         };
-                        emit.put(Mode::Text, link, unit.ins, &rpr, prev, old[k])?;
+                        emit.put(Mode::Text, link, unit.ins, (open, &rpr), prev, old[k])?;
                     }
                     Some(_) if !raw.is_empty() => {
                         let rpr = emit.unique(raw_rpr)?;
-                        let raw = format!("<w:r>{rpr}{}</w:r>", &xml[raw.clone()]);
+                        let raw = whole_run(open, &(rpr + &xml[raw.clone()]));
                         emit.raw(orig_link.clone(), unit.ins, &raw)?;
                     }
                     Some(_) => {
                         let link = orig_link.clone();
-                        emit.put(Mode::Text, link, unit.ins, raw_rpr, None, old[k])?
+                        emit.put(Mode::Text, link, unit.ins, (open, raw_rpr), None, old[k])?
                     }
                     None if tracked => {
                         let link = orig_link.clone();
-                        emit.put(Mode::Del, link, unit.ins, raw_rpr, None, old[k])?
+                        emit.put(Mode::Del, link, unit.ins, (open, raw_rpr), None, old[k])?
                     }
                     None => {}
                 }
@@ -4137,10 +4244,7 @@ impl Batch<'_> {
         if n == 0 {
             insert(&mut emit, &before[0], None)?;
         }
-        emit.flush()?;
-        emit.wrapper(None)?;
-        emit.link_wrapper(None)?;
-        Ok(emit.out + "</w:p>")
+        emit.finish()
     }
 }
 

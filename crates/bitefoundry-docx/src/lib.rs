@@ -276,7 +276,9 @@ impl DocxDocument {
     /// quoted or not) becomes `/body/p[7]` or `/body/tbl[1]/tr[2]/tc[1]/p[1]`, and what follows
     /// the step, as in `/body/p[@paraId=1A2B3C4D]/sdt[1]`, is kept. Any other target comes back as
     /// it is. Every edit resolves its own targets this way, on the document as the edits before
-    /// it left it.
+    /// it left it. Only the body is looked in: a path such as `/hdr/p[@paraId=1A2B3C4D]` does not
+    /// say which header, so it is for the edits of a [`DocEdit::EditHeaderFooter`] or
+    /// [`DocEdit::EditNoteStory`], which do.
     pub fn resolve_para_id(&self, target: &str) -> Result<String, DocxError> {
         para_id::resolve(target, "/body", || {
             let mut found = Vec::new();

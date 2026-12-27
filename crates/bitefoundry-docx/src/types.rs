@@ -2800,7 +2800,8 @@ pub enum DocEdit {
     /// Replaces text inside paragraphs, across runs. The new text looks like the text it replaces
     /// (its first character); every other run, bookmark and comment stays as it is. A match is
     /// looked for within one paragraph at a time. The edit is refused when a match to replace
-    /// reaches into a field or an inline content control, or lies in a locked one.
+    /// reaches into a field or an inline content control, or lies in a locked one, and when only
+    /// part of it is in a hyperlink.
     ReplaceText {
         /// A paragraph, table or cell path; `None` is the whole body (or the edited story).
         #[cfg_attr(
@@ -2824,7 +2825,9 @@ pub enum DocEdit {
         match_index: Option<usize>,
     },
     /// Formats characters of one paragraph: the matches of `find`, or `start_char..end_char`.
-    /// What `style` leaves `None` stays as it is. Refused where [`DocEdit::ReplaceText`] is.
+    /// What `style` leaves `None` stays as it is. Refused where [`DocEdit::ReplaceText`] is, except
+    /// that it may cross the edge of a hyperlink. `regex`, `case_sensitive` and `match_index` go
+    /// with `find` only.
     FormatSpan {
         target: String,
         style: StyleRunPatch,

@@ -411,17 +411,15 @@ fn not_found(id: &str) -> DocxError {
 
 /// An 8-digit `w14:paraId` neither part uses yet.
 fn fresh_para_id(c: &Part, x: &Part) -> Result<String, DocxError> {
-    let mut used = elements(&c.xml, &c.name, &["p"])?;
-    used.extend(elements(&x.xml, &x.name, &["commentEx"])?);
-    let used = used.iter().filter_map(|e| e.get("paraId"));
-    let used = used
-        .filter_map(|v| u32::from_str_radix(v, 16).ok())
-        .collect();
+    let mut used = crate::para_id::used(&c.xml, &c.name)?;
+    used.extend(crate::para_id::used(&x.xml, &x.name)?);
     Ok(format!("{:08X}", crate::para_id::fresh(&used)))
 }
 
-fn bind_w14(c: &mut Part) -> Result<(), DocxError> {
-    crate::para_id::bind_w14(&mut c.xml, &c.name, "comments")
+/// Has the `w14:paraId="{pid}"` just written into `c` belong to the Word 2010 namespace.
+fn bind_w14(c: &mut Part, pid: &str) -> Result<(), DocxError> {
+    crate::para_id::bind_w14(&mut c.xml, &c.name, "comments")?;
+    crate::para_id::unshadow(&mut c.xml, &c.name, pid)
 }
 
 /// Writes the `<w15:commentEx>` of `pid`; a `None` parent or state keeps what is there.
@@ -460,7 +458,7 @@ fn para_id(c: &mut Part, x: &mut Part, id: &str) -> Result<String, DocxError> {
             let pid = fresh_para_id(c, x)?;
             let at = last.open.start + name_end(&c.xml[last.open.clone()]);
             c.xml.insert_str(at, &format!(r#" w14:paraId="{pid}""#));
-            bind_w14(c)?;
+            bind_w14(c, &pid)?;
             pid
         }
     };
@@ -559,8 +557,8 @@ pub(crate) fn apply_edit_comment(
     let (open, name) = (tag.trim_end_matches(['/', '>']), &tag[1..name_end(&tag)]);
     let whole = format!("{open}>{}</{name}>", body_xml(text, pid.as_deref()));
     c.xml.replace_range(comment.span.clone(), &whole);
-    if pid.is_some() {
-        bind_w14(&mut c)?;
+    if let Some(pid) = &pid {
+        bind_w14(&mut c, pid)?;
     }
     batch.stage_part(c.name, c.xml.into_bytes());
     let Some(pid) = pid.filter(|_| batch.stamped) else {
@@ -615,7 +613,7 @@ fn new_comment(
         escape(initials.as_str())
     );
     append(&mut c.xml, &c.name, "comments", &comment)?;
-    bind_w14(c)?;
+    bind_w14(c, &pid)?;
     set_ex(x, &pid, parent, Some(false))?;
     Ok((id, pid))
 }

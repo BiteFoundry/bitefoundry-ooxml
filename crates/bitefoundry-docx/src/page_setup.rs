@@ -7,7 +7,7 @@ use crate::reader::{
     hex_color, next, parse_border, related_part, xml_err, xml_reader, Mark, Ns, Tracker,
 };
 use crate::types::{
-    BorderSpec, ColumnSpec, DocGrid, DocxError, HeaderFooterKind, HeaderFooterRef,
+    BorderSpec, ColumnSpec, DocGrid, DocTarget, DocxError, HeaderFooterKind, HeaderFooterRef,
     HeaderFooterSlot, LineNumberRestart, LineNumbering, PageBorderDisplay, PageBorderOffset,
     PageBorderZOrder, PageBorders, PageMargins, PageVerticalAlign, PropChange, SectionBreakType,
     SectionColumns, SectionSetup,
@@ -595,6 +595,14 @@ pub(crate) fn apply_set_section_columns(
     Ok(crate::edit::splice(xml, vec![(span.range(), sect_pr)]))
 }
 
+/// Refuses a path that is not a top-level paragraph.
+pub(crate) fn check_break_target(path: &str) -> Result<(), DocxError> {
+    match DocTarget::parse(path)? {
+        DocTarget::Paragraph(_) => Ok(()),
+        _ => invalid("a section break needs a top-level /body/p[N]".into()),
+    }
+}
+
 pub(crate) fn insert_break(
     batch: &Batch<'_>,
     xml: &str,
@@ -602,6 +610,7 @@ pub(crate) fn insert_break(
     break_type: SectionBreakType,
 ) -> Result<String, DocxError> {
     let part = batch.main;
+    check_break_target(after_path)?;
     let path = canonical(after_path)?;
     let found = scan(xml, part, batch.root, Some(&path))?;
     let block = &found.blocks[found.index(&path)?];
