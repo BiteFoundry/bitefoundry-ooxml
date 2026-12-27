@@ -384,6 +384,11 @@ impl<'a> WorkingParts<'a> {
                 *dst_origin,
                 force,
             ),
+            XlsxEdit::ShiftCells {
+                sheet_id,
+                address,
+                direction,
+            } => apply_shift_cells(self, *sheet_id, *address, *direction, force),
             _ => Err(unsupported()),
         }
     }
@@ -1074,17 +1079,22 @@ fn shift_parts(w: &mut WorkingParts, tabs: &[Tab], k: &TransformKind) -> Result 
             }
         }
     }
+    if matches!(k, AxisInsert { .. } | AxisDelete { .. } | ShiftBlock { .. }) {
+        parts.extend(pivot_parts(w, tabs)?);
+    }
     for (path, sheet) in parts {
         let x = w.xml(&path)?;
         let mut y = x.clone();
-        if matches!(k, AxisInsert { .. } | AxisDelete { .. } | MoveRange { .. })
-            && x.contains("sheetData")
+        if matches!(
+            k,
+            AxisInsert { .. } | AxisDelete { .. } | ShiftBlock { .. } | MoveRange { .. }
+        ) && x.contains("sheetData")
         {
             let d = reader::parse_sheet(&path, &x, &sheet, &dynamic)?;
             let target = match k {
-                AxisInsert { target_sheet, .. } | AxisDelete { target_sheet, .. } => {
-                    target_sheet == &sheet
-                }
+                AxisInsert { target_sheet, .. }
+                | AxisDelete { target_sheet, .. }
+                | ShiftBlock { target_sheet, .. } => target_sheet == &sheet,
                 MoveRange {
                     src_sheet,
                     dst_sheet,
@@ -1134,6 +1144,37 @@ fn shift_parts(w: &mut WorkingParts, tabs: &[Tab], k: &TransformKind) -> Result 
         }
     }
     Ok(())
+}
+
+/// The pivot tables with the sheet each is on, and every pivot cache that reads a range of this
+/// workbook, once, with the sheet of that range.
+fn pivot_parts(w: &WorkingParts, tabs: &[Tab]) -> Result<Vec<(String, String)>> {
+    let mut parts = vec![];
+    let mut caches = BTreeSet::new();
+    let targets = |w: &WorkingParts, owner: &str, kind: &str| -> Result<Vec<String>> {
+        let rels = w.rels(owner)?.into_iter();
+        rels.filter(|r| reader::rel_kind(r) == Some(kind))
+            .map(|r| Ok(resolve_rel_target(owner, &r.target)?))
+            .collect()
+    };
+    for t in tabs {
+        for path in targets(w, &t.path, "pivotTable")? {
+            caches.extend(targets(w, &path, "pivotCacheDefinition")?);
+            parts.push((path, t.name.clone()));
+        }
+    }
+    caches.extend(targets(w, BOOK, "pivotCacheDefinition")?);
+    for path in caches {
+        let x = w.xml(&path)?;
+        let ns = elements(&x)?;
+        let source = find(&ns, "worksheetSource").map(|n| n.open(&x));
+        // A source with a relationship is in another workbook.
+        let own = source.filter(|s| !s.contains(":id=") && attr(s, "ref").is_some());
+        if let Some(sheet) = own.and_then(|s| attr(s, "sheet")) {
+            parts.push((path, decode(sheet)));
+        }
+    }
+    Ok(parts)
 }
 
 /// Removes a table part, its relationship and its `tablePart`.
@@ -1233,6 +1274,13 @@ fn rewrite_tracking(
         }
         _ => None,
     };
+    let block = matches!(k, ShiftBlock { target_sheet, .. } if same(sheet, target_sheet));
+    let inserts = match k {
+        ShiftBlock { direction, .. } => direction.inserts(),
+        _ => matches!(k, AxisInsert { .. }),
+    };
+    // How far the note of the current shape moves.
+    let mut shift = (0, 0);
     let mut changes = vec![];
     let mut skip = 0;
     let mut cell = None;
@@ -1300,6 +1348,26 @@ fn rewrite_tracking(
                 skip = n.end;
                 continue;
             }
+            if block {
+                let index = |key: &str| {
+                    let m = inside.iter().find(|m| m.uri == EXCEL && m.name == key)?;
+                    x[m.body..m.close]
+                        .trim()
+                        .parse::<u32>()
+                        .ok()?
+                        .checked_add(1)
+                };
+                shift = (0, 0);
+                if let (Some(row), Some(col)) = (index("Row"), index("Column")) {
+                    let to = transform_range(CellRange::single(CellCoord { row, col }), k, sheet);
+                    if let Some(CellRange { start: to, .. }) = to {
+                        shift = (
+                            i64::from(to.row) - i64::from(row),
+                            i64::from(to.col) - i64::from(col),
+                        );
+                    }
+                }
+            }
         }
         if name == "c" {
             cell = attr(open, "r").and_then(CellCoord::from_a1)
@@ -1362,12 +1430,45 @@ fn rewrite_tracking(
             }
             _ => {}
         }
+        let sq = |v: &str| transform_sqref(v, k, sheet);
+        let mut keys: &[&str] = &[];
+        if block {
+            let moved =
+                |s: &str, by: i64| s.trim().parse().map(|n: i64| (n + by).max(0).to_string());
+            match name {
+                "row" if sheet_node => tag = attribute(open, "spans", None),
+                "f" | "table" | "autoFilter" | "sortState" | "sortCondition" | "mergeCell"
+                | "hyperlink" | "comment" | "ThreadedComment" | "threadedComment" | "location"
+                | "worksheetSource" => keys = &["ref"],
+                "conditionalFormatting" | "dataValidation" if sheet_node => keys = &["sqref"],
+                "sparkline" | "conditionalFormatting" | "dataValidation" => {
+                    drop = (ns.iter())
+                        .filter(|m| m.start >= n.body && m.end <= n.close && local(m) == "sqref")
+                        .any(|m| sq(&x[m.body..m.close]).is_empty())
+                }
+                "sqref" => changes.push((n.body..n.close, sq(text))),
+                "Row" | "Column" => {
+                    let by = if name == "Row" { shift.0 } else { shift.1 };
+                    if let Ok(v) = moved(text, by) {
+                        changes.push((n.body..n.close, v))
+                    }
+                }
+                "Anchor" => {
+                    let mut fields: Vec<_> = text.split(',').map(|f| f.trim().to_owned()).collect();
+                    for (j, by) in [(0, shift.1), (2, shift.0), (4, shift.1), (6, shift.0)] {
+                        if let Some(v) = fields.get_mut(j) {
+                            *v = moved(v, by).unwrap_or(v.clone())
+                        }
+                    }
+                    changes.push((n.body..n.close, fields.join(", ")));
+                }
+                _ => {}
+            }
+        }
         if let Some((row, i, count, insert)) = axis {
             let span = |a, b| bounds(a, b, i, count, insert);
             let one = |a| span(a, a).map(|v| v.0);
             let zero = |a: u32| one(a.saturating_add(1)).unwrap_or(i) - 1;
-            let sq = |v: &str| transform_sqref(v, k, sheet);
-            let mut keys: &[&str] = &[];
             match name {
                 "row" if sheet_node => {
                     if !row {
@@ -1491,7 +1592,8 @@ fn rewrite_tracking(
                 }
                 "c" => keys = &["r"],
                 "f" | "dimension" | "sortState" | "sortCondition" | "mergeCell" | "hyperlink"
-                | "comment" | "ThreadedComment" | "threadedComment" => keys = &["ref"],
+                | "comment" | "ThreadedComment" | "threadedComment" | "location"
+                | "worksheetSource" => keys = &["ref"],
                 "conditionalFormatting" | "dataValidation" => keys = &["sqref"],
                 "selection" => {
                     if let Some(pane) = collapsed {
@@ -1501,16 +1603,26 @@ fn rewrite_tracking(
                     }
                     keys = &["activeCell", "sqref"];
                 }
+                // The splits of any other pane are distances, not rows and columns.
+                "pane" if !matches!(attr(open, "state"), Some("frozen" | "frozenSplit")) => {
+                    collapsed = None;
+                    selected = false;
+                }
                 "sheetView" | "pane" => {
                     collapsed = None;
                     selected = false;
                     keys = &["topLeftCell"];
                     let key = if row { "ySplit" } else { "xSplit" };
-                    if let Some(s) = number(open, key) {
-                        let v = zero(s);
+                    let split = |tag: &str, key| {
+                        let n = attr(tag, key).and_then(|s| s.parse::<f64>().ok());
+                        n.map_or(0, |n| n as u32)
+                    };
+                    let s = split(open, key);
+                    let v = zero(s);
+                    if s > 0 && v != s {
                         tag = attribute(open, key, (v > 0).then(|| v.to_string()).as_deref());
-                        let a = number(&tag, "xSplit").unwrap_or(0);
-                        let b = number(&tag, "ySplit").unwrap_or(0);
+                        let a = split(&tag, "xSplit");
+                        let b = split(&tag, "ySplit");
                         if v == 0 {
                             collapsed = Some(match (a, b) {
                                 (0, 0) => None,
@@ -1590,25 +1702,28 @@ fn rewrite_tracking(
                 "sqref" => changes.push((n.body..n.close, sq(text))),
                 _ => {}
             }
-            for key in keys {
-                if let Some(raw) = attr(open, key) {
-                    let mut new = sq(raw);
-                    if new.is_empty()
-                        && matches!(name, "selection" | "sheetView" | "pane" | "dimension")
-                    {
-                        new = "A1".into()
+        }
+        for key in keys {
+            if let Some(raw) = attr(open, key) {
+                let mut new = sq(raw);
+                if new.is_empty()
+                    && matches!(name, "selection" | "sheetView" | "pane" | "dimension")
+                {
+                    new = "A1".into()
+                }
+                if matches!(name, "table" | "location") && new.is_empty() {
+                    if inserts {
+                        return Err(XlsxError::InvalidAddress(raw.into()));
                     }
-                    if name == "table" && new.is_empty() {
-                        if insert {
-                            return Err(XlsxError::InvalidAddress(raw.into()));
-                        }
-                        return Ok(String::new());
-                    }
-                    if new.is_empty() || name == "mergeCell" && !new.contains(':') {
-                        drop = true
-                    } else if raw != new {
-                        tag = set(&tag, key, new)
-                    }
+                    return Ok(String::new());
+                }
+                if new.is_empty() && name == "worksheetSource" {
+                    continue;
+                }
+                if new.is_empty() || name == "mergeCell" && !new.contains(':') {
+                    drop = true
+                } else if raw != new {
+                    tag = set(&tag, key, new)
                 }
             }
         }
@@ -1623,7 +1738,7 @@ fn rewrite_tracking(
         }
     }
     let y = splice(x, changes);
-    if axis.is_none() {
+    if axis.is_none() && !block {
         return Ok(y);
     }
     let nodes = elements(&y)?;
@@ -2471,98 +2586,227 @@ pub(crate) fn apply_move_range(
     shift_parts(w, &tabs, &k)?;
     move_review(w, a, b, r, dest, &k)?;
     let source = w.xml(&a.path)?;
-    let mut cells = BTreeMap::new();
-    for c in a
-        .parse(&source)?
-        .cells
-        .into_iter()
-        .filter(|c| contains(r, c.coord))
-    {
-        let coord = transform_range(CellRange::single(c.coord), &k, &a.name)
-            .unwrap()
-            .start;
-        let mut s = set(&source[c.span.start..c.tag_end], "r", coord);
-        s += &source[c.tag_end..c.span.end];
-        cells.insert(coord, s);
-    }
+    let cells = moved_cells(&source, a, r, &k)?;
     for t in tabs.iter().filter(|t| t.id == src || t.id == dst) {
         let x = w.xml(&t.path)?;
         let d = t.parse(&x)?;
-        let ns = elements(&x)?;
-        let p = prefix(ns[0].open(&x));
-        let mut changes = vec![];
-        let mut by_row = BTreeMap::<u32, BTreeMap<u32, usize>>::new();
-        for c in &d.cells {
-            if t.id == src && contains(r, c.coord) || t.id == dst && contains(dest, c.coord) {
-                changes.push((c.span.clone(), String::new()))
-            } else {
-                by_row
-                    .entry(c.coord.row)
-                    .or_default()
-                    .insert(c.coord.col, c.span.start);
-            }
-        }
-        let mut missing = BTreeMap::<u32, String>::new();
-        let mut new_ranges = d.view.merges;
+        let mut new_ranges = d.view.merges.clone();
         if t.id == src {
             new_ranges.retain(|m| !contains(r, m.start))
         }
+        let none = BTreeMap::new();
+        let mut placed = &none;
         if t.id == dst {
             new_ranges.extend_from_slice(&moved_merges);
-            let rows: BTreeMap<_, _> = ns
-                .iter()
-                .filter(|n| n.name == "row")
-                .filter_map(|n| Some((number(n.open(&x), "r")?, n)))
-                .collect();
-            for (c, s) in &cells {
-                if let Some(n) = rows.get(&c.row).filter(|n| !n.open(&x).ends_with("/>")) {
-                    let pos = by_row
-                        .get(&c.row)
-                        .and_then(|v| v.range(c.col..).next())
-                        .map_or(n.close, |(_, p)| *p);
-                    changes.push((pos..pos, s.clone()))
-                } else {
-                    *missing.entry(c.row).or_default() += s
-                }
-            }
-            missing.retain(|i, s| {
-                if let Some(n) = rows.get(i) {
-                    changes.push((n.start..n.end, wrap(n.open(&x), s)));
-                    false
-                } else {
-                    *s = format!("<{p}row r=\"{i}\">{s}</{p}row>");
-                    true
-                }
-            });
+            placed = &cells;
         }
-        if force {
-            if let Some(span) = d.protection_span {
-                changes.push((span, String::new()))
-            }
-        }
-        let mut y = add_rows(&splice(&x, changes), missing)?;
+        let cut = |c| t.id == src && contains(r, c) || t.id == dst && contains(dest, c);
+        let mut y = place_cells(&x, &d, cut, placed, force)?;
         if !moved_merges.is_empty() {
             y = merges(&y, &new_ranges)?
         }
-        if let Some(n) = find(&elements(&y)?, "dimension") {
-            let bounds = t
-                .parse(&y)?
-                .cells
-                .iter()
-                .map(|c| CellRange::single(c.coord))
-                .chain(new_ranges)
-                .reduce(|a, b| {
-                    let mut r = CellRange::new(a.start, b.start);
-                    r.end = CellRange::new(a.end, b.end).end;
-                    r
-                });
-            y.replace_range(
-                n.start..n.body,
-                &set(n.open(&y), "ref", bounds.map_or("A1".into(), range_text)),
-            );
-        }
-        w.put(&t.path, y);
+        w.put(&t.path, set_dimension(t, y, new_ranges)?);
     }
+    Ok(())
+}
+
+/// The raw cells of `r` where `k` puts them, without those it deletes.
+fn moved_cells(
+    x: &str,
+    t: &Tab,
+    r: CellRange,
+    k: &TransformKind,
+) -> Result<BTreeMap<CellCoord, String>> {
+    let mut cells = BTreeMap::new();
+    for c in t.parse(x)?.cells {
+        let to = transform_range(CellRange::single(c.coord), k, &t.name);
+        if let Some(to) = to.filter(|_| contains(r, c.coord)) {
+            let mut s = set(&x[c.span.start..c.tag_end], "r", to.start);
+            s += &x[c.tag_end..c.span.end];
+            cells.insert(to.start, s);
+        }
+    }
+    Ok(cells)
+}
+
+/// Takes the cells out that `cut` selects and puts `cells` in. `force` drops the protection.
+fn place_cells(
+    x: &str,
+    d: &ParsedSheet,
+    cut: impl Fn(CellCoord) -> bool,
+    cells: &BTreeMap<CellCoord, String>,
+    force: bool,
+) -> Result<String> {
+    let ns = elements(x)?;
+    let p = prefix(ns[0].open(x));
+    let mut changes = vec![];
+    let mut by_row = BTreeMap::<u32, BTreeMap<u32, usize>>::new();
+    for c in &d.cells {
+        if cut(c.coord) {
+            changes.push((c.span.clone(), String::new()))
+        } else {
+            by_row
+                .entry(c.coord.row)
+                .or_default()
+                .insert(c.coord.col, c.span.start);
+        }
+    }
+    let mut missing = BTreeMap::<u32, String>::new();
+    let rows: BTreeMap<_, _> = ns
+        .iter()
+        .filter(|n| n.name == "row")
+        .filter_map(|n| Some((number(n.open(x), "r")?, n)))
+        .collect();
+    for (c, s) in cells {
+        if let Some(n) = rows.get(&c.row).filter(|n| !n.open(x).ends_with("/>")) {
+            let pos = by_row
+                .get(&c.row)
+                .and_then(|v| v.range(c.col..).next())
+                .map_or(n.close, |(_, p)| *p);
+            changes.push((pos..pos, s.clone()))
+        } else {
+            *missing.entry(c.row).or_default() += s
+        }
+    }
+    missing.retain(|i, s| {
+        if let Some(n) = rows.get(i) {
+            changes.push((n.start..n.end, wrap(n.open(x), s)));
+            false
+        } else {
+            *s = format!("<{p}row r=\"{i}\">{s}</{p}row>");
+            true
+        }
+    });
+    if force {
+        if let Some(span) = d.protection_span.clone() {
+            changes.push((span, String::new()))
+        }
+    }
+    add_rows(&splice(x, changes), missing)
+}
+
+/// Sets `dimension` to the cells and `merges` the sheet has now.
+fn set_dimension(t: &Tab, mut y: String, merges: Vec<CellRange>) -> Result<String> {
+    if let Some(n) = find(&elements(&y)?, "dimension") {
+        let bounds = t
+            .parse(&y)?
+            .cells
+            .iter()
+            .map(|c| CellRange::single(c.coord))
+            .chain(merges)
+            .reduce(|a, b| {
+                let mut r = CellRange::new(a.start, b.start);
+                r.end = CellRange::new(a.end, b.end).end;
+                r
+            });
+        y.replace_range(
+            n.start..n.body,
+            &set(n.open(&y), "ref", bounds.map_or("A1".into(), range_text)),
+        );
+    }
+    Ok(y)
+}
+
+/// Every check runs before the first cell moves.
+fn apply_shift_cells(
+    w: &mut WorkingParts,
+    id: u32,
+    r: CellRange,
+    direction: ShiftDirection,
+    force: bool,
+) -> Result {
+    if !r.is_valid() {
+        return Err(XlsxError::InvalidAddress(range_text(r)));
+    }
+    let tabs = w.tabs()?;
+    let t = &tabs[index(&tabs, id)?];
+    let x = w.xml(&t.path)?;
+    let d = t.parse(&x)?;
+    let insert = direction.inserts();
+    // What a delete removes, and the cells from there to the edge of the sheet, which move.
+    let mut band = r;
+    let mut rest = r;
+    let inner = if direction.vertical() {
+        (band.end.row, rest.end.row) = (CellCoord::MAX_ROW, CellCoord::MAX_ROW);
+        rest.start.row = r.end.row + 1;
+        r.end.row < CellCoord::MAX_ROW
+    } else {
+        (band.end.col, rest.end.col) = (CellCoord::MAX_COL, CellCoord::MAX_COL);
+        rest.start.col = r.end.col + 1;
+        r.end.col < CellCoord::MAX_COL
+    };
+    let areas = match (insert, inner) {
+        (true, _) => vec![band],
+        (false, true) => vec![r, rest],
+        (false, false) => vec![r],
+    };
+    let k = ShiftBlock {
+        target_sheet: t.name.clone(),
+        range: r,
+        direction,
+    };
+    let leaves = |c| transform_range(CellRange::single(c), &k, &t.name).is_none();
+    check_locks(w, t, &d, band, force)?;
+    for c in d.cells_in(band) {
+        if insert && crate::deps::filled(c) && leaves(c.coord) {
+            return Err(XlsxError::InvalidAddress(c.coord.to_a1()));
+        }
+    }
+    for &area in &areas {
+        check_arrays(t, &d, area, false)?;
+    }
+    let mut whole: Vec<_> = d
+        .view
+        .merges
+        .iter()
+        .map(|&m| (m, "a merge", false))
+        .collect();
+    for f in &d.view.auto_filters {
+        if !f.columns.is_empty() {
+            whole.push((f.range, "an active filter", true))
+        }
+    }
+    for rel in w.rels(&t.path)? {
+        let kind = match reader::rel_kind(&rel) {
+            Some("table") => "table",
+            Some("pivotTable") => "location",
+            _ => continue,
+        };
+        let y = w.xml(&resolve_rel_target(&t.path, &rel.target)?)?;
+        let ns = elements(&y)?;
+        let tag = find(&ns, kind).and_then(|n| attr(n.open(&y), "ref"));
+        if let Some(range) = tag.and_then(CellRange::parse) {
+            match kind {
+                "table" => whole.push((range, "a table", find(&ns, "filterColumn").is_some())),
+                _ => whole.push((range, "a pivot table", false)),
+            }
+        }
+    }
+    for (m, what, filtered) in whole {
+        let inside = |a: &CellRange| contains(*a, m.start) && contains(*a, m.end);
+        // The rows a filter hides do not move with its cells.
+        let hides = filtered && direction.vertical() && !(!insert && inside(&r));
+        if intersects(m, band) && (hides || !areas.iter().any(inside)) {
+            return Err(error(format!(
+                "cannot shift cells of {what} at {}",
+                range_text(m)
+            )));
+        }
+        if insert && contains(band, m.end) && leaves(m.end) {
+            return Err(XlsxError::InvalidAddress(m.end.to_a1()));
+        }
+    }
+    w.put(&t.path, unlock(&x, &d, t, force, false)?);
+    if !insert {
+        clear_notes(w, &t.path, r)?;
+        review::subtract_range_from_hyperlinks(w, &t.path, r)?;
+    }
+    shift_parts(w, &tabs, &k)?;
+    let x = w.xml(&t.path)?;
+    let cells = moved_cells(&x, t, band, &k)?;
+    let y = place_cells(&x, &t.parse(&x)?, |c| contains(band, c), &cells, false)?;
+    let merges = t.parse(&y)?.view.merges;
+    w.put(&t.path, set_dimension(t, y, merges)?);
     Ok(())
 }
 

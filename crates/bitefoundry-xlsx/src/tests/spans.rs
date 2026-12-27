@@ -1,0 +1,403 @@
+//! References across sheets, which only Excel computes, and new formulas in Excel's stored form.
+use super::*;
+
+/// Three sheets with `B1` over all of them, `C1` that reads it, and `E1` that does not.
+fn spanned() -> Vec<u8> {
+    spanned_with("=SUM(Sheet1:Sheet3!A1)|6", "")
+}
+
+fn spanned_with(b1: &str, names: &str) -> Vec<u8> {
+    let first = [
+        ("A1", "1"),
+        ("B1", b1),
+        ("C1", "=B1+1|7"),
+        ("D1", "4"),
+        ("E1", "=D1*2|8"),
+        ("F1", "=B1+D1|10"),
+    ];
+    let sheet = |cells| Sheet {
+        cells,
+        ..Sheet::default()
+    };
+    book(
+        &[
+            sheet(&first),
+            sheet(&[("A1", "2")]),
+            sheet(&[("A1", "3")]),
+            sheet(&[("A1", "5")]),
+        ],
+        names,
+    )
+}
+
+/// The batch saved to bytes and applied in memory, where a session evaluates cell edits first.
+fn applied(bytes: &[u8], edits: &[XlsxEdit], defer: bool) -> Vec<XlsxWorkbook> {
+    let opts = EditOptions::default();
+    let mut live = open(bytes);
+    if defer {
+        live.apply_in_memory_deferred(edits, opts).unwrap();
+    } else {
+        #[allow(unused_mut)]
+        let mut diff = CalcDiff::default();
+        #[cfg(feature = "calc")]
+        if !live.requires_sequential_stage(edits, opts).unwrap() {
+            let mut session = crate::calc::CalcSession::open(&live).unwrap();
+            diff = session.apply_edits_and_evaluate(&live, edits).unwrap();
+        }
+        live.apply_in_memory(edits, &diff, opts).unwrap();
+    }
+    let reopened = open(&live.to_zip_bytes().unwrap());
+    vec![open(&save(bytes, edits, defer)), live, reopened]
+}
+
+#[test]
+fn edits_outside_a_span_keep_its_result() {
+    let texts = [
+        "SUM(Sheet1:Sheet3!A1)",
+        "SUM('Sheet1:Sheet3'!A1)",
+        "SUM(Sheet3:Sheet1!$A$1)",
+        "IF(D1>0,SUM(Sheet1:Sheet3!A1),0)",
+    ];
+    for f in &texts[..3] {
+        let bytes = spanned_with(&format!("={f}|6"), "");
+        for defer in modes() {
+            for wb in applied(&bytes, &[num("D1", 9.)], defer) {
+                assert_eq!(formula(&wb, "B1"), *f);
+                let rest = if defer { "6 7  " } else { "6 7 18 15" };
+                assert_eq!(all_shown(&wb, "B1 C1 E1 F1"), rest, "{f}");
+                assert_eq!(wb.full_calc_on_load(), defer);
+            }
+        }
+    }
+    // the same cell is an input here
+    let bytes = spanned_with(&format!("={}|6", texts[3]), "");
+    for defer in modes() {
+        for wb in applied(&bytes, &[num("D1", 9.)], defer) {
+            let e1 = if defer { "" } else { "18" };
+            assert_eq!(all_shown(&wb, "B1 C1 E1 F1"), format!("  {e1} "));
+            assert!(wb.full_calc_on_load());
+        }
+    }
+}
+
+#[test]
+fn an_edit_inside_a_span_clears_what_reads_it() {
+    let name = r#"<definedName name="Total">SUM(Sheet1:Sheet3!$A$1)</definedName>"#;
+    for (f, names) in [("SUM(Sheet1:Sheet3!A1)", ""), ("Total", name)] {
+        let bytes = spanned_with(&format!("={f}|6"), names);
+        for sheet in [1, 2, 3] {
+            for defer in modes() {
+                let edit = [set_on(sheet, "A1", EditValue::Number(9.))];
+                for wb in applied(&bytes, &edit, defer) {
+                    assert_eq!(
+                        (formula(&wb, "B1"), formula(&wb, "C1")),
+                        (f.into(), "B1+1".into())
+                    );
+                    assert_eq!(all_shown(&wb, "B1 C1 E1 F1"), "  8 ", "{f} {sheet}");
+                    assert!(wb.full_calc_on_load());
+                }
+            }
+        }
+        for defer in modes() {
+            for wb in applied(&bytes, &[set_on(4, "A1", EditValue::Number(9.))], defer) {
+                assert_eq!(all_shown(&wb, "B1 C1 E1 F1"), "6 7 8 10");
+                assert_eq!(wb.full_calc_on_load(), defer);
+            }
+        }
+    }
+}
+
+#[test]
+fn moving_a_sheet_into_or_out_of_a_span_clears_it() {
+    let reorder = |sheet_id, to_index| XlsxEdit::Sheet(SheetEdit::Reorder { sheet_id, to_index });
+    let inside = [
+        reorder(4, 1),
+        reorder(2, 3),
+        reorder(3, 1),
+        XlsxEdit::Sheet(SheetEdit::Delete { sheet_id: 2 }),
+        XlsxEdit::Sheet(SheetEdit::Add {
+            name: "New".into(),
+            sheet_id: None,
+            after_sheet_id: Some(1),
+        }),
+        XlsxEdit::Sheet(SheetEdit::Rename {
+            sheet_id: 3,
+            new_name: "Last".into(),
+        }),
+    ];
+    for defer in modes() {
+        for edit in &inside {
+            for wb in applied(&spanned(), std::slice::from_ref(edit), defer) {
+                assert_eq!(all_shown(&wb, "B1 C1 E1 F1"), "  8 ", "{edit:?}");
+                assert!(wb.full_calc_on_load(), "{edit:?}");
+            }
+        }
+        let outside = [
+            reorder(4, 0),
+            XlsxEdit::Sheet(SheetEdit::Delete { sheet_id: 4 }),
+        ];
+        for edit in &outside {
+            for wb in applied(&spanned(), std::slice::from_ref(edit), defer) {
+                assert_eq!(all_shown(&wb, "B1 C1 E1 F1"), "6 7 8 10", "{edit:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_moved_formula_keeps_its_result() {
+    let insert = |sheet_id, at| {
+        XlsxEdit::Rows(AxisEdit::Insert {
+            sheet_id,
+            at,
+            count: 1,
+        })
+    };
+    let sheet = |cells| Sheet {
+        cells,
+        ..Sheet::default()
+    };
+    let first = [
+        ("A1", "1"),
+        ("B5", "=SUM(Sheet1:Sheet2!A1)|6"),
+        ("C5", "=B5+1|7"),
+    ];
+    let bytes = book(&[sheet(&first), sheet(&[("A1", "5")])], "");
+    for wb in applied(&bytes, &[insert(1, 3)], !CALC) {
+        assert_eq!(formula(&wb, "B6"), "SUM(Sheet1:Sheet2!A1)");
+        if CALC {
+            assert_eq!(all_shown(&wb, "B6 C6"), "6 7");
+            assert!(!wb.full_calc_on_load());
+        }
+    }
+    for defer in modes() {
+        for wb in applied(&bytes, &[insert(2, 1)], defer) {
+            assert_eq!(all_shown(&wb, "B5 C5"), " ");
+            assert!(wb.full_calc_on_load());
+        }
+    }
+}
+
+#[test]
+fn single_cell_saves_treat_spans_like_batches() {
+    let dir = std::env::temp_dir().join(format!("bitefoundry-spans-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wb = open(&spanned());
+    for (sheet, a1, values, recalc) in [
+        ("Sheet1", "D1", "6 7 18 15", false),
+        ("Sheet2", "A1", "  8 ", true),
+    ] {
+        let value = EditValue::Number(9.);
+        let bytes = wb.set_cell_bytes(sheet, at(a1), value.clone()).unwrap().0;
+        let path = dir.join(format!("{sheet}.xlsx"));
+        wb.set_cell_save(&path, sheet, at(a1), value).unwrap();
+        for out in [bytes, std::fs::read(&path).unwrap()] {
+            assert_valid(&out);
+            let out = open(&out);
+            // without an engine a single-cell save leaves every other cell alone
+            let values = if CALC { values } else { "6 7 8 10" };
+            assert_eq!(all_shown(&out, "B1 C1 E1 F1"), values);
+            assert_eq!(out.full_calc_on_load(), CALC && recalc);
+            assert_eq!(formula(&out, "B1"), "SUM(Sheet1:Sheet3!A1)");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(feature = "calc")]
+#[test]
+fn a_session_keeps_waiting_for_excel_once_a_span_is_cleared() {
+    let opts = EditOptions::default();
+    let mut wb = open(&spanned());
+    let mut session = crate::calc::CalcSession::open(&wb).unwrap();
+    for (edit, shown) in [
+        (num("D1", 9.), "6 7 18 15"),
+        (set_on(2, "A1", EditValue::Number(8.)), "  18 "),
+        (num("D1", 1.), "  2 "),
+        (fx("G1", "=B1*2"), "  2 "),
+    ] {
+        let edits = [edit];
+        let diff = session.apply_edits_and_evaluate(&wb, &edits).unwrap();
+        wb.apply_in_memory(&edits, &diff, opts).unwrap();
+        assert_eq!(all_shown(&wb, "B1 C1 E1 F1"), shown);
+        assert_eq!(wb.full_calc_on_load(), !shown.starts_with('6'));
+    }
+    let diff = session.recalculate_all(&wb).unwrap();
+    assert!(diff.deferred && diff.updates.is_empty() && wb.is_calc_noop(&diff));
+    wb.apply_in_memory_recalc(&diff, opts).unwrap();
+    assert!(wb.full_calc_on_load());
+}
+
+#[cfg(feature = "calc")]
+#[test]
+fn a_spilled_span_feeds_its_readers() {
+    let f = "{B1:B2}=_xlfn.VSTACK(Sheet1:Sheet2!A1)|1";
+    let cells = [
+        ("A1", "1"),
+        ("B1", f),
+        ("B2", "2"),
+        ("C1", "=SUM(B1:B2)+D1|7"),
+        ("D1", "4"),
+    ];
+    let first = Sheet {
+        cells: &cells,
+        ..Sheet::default()
+    };
+    let second = Sheet {
+        cells: &[("A1", "2")],
+        ..Sheet::default()
+    };
+    let bytes = book(&[first, second], "");
+    for wb in applied(&bytes, &[num("D1", 9.)], false) {
+        assert_eq!(all_shown(&wb, "B1 B2 C1"), "1 2 12");
+        assert_eq!(arrays(&wb), ["B1:B2"]);
+    }
+    for wb in applied(&bytes, &[num("A1", 9.)], false) {
+        assert_eq!(all_shown(&wb, "B1 B2 C1"), "  ");
+        assert!(wb.full_calc_on_load());
+    }
+}
+
+/// The formulas as typed and as Excel stores them, and whether they can spill.
+const NEW: [(&str, &str, bool); 5] = [
+    ("SEQUENCE(3)", "_xlfn.SEQUENCE(3)", true),
+    (
+        "XLOOKUP(2,D1:D3,E1:E3)",
+        "_xlfn.XLOOKUP(2,D1:D3,E1:E3)",
+        false,
+    ),
+    ("LET(x,2,x*3)", "_xlfn.LET(_xlpm.x,2,_xlpm.x*3)", true),
+    (
+        "FILTER(D1:D3,D1:D3>1)",
+        "_xlfn._xlws.FILTER(D1:D3,D1:D3>1)",
+        true,
+    ),
+    ("D1+E1", "D1+E1", false),
+];
+
+/// `metadata.xml` renamed to `other.xml`, with a record of another kind before the new one.
+fn other_metadata() -> Vec<u8> {
+    let cells = [
+        ("D1", "1"),
+        ("D2", "2"),
+        ("D3", "3"),
+        ("E1", "4"),
+        ("E2", "5"),
+        ("E3", "6"),
+    ];
+    let bytes = book(
+        &[Sheet {
+            cells: &cells,
+            ..Sheet::default()
+        }],
+        "",
+    );
+    let source = OpcPackage::from_bytes(bytes, OpcConfig::default()).unwrap();
+    let mut patch = bitefoundry_opc::PackagePatch::default();
+    patch.remove("xl/metadata.xml");
+    patch.add("xl/other.xml", r#"<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><metadataTypes count="1"><metadataType name="OTHER" minSupportedVersion="120000"/></metadataTypes><cellMetadata count="1"><bk><rc t="1" v="9"/></bk></cellMetadata></metadata>"#);
+    for (path, from, to) in [
+        ("xl/_rels/workbook.xml.rels", "metadata.xml", "other.xml"),
+        ("[Content_Types].xml", "/xl/metadata.xml", "/xl/other.xml"),
+    ] {
+        let xml = source.read_part_xml_utf8(path).unwrap();
+        patch.replace(path, xml.replace(from, to));
+    }
+    source.save_patched_to_bytes(&patch).unwrap()
+}
+
+#[test]
+fn new_formulas_are_stored_the_way_excel_does() {
+    let bytes = other_metadata();
+    for (typed, stored, array) in NEW {
+        for defer in modes() {
+            for edit in [fx("A1", typed), range("A1", &format!("={typed}"), true)] {
+                for wb in applied(&bytes, &[edit, num("F9", 1.)], defer) {
+                    let out = wb.to_zip_bytes().unwrap();
+                    let sheet = part(&out, "xl/worksheets/sheet1.xml");
+                    let stored = if CALC { stored } else { typed };
+                    assert_eq!(formula(&wb, "A1"), stored);
+                    if !CALC {
+                        continue;
+                    }
+                    assert_eq!(sheet.contains(r#"cm="2""#), array, "{typed} {defer}");
+                    if array && defer {
+                        assert!(sheet.contains(r#"t="array" ref="A1""#), "{sheet}");
+                    }
+                    let meta = part(&out, "xl/other.xml");
+                    assert_eq!(meta.contains("XLDAPR"), array);
+                    assert!(meta.contains(r#"<bk><rc t="1" v="9"/></bk>"#));
+                    // what was typed gives the same values once it is calculated
+                    #[cfg(feature = "calc")]
+                    {
+                        let mut wb = wb;
+                        let mut session = crate::calc::CalcSession::open(&wb).unwrap();
+                        let diff = session.recalculate_all(&wb).unwrap();
+                        wb.apply_in_memory_recalc(&diff, EditOptions::default())
+                            .unwrap();
+                        let values = ["1 2 3", "5  ", "6  ", "2 3 ", "5  "];
+                        let i = NEW.iter().position(|n| n.0 == typed).unwrap();
+                        assert_eq!(all_shown(&wb, "A1 A2 A3"), values[i]);
+                        assert!(!wb.full_calc_on_load());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "calc")]
+#[test]
+fn only_typed_formulas_are_rewritten() {
+    // a stored formula in an unusual form, a spill the batch ends, and a structural edit
+    let cells = [
+        ("A1", "= 1 +  D1|5"),
+        ("B1", "{B1:B3}=SEQUENCE(3,1,D1)|4"),
+        ("B2", "5"),
+        ("B3", "6"),
+        ("D1", "4"),
+    ];
+    let bytes = book(
+        &[
+            Sheet {
+                cells: &cells,
+                ..Sheet::default()
+            },
+            Sheet::default(),
+        ],
+        "",
+    );
+    let insert = XlsxEdit::Rows(AxisEdit::Insert {
+        sheet_id: 1,
+        at: 1,
+        count: 1,
+    });
+    let typed = fx("G1", "SEQUENCE(2)");
+    for (edits, row) in [
+        (vec![typed.clone(), num("B2", 7.), num("D1", 1.)], 1),
+        (vec![typed, num("B2", 7.), insert], 2),
+    ] {
+        for wb in applied(&bytes, &edits, true) {
+            assert_eq!(formula(&wb, &format!("G{row}")), "_xlfn.SEQUENCE(2)");
+            assert_eq!(formula(&wb, &format!("A{row}")), format!(" 1 +  D{row}"));
+            assert_eq!(
+                formula(&wb, &format!("B{row}")),
+                format!("SEQUENCE(3,1,D{row})")
+            );
+        }
+    }
+    // a reference across sheets stays as typed inside a function that needs its prefix
+    let typed = [
+        fx("G1", "=VSTACK('Sheet1:Sheet2'!A1:A2)"),
+        fx("H1", "SUM(Sheet1:Sheet2!A1)"),
+    ];
+    for defer in modes() {
+        for wb in applied(&bytes, &typed, defer) {
+            assert_eq!(formula(&wb, "G1"), "_xlfn.VSTACK('Sheet1:Sheet2'!A1:A2)");
+            assert_eq!(formula(&wb, "H1"), "SUM(Sheet1:Sheet2!A1)");
+            assert!(wb.full_calc_on_load());
+            let sheet = part(&wb.to_zip_bytes().unwrap(), "xl/worksheets/sheet1.xml");
+            assert!(sheet.contains(r#"t="array" ref="G1""#), "{sheet}");
+        }
+    }
+}

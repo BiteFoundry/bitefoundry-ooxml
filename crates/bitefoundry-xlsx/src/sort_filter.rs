@@ -1667,7 +1667,8 @@ fn edit_refs(
     map: Option<&BTreeMap<u32, u32>>,
 ) -> Result<String> {
     // Only the worksheet is large; skip its scan when nothing in it can move.
-    if kind == "worksheet" && !x.contains("hyperlink") && !x.contains("mergeCell") {
+    let moves = ["hyperlink", "mergeCell", "dataValidation"];
+    if kind == "worksheet" && !moves.iter().any(|s| x.contains(s)) {
         return Ok(x.to_owned());
     }
     let ns = xml::namespaced_elements(x)?;
@@ -1731,6 +1732,51 @@ fn edit_refs(
                     }
                 }
                 changes.push((a.body..a.close, fields.join(", ")));
+            }
+            continue;
+        }
+        if let Some(map) = map.filter(|_| kind == "worksheet" && n.name == "dataValidation") {
+            let inner = || ns[i + 1..].iter().take_while(|a| a.start < n.close);
+            // The `x14` form holds its range in a child.
+            let child = inner().find(|a| a.name == "sqref");
+            let raw = child.map_or(xml::attr(n.open(x), "sqref"), |a| Some(&x[a.body..a.close]));
+            let cells: Option<Vec<_>> = raw
+                .map(str::split_whitespace)
+                .and_then(|s| s.map(CellRange::parse).collect());
+            let Some(old) = cells.filter(|c| !c.is_empty()) else {
+                continue;
+            };
+            // A range covers its rows whatever they hold; a single cell goes with its row.
+            let mut new = old.clone();
+            for a in new
+                .iter_mut()
+                .filter(|a| a.is_single() && contains(r, a.start))
+            {
+                let row = map.get(&a.start.row).copied().unwrap_or(a.start.row);
+                *a = CellRange::single(CellCoord { row, ..a.start });
+            }
+            if new == old {
+                continue;
+            }
+            let text = new
+                .iter()
+                .copied()
+                .map(range_text)
+                .collect::<Vec<_>>()
+                .join(" ");
+            changes.push(match child {
+                Some(a) => (a.body..a.close, text),
+                None => (n.start..n.body, attribute(n.open(x), "sqref", Some(&text))),
+            });
+            let (from, to) = (crate::rules::origin(&old), crate::rules::origin(&new));
+            for a in inner().filter(|a| matches!(a.name.as_str(), "formula1" | "formula2" | "f")) {
+                let body = &x[a.body..a.close];
+                if !body.contains('<') {
+                    let f = quick_xml::escape::unescape(body)
+                        .map_err(|e| unsupported(e.to_string()))?;
+                    let f = crate::coords::shift_formula(&f, from, to);
+                    changes.push((a.body..a.close, xml::xml_escape_text(&f).into_owned()));
+                }
             }
             continue;
         }
