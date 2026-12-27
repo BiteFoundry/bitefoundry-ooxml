@@ -2516,4 +2516,38 @@ mod tests {
         assert_eq!(update(&read, "D2").value, Some(CellValue::Number(6.0)));
         assert_eq!(update(&read, "E3").value, Some(CellValue::Number(3.0)));
     }
+
+    #[test]
+    fn calc_decodes_cdata_comments_and_crlf_in_xml_character_data() {
+        let cases = [
+            (
+                r#"<row r="1"><c r="A1"><v>2</v></c><c r="B1"><f><![CDATA[IF(A1<3,1,0)]]></f><v>1</v></c></row>"#,
+                0.0,
+            ),
+            (
+                r#"<row r="1"><c r="A1"><v>2</v></c><c r="B1"><f>A1+LEN(C1)</f><v>5</v></c><c r="C1" t="inlineStr"><is><t><![CDATA[a<b]]></t></is></c></row>"#,
+                7.0,
+            ),
+            (
+                r#"<row r="1"><c r="A1"><v>2</v></c><c r="B1"><f>A1+LEN(C1)</f><v>5</v></c><c r="C1" t="inlineStr"><is><t>a<!--ignored-->bc</t></is></c></row>"#,
+                7.0,
+            ),
+            (
+                "<row r=\"1\"><c r=\"A1\"><v>2</v></c><c r=\"B1\"><f>A1+LEN(C1)</f><v>5</v></c><c r=\"C1\" t=\"inlineStr\"><is><t>a\r\nb</t></is></c></row>",
+                7.0,
+            ),
+        ];
+        for (rows, want) in cases {
+            let (bytes, _) = workbook(rows)
+                .apply_edits_bytes(&[set("A1", EditValue::Number(4.0))], Default::default())
+                .unwrap();
+            let reopened = XlsxWorkbook::from_bytes(bytes, OpcConfig::default()).unwrap();
+            let sheet = reopened.read_sheet("Sheet1").unwrap();
+            assert_eq!(
+                sheet.cells[&(1, 2)].value,
+                CellValue::Number(want),
+                "{rows}"
+            );
+        }
+    }
 }

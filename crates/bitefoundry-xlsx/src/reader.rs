@@ -12,7 +12,7 @@ use bitefoundry_opc::{
 use quick_xml::escape::unescape;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{Namespace, NamespaceResolver, ResolveResult};
-use quick_xml::{NsReader, XmlVersion};
+use quick_xml::{NsReader, Reader, XmlVersion};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
@@ -790,7 +790,24 @@ pub(crate) fn flag(
 }
 
 fn text(part: &str, body: &str) -> Result<String, XlsxError> {
-    Ok(unescape(body).map_err(|e| xml_err(part, e))?.into_owned())
+    if !body.contains('<') && !body.contains('\r') {
+        return Ok(unescape(body).map_err(|e| xml_err(part, e))?.into_owned());
+    }
+    let mut rd = Reader::from_str(body);
+    let mut out = String::with_capacity(body.len());
+    loop {
+        let start = rd.buffer_position() as usize;
+        match rd.read_event().map_err(|e| xml_err(part, e))? {
+            Event::Text(t) => out.push_str(&t.xml10_content()),
+            Event::CData(t) => out.push_str(&t.xml10_content()),
+            Event::GeneralRef(_) => {
+                let raw = &body[start..rd.buffer_position() as usize];
+                out.push_str(&unescape(raw).map_err(|e| xml_err(part, e))?);
+            }
+            Event::Eof => return Ok(out),
+            _ => {}
+        }
+    }
 }
 
 fn parse_shared_strings(part: &str, xml: &str) -> Result<Vec<String>, XlsxError> {
