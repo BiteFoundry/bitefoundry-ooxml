@@ -363,6 +363,8 @@ fn only_the_references_a_toc_generates_are_replaced() {
         "PAGEREF Intro",
         r"PAGEREF Intro \h",
         "PAGEREF _Toc9",
+        r#"PAGEREF "_Toc9" \h"#,
+        r"HYPERLINK \l _Toc9",
         r#"HYPERLINK \l "Intro""#,
         r#"HYPERLINK "https://example.com""#,
         r#"HYPERLINK "https://example.com" \l "_Toc9""#,
