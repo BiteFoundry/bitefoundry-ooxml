@@ -501,6 +501,121 @@ fn nested_dates_do_not_overlap_and_simple_result_keeps_properties() {
     );
 }
 
+#[test]
+fn only_fields_inside_the_toc_are_in_toc() {
+    let begin = |instr: &str| {
+        format!(
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>{instr}</w:instrText></w:r>{SEP}"#
+        )
+    };
+    let result = "<w:r><w:t>1</w:t></w:r>";
+    let entry = |n: u8| {
+        let page = complex(&format!("PAGEREF _Toc{n} \\h"), result);
+        complex(&format!("HYPERLINK \\l _Toc{n}"), &page)
+    };
+    let locked_page =
+        r#"<w:fldSimple w:instr="PAGE" w:fldLock="1"><w:r><w:t>1</w:t></w:r></w:fldSimple>"#;
+    let sdt = |lock: &str, inner: &str| {
+        format!(
+            r#"<w:sdt><w:sdtPr><w:lock w:val="{lock}"/></w:sdtPr><w:sdtContent>{inner}</w:sdtContent></w:sdt>"#
+        )
+    };
+    let after = [
+        complex("PAGE", result),
+        complex("NUMPAGES", result),
+        complex("SEQ Figure", result),
+        sdt("sdtContentLocked", locked_page),
+    ]
+    .concat();
+    let doc = fixture(
+        &format!(
+            "<w:p>{}</w:p><w:p>{}{}</w:p><w:p>{}{}{END}{after}</w:p>",
+            complex("PAGE", result),
+            begin("TOC \\o &quot;1-3&quot;"),
+            entry(1),
+            entry(2),
+            sdt("sdtContentLocked", locked_page),
+        ),
+        &[],
+    );
+    let got: Vec<_> = doc
+        .fields()
+        .iter()
+        .map(|f| (f.raw_instr.split(' ').next().unwrap(), f.locked, f.in_toc))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("PAGE", false, false),
+            ("TOC", false, false),
+            ("HYPERLINK", false, true),
+            ("PAGEREF", false, true),
+            ("HYPERLINK", false, true),
+            ("PAGEREF", false, true),
+            ("PAGE", true, true),
+            ("PAGE", false, false),
+            ("NUMPAGES", false, false),
+            ("SEQ", false, false),
+            ("PAGE", true, false),
+        ]
+    );
+}
+
+#[test]
+fn bookmarks_say_where_in_their_paragraph_they_start() {
+    let mark = |n: u8| {
+        format!(r#"<w:bookmarkStart w:id="{n}" w:name="b{n}"/><w:bookmarkEnd w:id="{n}"/>"#)
+    };
+    let page = r#"<w:r><w:br w:type="page"/></w:r>"#;
+    let body = [
+        mark(0),
+        "<w:p>".into(),
+        mark(1),
+        "<w:r><w:t>가😀&amp;</w:t><w:tab/><w:br/><w:cr/></w:r>".into(),
+        mark(2),
+        page.into(),
+        mark(3),
+        r#"<w:del w:id="90"><w:r><w:delText>gone</w:delText><w:tab/><w:br w:type="page"/></w:r></w:del>"#.into(),
+        format!(r#"<w:moveFrom w:id="91"><w:r><w:t>moved</w:t></w:r>{page}</w:moveFrom>"#),
+        mark(4),
+        format!(r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>REF x</w:instrText><w:br w:type="page"/></w:r>{SEP}<w:r><w:t>see</w:t></w:r>{page}{END}"#),
+        mark(5),
+        r#"<w:r><w:sym w:font="Symbol" w:char="F0B1"/></w:r>"#.into(),
+        format!("<w:r><w:pict><w:txbxContent><w:p><w:r><w:t>box</w:t></w:r>{page}{}</w:p></w:txbxContent></w:pict></w:r>", mark(6)),
+        r#"<w:ins w:id="92"><w:r><w:t>in</w:t></w:r></w:ins>"#.into(),
+        mark(7),
+        "</w:p><w:p><w:r><w:t>z</w:t></w:r>".into(),
+        mark(8),
+        "</w:p>".into(),
+    ]
+    .concat();
+    let doc = fixture(&body, &[]);
+    let got: Vec<_> = doc
+        .bookmarks()
+        .iter()
+        .map(|b| (b.start_path.as_deref(), b.start_char, b.page_breaks_before))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (None, None, 0),
+            (Some(P), Some(0), 0),
+            (Some(P), Some(6), 0),
+            (Some(P), Some(6), 1),
+            (Some(P), Some(6), 1),
+            (Some(P), Some(9), 2),
+            (Some(P), Some(10), 2),
+            (Some(P), Some(12), 2),
+            (Some("/body/p[2]"), Some(1), 0),
+        ]
+    );
+    // the same characters the reader shows
+    let BodyBlock::Paragraph(p) = &doc.blocks()[0] else {
+        panic!()
+    };
+    assert_eq!(p.text.chars().count(), 12);
+}
+
 #[cfg(feature = "serde")]
 #[test]
 fn tagged_edits_roundtrip_through_document_bookmarks_and_fields() {

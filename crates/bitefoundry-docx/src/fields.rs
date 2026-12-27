@@ -4,7 +4,7 @@
 //! page-number formats. The scan here also carries the byte spans mail merge and the TOC updater
 //! patch.
 
-use crate::reader::{attr, decode_ref, next, xml_reader, Mark, Ns, Tracker, WML_NS};
+use crate::reader::{attr, decode_ref, is_opaque, next, xml_reader, Mark, Ns, Tracker, WML_NS};
 use crate::types::{DocxError, HeaderFooterKind, SectionSetup};
 use crate::{comments, edit, BookmarkItem, DocxDocument, EditOptions};
 use bitefoundry_opc::{xml_escape_text, OpcPackage, PackagePatch};
@@ -80,6 +80,12 @@ pub struct FieldItem {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub dirty: bool,
+    /// Whether the field is nested in a TOC field.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub in_toc: bool,
 }
 
 // ---- instructions ----
@@ -224,6 +230,10 @@ pub(crate) struct ParaScan {
     pub(crate) nodes: Vec<Range<usize>>,
     /// text offsets a placeholder must not span, with the element there
     pub(crate) marks: Vec<(usize, String)>,
+    /// visible characters so far, inline page breaks apart
+    shown: usize,
+    /// inline page breaks so far
+    page_breaks: usize,
 }
 
 impl ParaScan {
@@ -265,6 +275,8 @@ pub(crate) struct RawField {
     pub(crate) end_para: Option<usize>,
     /// paragraphs that hold result text
     pub(crate) result_paras: usize,
+    /// nested in a TOC field
+    in_toc: bool,
 }
 
 impl RawField {
@@ -393,6 +405,9 @@ struct Walk<'x> {
     runs: Vec<usize>,
     open: Vec<OpenField>,
     bookmarks: Vec<usize>,
+    /// ids of the open elements whose content the paragraph does not show: deleted or moved
+    /// away, or in a drawing or text box
+    hidden: Vec<usize>,
     /// the dirty mark of the element being opened
     dirty: Option<(Range<usize>, bool)>,
 }
@@ -439,6 +454,7 @@ pub(crate) fn scan_story(
         runs: Vec::new(),
         open: Vec::new(),
         bookmarks: Vec::new(),
+        hidden: Vec::new(),
         dirty: None,
     };
     let mut wml = None;
@@ -499,6 +515,11 @@ impl Walk<'_> {
         let (parent, parent_kind) = self.elems.last().copied().unwrap_or((0, Kind::Other));
         let in_run = matches!(parent_kind, Kind::Run(_));
         let para = self.paras.last().copied();
+        if (ns == Ns::W && matches!(local, "del" | "moveFrom"))
+            || (para.is_some() && is_opaque(ns, local))
+        {
+            self.hidden.push(id);
+        }
         // Check before opening a nested field, while its parent is still on top.
         // Run properties are copied verbatim by result_edit.
         if let Some(f) = self
@@ -544,6 +565,8 @@ impl Walk<'_> {
                         chars: Vec::new(),
                         nodes: Vec::new(),
                         marks: Vec::new(),
+                        shown: 0,
+                        page_breaks: 0,
                     });
                     self.paras.push(self.scan.paras.len() - 1);
                     Kind::Para(self.scan.paras.len() - 1)
@@ -611,6 +634,8 @@ impl Walk<'_> {
                 }
                 "bookmarkStart" => {
                     self.bookmarks.push(self.scan.bookmarks.len());
+                    // a paragraph in a text box has the path of the one around it
+                    let start = self.paras.first().map(|&p| &self.scan.paras[p]);
                     self.scan.bookmarks.push(BookmarkItem {
                         story: self.part.to_string(),
                         note_kind: None,
@@ -620,6 +645,8 @@ impl Walk<'_> {
                         name: attr(e, "name").unwrap_or_default(),
                         id: attr(e, "id").unwrap_or_default(),
                         text: String::new(),
+                        start_char: start.map(|p| p.shown),
+                        page_breaks_before: start.map_or(0, |p| p.page_breaks),
                     });
                     Kind::Other
                 }
@@ -638,7 +665,16 @@ impl Walk<'_> {
                 }
                 "tab" | "br" | "cr" if in_run => {
                     self.visible(if local == "tab" { '\t' } else { '\n' }, None);
+                    self.count(local == "br" && attr(e, "type").as_deref() == Some("page"));
                     self.mark(format!("<w:{local}>"), empty, in_run)
+                }
+                "sym" if in_run => {
+                    let (font, code) = (attr(e, "font"), attr(e, "char"));
+                    let (font, code) = (font.unwrap_or_default(), code.unwrap_or_default());
+                    if crate::symbols::map_sym(&font, &code).is_some() {
+                        self.count(false);
+                    }
+                    self.mark("<w:sym>".to_string(), empty, in_run)
                 }
                 _ => self.mark(format!("<w:{local}>"), empty, in_run),
             }
@@ -672,9 +708,10 @@ impl Walk<'_> {
     }
 
     fn end(&mut self, span: Range<usize>) {
-        let Some((_, kind)) = self.elems.pop() else {
+        let Some((id, kind)) = self.elems.pop() else {
             return;
         };
+        self.hidden.pop_if(|h| *h == id);
         match kind {
             Kind::Skip => self.skip -= 1,
             Kind::Props(start) => {
@@ -765,7 +802,21 @@ impl Walk<'_> {
     fn finish(&mut self, mut raw: RawField) {
         raw.kind = parse_kind(&raw.instr);
         raw.result.truncate(raw.result.trim_end_matches('\n').len());
+        let toc = |f: &OpenField| matches!(parse_kind(&f.raw.instr), FieldKind::Toc { .. });
+        raw.in_toc = self.open.iter().any(toc);
         self.scan.fields.push(raw);
+    }
+
+    /// Counts one character or inline page break the paragraph shows, for the bookmarks after it.
+    fn count(&mut self, page_break: bool) {
+        let Some(&p) = self.paras.first() else {
+            return;
+        };
+        if self.hidden.is_empty() && self.open.iter().all(|f| f.in_result) {
+            let para = &mut self.scan.paras[p];
+            para.shown += usize::from(!page_break);
+            para.page_breaks += usize::from(page_break);
+        }
     }
 
     /// One visible character; raw is its source range when a placeholder may replace it.
@@ -818,6 +869,7 @@ impl Walk<'_> {
         for (c, raw) in chars {
             if text {
                 self.visible(c, raw);
+                self.count(false);
             } else if let Some(f) = self.open.last_mut().filter(|f| !f.in_result) {
                 f.raw.instr.push(c);
             }
@@ -855,6 +907,7 @@ impl RawField {
             start_para,
             end_para: start_para,
             result_paras: 0,
+            in_toc: false,
         }
     }
 }
@@ -955,6 +1008,7 @@ fn story_fields(
         is_simple: f.simple.is_some(),
         locked: f.locked,
         dirty: f.is_dirty,
+        in_toc: f.in_toc,
     });
     Ok((items.collect(), scan.bookmarks))
 }
