@@ -109,7 +109,6 @@ pub(crate) fn append_worksheet_child_ordered(
 }
 
 /// Append a child without touching the existing container's attributes or children.
-#[allow(dead_code)] // Worksheet metadata writers.
 pub(crate) fn splice_container_child(
     xml: &str,
     container_tag: &str,
@@ -151,7 +150,6 @@ pub(crate) fn rel_uri(strict: bool) -> &'static str {
     }
 }
 
-#[allow(dead_code)] // Worksheet drawings, notes and hyperlinks.
 pub(crate) fn ensure_worksheet_rel_ns(xml: &str, strict: bool) -> String {
     if let Ok(n) = root_element(xml) {
         let tag = n.open(xml);
@@ -214,6 +212,23 @@ pub(crate) struct WorkingParts<'a> {
     pub(crate) edit: usize,
     /// What the batch's [`XlsxEdit::AddPart`]s created and no edit deleted since.
     pub(crate) added: opc::AddedParts,
+    pub(crate) keys: KeyState,
+}
+
+/// What a sort or filter needs to know about the batch before it reads formula results.
+#[derive(Default)]
+pub(crate) struct KeyState {
+    /// Nothing may be evaluated, so a key without a current value fails the edit.
+    pub(crate) defer: bool,
+    /// The staged workbook when every stored result last matched its formula.
+    pub(crate) base: Option<XlsxWorkbook>,
+    /// Formulas the batch wrote. Evaluating one stores it in the form Excel expects.
+    pub(crate) written: BTreeSet<(u32, CellCoord)>,
+    /// Results a key evaluation made stale and removed.
+    pub(crate) cleared: BTreeSet<(u32, CellCoord)>,
+    /// What key evaluations changed, for the outcome.
+    pub(crate) recalculated: Vec<CellChange>,
+    pub(crate) calc_chain_removed: bool,
 }
 
 impl<'a> WorkingParts<'a> {
@@ -228,6 +243,7 @@ impl<'a> WorkingParts<'a> {
             trace: None,
             edit: 0,
             added: Default::default(),
+            keys: KeyState::default(),
         }
     }
     pub(crate) fn record(&mut self, event: impl FnOnce(usize) -> TraceEvent) {
@@ -1109,32 +1125,42 @@ fn shift_parts(w: &mut WorkingParts, tabs: &[Tab], k: &TransformKind) -> Result 
                 .into_iter()
                 .find(|r| resolve_rel_target(&t.path, &r.target).is_ok_and(|p| p == path))
                 .ok_or_else(|| error(&path))?;
-            let xml = w.xml(&t.path)?;
-            let nodes = elements(&xml)?;
-            if let Some(parent) = find(&nodes, "tableParts") {
-                let items: Vec<_> = parent.children(&nodes, "tablePart").collect();
-                let mut changes = vec![];
-                for n in &items {
-                    if attr(n.open(&xml), "r:id") == Some(&rel.id) {
-                        changes.push((n.start..n.end, String::new()))
-                    }
-                }
-                if items.len() == changes.len() {
-                    changes = vec![(parent.start..parent.end, String::new())]
-                } else {
-                    changes.push((
-                        parent.start..parent.body,
-                        set(parent.open(&xml), "count", items.len() - changes.len()),
-                    ))
-                }
-                w.put(&t.path, splice(&xml, changes));
-            }
-            remove_tree(w, &t.path, &path, &rel.id)?;
+            remove_table_part(w, &t.path, &path, &rel.id)?;
         } else if y != x {
             w.put(&path, y)
         }
     }
     Ok(())
+}
+
+/// Removes a table part, its relationship and its `tablePart`.
+pub(crate) fn remove_table_part(
+    w: &mut WorkingParts,
+    owner: &str,
+    path: &str,
+    rid: &str,
+) -> Result {
+    let xml = w.xml(owner)?;
+    let nodes = elements(&xml)?;
+    if let Some(parent) = find(&nodes, "tableParts") {
+        let items: Vec<_> = parent.children(&nodes, "tablePart").collect();
+        let mut changes = vec![];
+        for n in &items {
+            if attr(n.open(&xml), "r:id") == Some(rid) {
+                changes.push((n.start..n.end, String::new()))
+            }
+        }
+        if items.len() == changes.len() {
+            changes = vec![(parent.start..parent.end, String::new())]
+        } else {
+            changes.push((
+                parent.start..parent.body,
+                set(parent.open(&xml), "count", items.len() - changes.len()),
+            ))
+        }
+        w.put(owner, splice(&xml, changes));
+    }
+    remove_tree(w, owner, path, rid)
 }
 
 fn local(n: &Element) -> &str {
@@ -1699,7 +1725,7 @@ pub(crate) fn apply_name_edit(
     Ok(())
 }
 
-fn override_type(w: &mut WorkingParts, path: &str, kind: &str) -> Result {
+pub(crate) fn override_type(w: &mut WorkingParts, path: &str, kind: &str) -> Result {
     if let Some(bytes) = opc::ensure_content_type_override(w.xml(CT)?.as_bytes(), path, kind)? {
         w.put(CT, bytes)
     }

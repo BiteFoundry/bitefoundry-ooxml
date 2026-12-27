@@ -503,6 +503,9 @@ xlsx_types! {
         pub sheet_id: u32,
         pub owner: FilterOwner,
         pub range: CellRange,
+        /// Whether `range` starts with a header row. The header and totals rows of a table never
+        /// move, so this may be left out for one.
+        #[cfg_attr(feature = "serde", serde(default))]
         pub has_header: bool,
         pub case_sensitive: bool,
         pub keys: Vec<SortKey>,
@@ -539,6 +542,78 @@ xlsx_types! {
         pub skipped_formulas: usize,
         #[cfg_attr(feature = "serde", serde(default))]
         pub skipped_coords: Vec<(String, CellCoord)>,
+    }
+}
+
+xlsx_types! {
+    #[derive(Copy, Eq)]
+    #[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+    pub enum TotalsFunction { Sum, Average, Count, Min, Max }
+    pub struct TableColumnInfo {
+        pub id: u32,
+        pub name: String,
+        /// The stored `totalsRowFunction`, such as `sum` or `custom`.
+        pub totals_function: Option<String>,
+    }
+    /// A table as stored. Its name is unique in the workbook; `rel_id` only on its sheet.
+    pub struct TableInfo {
+        pub sheet_id: u32,
+        pub sheet: String,
+        pub rel_id: String,
+        pub id: u32,
+        pub name: String,
+        /// With the header and totals rows.
+        pub range: CellRange,
+        pub columns: Vec<TableColumnInfo>,
+        pub header_rows: u32,
+        pub totals_rows: u32,
+        pub auto_filter: bool,
+        pub style: Option<String>,
+    }
+    /// Tables are found by name, ignoring case. A `range` includes the header and totals rows
+    /// the table has.
+    pub enum TableEdit {
+        Add {
+            sheet_id: u32,
+            name: String,
+            range: CellRange,
+            /// Taken from the header cells when left out.
+            #[cfg_attr(feature = "serde", serde(default))]
+            columns: Option<Vec<String>>,
+            #[cfg_attr(feature = "serde", serde(default = "default_true"))]
+            has_header: bool,
+            #[cfg_attr(feature = "serde", serde(default = "default_true"))]
+            auto_filter: bool,
+            #[cfg_attr(feature = "serde", serde(default))]
+            totals_row: bool,
+            /// By column name.
+            #[cfg_attr(feature = "serde", serde(default))]
+            totals_functions: BTreeMap<String, TotalsFunction>,
+            #[cfg_attr(feature = "serde", serde(default))]
+            style: Option<String>,
+        },
+        /// Fields left out keep what the table has. A header or totals row is added above or
+        /// below the current range.
+        Update {
+            name: String,
+            #[cfg_attr(feature = "serde", serde(default))]
+            new_name: Option<String>,
+            #[cfg_attr(feature = "serde", serde(default))]
+            columns: Option<Vec<String>>,
+            #[cfg_attr(feature = "serde", serde(default))]
+            has_header: Option<bool>,
+            #[cfg_attr(feature = "serde", serde(default))]
+            auto_filter: Option<bool>,
+            #[cfg_attr(feature = "serde", serde(default))]
+            totals_row: Option<bool>,
+            #[cfg_attr(feature = "serde", serde(default))]
+            totals_functions: BTreeMap<String, TotalsFunction>,
+            #[cfg_attr(feature = "serde", serde(default))]
+            style: Option<String>,
+        },
+        Resize { name: String, range: CellRange },
+        /// Keeps the cells and turns references to the table into cell ranges.
+        Delete { name: String },
     }
 }
 
@@ -932,6 +1007,20 @@ pub enum XlsxEdit {
         coord: CellCoord,
         value: EditValue,
     },
+    /// Writes `rows` from `start` down and right, as one edit in error and trace indices.
+    SetRange {
+        sheet_id: u32,
+        start: CellCoord,
+        rows: Vec<Vec<InputValue>>,
+        /// Turns text that starts with `=` into a formula. Other text is never converted.
+        #[cfg_attr(feature = "serde", serde(default))]
+        parse_formulas: bool,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        style_patch: Option<StylePatch>,
+    },
     Clear {
         sheet_id: u32,
         range: CellRange,
@@ -956,6 +1045,7 @@ pub enum XlsxEdit {
     },
     Sort(SortEdit),
     Filter(FilterEdit),
+    Table(TableEdit),
     ConditionalFormat(RuleEdit),
     Validation(ValidationEdit),
     Comment(CommentEdit),
@@ -1077,6 +1167,18 @@ pub struct WorkbookProtection {
     pub lock_windows: bool,
 }
 
+/// A cell of [`XlsxEdit::SetRange`]: a plain JSON scalar, kept as its own type.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(untagged))]
+pub enum InputValue {
+    /// Empties the cell.
+    Null,
+    Bool(bool),
+    Number(f64),
+    Text(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(tag = "type", content = "value"))]
@@ -1196,6 +1298,7 @@ pub enum XlsxError {
         losing_coords: Vec<CellCoord>,
     },
     UnsupportedStructuralOp(String),
+    InvalidQuery(String),
     CalcUnavailable,
 }
 
@@ -1235,6 +1338,7 @@ impl fmt::Display for XlsxError {
             Self::BatchError { index, sheet, coord, message } => write!(f, "edit {index} ({sheet}!{coord}): {message}"),
             Self::MergeDataLoss { index, sheet, range, losing_coords } => write!(f, "edit {index} ({sheet}!{range}): merge would discard {} cells", losing_coords.len()),
             Self::UnsupportedStructuralOp(op) => write!(f, "unsupported structural operation: {op}"),
+            Self::InvalidQuery(detail) => write!(f, "invalid query: {detail}"),
             Self::CalcUnavailable => {
                 write!(f, "formula recalculation requires the `calc` feature")
             }

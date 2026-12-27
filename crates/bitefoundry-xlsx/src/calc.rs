@@ -1,3 +1,4 @@
+use crate::deps::Graph;
 use crate::patch::{batch_calc_policy, CalcPolicy};
 use crate::reader;
 use crate::struct_edit::WorkingParts;
@@ -19,7 +20,7 @@ use ironcalc_base::expressions::{
 };
 use ironcalc_base::language::get_default_language;
 use ironcalc_base::types::{ArrayKind, Cell, FormulaValue, SpillValue, Worksheet};
-use ironcalc_base::types::{DefinedName, Table, TableColumn};
+use ironcalc_base::types::{DefinedName, MergedCell, Table, TableColumn};
 use ironcalc_base::Model;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -27,7 +28,13 @@ type Key = (u32, CellCoord);
 
 #[cfg(test)]
 thread_local! {
-    static EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The formulas one evaluation may report, and every formula they read.
+pub(crate) struct Scope {
+    pub(crate) targets: BTreeSet<Key>,
+    pub(crate) read: BTreeSet<Key>,
 }
 
 /// A live calculation model. Pass the original workbook and successive edit batches.
@@ -98,7 +105,7 @@ impl CalcSession {
         }
         self.load_cache(wb)?;
         self.evaluate();
-        Ok(self.diff(wb, &BTreeSet::new())?)
+        Ok(self.diff(wb, &BTreeSet::new(), None)?)
     }
 
     // A previous evaluation may have resized a spill before its diff was applied.
@@ -211,6 +218,10 @@ impl CalcSession {
         edits: &[XlsxEdit],
         opts: EditOptions,
     ) -> Result<CalcDiff, Keyed> {
+        if let Some((lowered, origin)) = crate::patch::lower(edits) {
+            let result = self.evaluate_edits(w, wb, &lowered, opts);
+            return crate::patch::restore_indices(w, result, &origin);
+        }
         if edits
             .iter()
             .any(|e| !matches!(e, XlsxEdit::Set { .. } | XlsxEdit::Clear { .. }))
@@ -300,7 +311,7 @@ impl CalcSession {
             return Ok(CalcDiff::default());
         }
         self.evaluate();
-        self.diff(wb, &formulas)
+        self.diff(wb, &formulas, None)
     }
 
     fn set_candidate(
@@ -344,7 +355,14 @@ impl CalcSession {
         Ok(())
     }
 
-    fn diff(&mut self, wb: &XlsxWorkbook, formulas: &BTreeSet<Key>) -> Result<CalcDiff, Keyed> {
+    /// With a `scope`, reports only its targets and what they spill, and fails only for them
+    /// and the formulas they read. Every other cell keeps its last known value.
+    fn diff(
+        &mut self,
+        wb: &XlsxWorkbook,
+        formulas: &BTreeSet<Key>,
+        scope: Option<&Scope>,
+    ) -> Result<CalcDiff, Keyed> {
         // Model indices follow `info.sheets`. Only worksheet AutoFilters hide rows by filtering.
         let filtered: HashSet<u32> = (wb.info.sheets.iter().enumerate())
             .filter(|(_, s)| {
@@ -377,6 +395,10 @@ impl CalcSession {
                     let coord = owner;
                     Keyed::new(error, FailureKey::Cell { sheet_id, coord })
                 };
+                let outside = scope.is_some_and(|s| !s.targets.contains(&(sheet_id, owner)));
+                if outside && scope.is_some_and(|s| !s.read.contains(&(sheet_id, owner))) {
+                    continue;
+                }
                 let (value, owner_anchor, array_range, dynamic_array) = match &*cell {
                     Cell::CellFormula { v, .. } => {
                         (excel_value(wb, v).map_err(fail)?, None, None, false)
@@ -401,6 +423,9 @@ impl CalcSession {
                     }
                     _ => continue,
                 };
+                if outside {
+                    continue;
+                }
                 if let Some(i) = cell.get_formula().filter(|_| !filtered.is_empty()) {
                     let node = &self.model.parsed_formulas[idx][i as usize].0;
                     if counts_filtered_rows(node, &self.model.workbook, &filtered) {
@@ -436,9 +461,27 @@ impl CalcSession {
                 cached.insert(key, entry);
             }
         }
+        if let Some(scope) = scope {
+            spills.retain(|k, _| scope.targets.contains(k));
+            for (&key, &range) in self
+                .spills
+                .iter()
+                .filter(|(k, _)| !scope.targets.contains(k))
+            {
+                spills.insert(key, range);
+            }
+            for (&key, entry) in &self.cached {
+                if !scope.targets.contains(&(key.0, entry.1.unwrap_or(key.1))) {
+                    cached.entry(key).or_insert_with(|| entry.clone());
+                }
+            }
+        }
         // Only visit materialized followers. An edit may have replaced one with an obstacle.
         for (&key @ (id, at), (_, owner)) in &self.cached {
             let Some(anchor) = owner else { continue };
+            if scope.is_some_and(|s| !s.targets.contains(&(id, *anchor))) {
+                continue;
+            }
             if spills.get(&(id, *anchor)).is_some_and(|r| contains(*r, at)) {
                 continue;
             }
@@ -454,6 +497,30 @@ impl CalcSession {
         self.spills = spills;
         self.cached = cached;
         Ok(diff)
+    }
+
+    fn scoped(
+        &mut self,
+        wb: &XlsxWorkbook,
+        written: &BTreeSet<Key>,
+        graph: &Graph,
+        targets: BTreeSet<Key>,
+    ) -> Result<CalcDiff, Keyed> {
+        self.evaluate();
+        let areas = targets.iter().map(|k| (k.0, CellRange::single(k.1)));
+        let read = graph.reads(areas.collect(), &targets).formulas;
+        // A formula evaluated before is already in Excel's form.
+        let fresh = |k: &&Key| {
+            let s = wb.info.sheets.iter().find(|s| s.sheet_id == k.0);
+            s.and_then(|s| wb.parsed[&s.part_path].cell(k.1))
+                .is_some_and(|c| c.v.is_none() && c.calc_formula().is_some())
+        };
+        let normalize = written
+            .intersection(&targets)
+            .filter(fresh)
+            .copied()
+            .collect();
+        self.diff(wb, &normalize, Some(&Scope { targets, read }))
     }
 
     pub fn formula_completion(
@@ -1144,6 +1211,18 @@ fn from_reader(wb: &XlsxWorkbook, w: &WorkingParts) -> Result<Model<'static>, Xl
                 }
             }
         }
+        // A blank merge blocks a spill too.
+        model.workbook.worksheets[index].merged_cells = (d.view.merges.iter())
+            .map(|&m| {
+                let ((row, column), (width, height)) = (position(m.start), dimensions(m));
+                MergedCell {
+                    row,
+                    column,
+                    width,
+                    height,
+                }
+            })
+            .collect();
     }
     Ok(model)
 }
@@ -1174,6 +1253,13 @@ pub(crate) fn evaluate_working(
         return Err(XlsxError::Date1904RecalcUnsupported.into());
     }
     let mut session = CalcSession::from_model(wb, from_reader(wb, w)?)?;
+    if policy == CalcPolicy::VisibilityOnly {
+        let graph = Graph::new(wb);
+        let mut targets = graph.visibility();
+        graph.spread(&mut targets, &[], &BTreeSet::new());
+        let diff = session.scoped(wb, &w.keys.written, &graph, targets)?;
+        return Ok((diff, Some(session)));
+    }
     let mut normalize = BTreeSet::new();
     if edits.iter().any(writes_formula) {
         for s in &wb.info.sheets {
@@ -1188,6 +1274,8 @@ pub(crate) fn evaluate_working(
                 if c.calc_formula().is_some()
                     && c.v.is_none()
                     && !existing.contains(&(c.coord, &c.formula))
+                    // Staging also empties results it did not write, whose formulas stay.
+                    && (old.is_none() || w.keys.written.contains(&(s.sheet_id, c.coord)))
                 {
                     normalize.insert((s.sheet_id, c.coord));
                 }
@@ -1195,8 +1283,22 @@ pub(crate) fn evaluate_working(
         }
     }
     session.evaluate();
-    let diff = session.diff(wb, &normalize)?;
+    let diff = session.diff(wb, &normalize, None)?;
     Ok((diff, Some(session)))
+}
+
+/// Evaluates the staged workbook and reports only `targets`.
+pub(crate) fn evaluate_scoped(
+    wb: &XlsxWorkbook,
+    w: &WorkingParts,
+    graph: &Graph,
+    targets: BTreeSet<Key>,
+) -> Result<CalcDiff, Keyed> {
+    if wb.info.date1904 {
+        return Err(XlsxError::Date1904RecalcUnsupported.into());
+    }
+    let mut session = CalcSession::from_model(wb, from_reader(wb, w)?)?;
+    session.scoped(wb, &w.keys.written, graph, targets)
 }
 
 fn writes_formula(edit: &XlsxEdit) -> bool {

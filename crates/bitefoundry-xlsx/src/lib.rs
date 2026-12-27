@@ -3,9 +3,11 @@
 
 pub mod charts;
 pub mod coords;
+mod deps;
 pub mod format;
 pub mod page_setup;
 pub mod patch;
+pub mod query;
 mod raw;
 pub mod reader;
 pub mod review;
@@ -13,6 +15,7 @@ pub mod rules;
 pub mod sort_filter;
 pub mod struct_edit;
 pub mod styles;
+pub mod tables;
 pub mod types;
 pub mod xml_util;
 
@@ -22,11 +25,15 @@ pub mod calc;
 #[cfg(feature = "tui")]
 pub mod tui;
 
+#[cfg(test)]
+mod tests;
+
 pub use bitefoundry_opc::{
     AddPart, AddedPart, RawAction, RawSet, RawXml, ValidationIssue, ValidationReport,
 };
 pub use format::format_excel_date;
 pub use patch::{AppliedBatch, BatchReplay};
+pub use query::{QueryMatch, QueryRequest, QueryResult};
 pub use raw::validate;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
