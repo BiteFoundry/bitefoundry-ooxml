@@ -219,6 +219,7 @@ impl CalcSession {
         opts: EditOptions,
     ) -> Result<CalcDiff, Keyed> {
         if let Some((lowered, origin)) = crate::patch::lower(edits) {
+            w.origin.clone_from(&origin);
             let result = self.evaluate_edits(w, wb, &lowered, opts);
             return crate::patch::restore_indices(w, result, &origin);
         }
@@ -1257,6 +1258,15 @@ pub(crate) fn evaluate_working(
         let graph = Graph::new(wb);
         let mut targets = graph.visibility();
         graph.spread(&mut targets, &[], &BTreeSet::new());
+        let missing = graph.missing_totals(edits);
+        if !missing.is_empty() {
+            // A total only Excel can compute stays without a result; the filter does not need it.
+            let all = targets.union(&missing).copied().collect();
+            if let Ok(diff) = session.scoped(wb, &w.keys.written, &graph, all) {
+                return Ok((diff, Some(session)));
+            }
+            session = CalcSession::from_model(wb, from_reader(wb, w)?)?;
+        }
         let diff = session.scoped(wb, &w.keys.written, &graph, targets)?;
         return Ok((diff, Some(session)));
     }

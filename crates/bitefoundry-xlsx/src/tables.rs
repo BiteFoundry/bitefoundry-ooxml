@@ -83,7 +83,8 @@ fn sheet(wb: &XlsxWorkbook, id: u32) -> Result<(&SheetInfo, &ParsedSheet)> {
     Ok((s, &wb.parsed[&s.part_path]))
 }
 
-/// Clears the filter of a table that is about to lose it, which shows its rows again.
+/// Clears the filter of a table that is about to lose it, which shows its rows again. A table
+/// that shrinks only shows the rows it leaves behind.
 pub(crate) fn release_filter(
     w: &mut WorkingParts,
     wb: &XlsxWorkbook,
@@ -99,6 +100,14 @@ pub(crate) fn release_filter(
             ..
         } if *has_header == Some(false) || *auto_filter == Some(false) => name,
         TableEdit::Delete { name } => name,
+        TableEdit::Resize { name, range } => {
+            let t = find(wb, name)?;
+            let reasons = sort_filter::snapshot(w, wb, t.sheet_id, reasons)?;
+            if !sort_filter::show_released(w, wb, t, *range, reasons, opts)? {
+                return Ok(None);
+            }
+            return reader::reload_working(wb, w, &w.dirty, w.sst_items_changed).map(Some);
+        }
         _ => return Ok(None),
     };
     let t = find(wb, name)?;
@@ -151,6 +160,28 @@ impl Column {
 
     fn function(&self) -> Option<&str> {
         xml::attr(&self.tag, "totalsRowFunction")
+    }
+
+    /// Whether `formula` is what the totals function of this column puts in its cell.
+    fn generates(&self, table: &str, formula: &str) -> bool {
+        let code = match self.function() {
+            Some("average") => 101,
+            Some("countNums") => 102,
+            Some("count") => 103,
+            Some("max") => 104,
+            Some("min") => 105,
+            Some("stdDev") => 107,
+            Some("sum") => 109,
+            Some("var") => 110,
+            Some("custom") => {
+                let text = self.totals.split_once('>').map_or("", |(_, s)| s);
+                let text = text.rsplit_once("</").map_or("", |(s, _)| s);
+                let text = quick_xml::escape::unescape(text).unwrap_or_default();
+                return !text.is_empty() && same(&text, formula);
+            }
+            _ => return false,
+        };
+        same(&totals_formula(table, &self.name, code), formula)
     }
 
     /// Stores what the totals cell shows: a function, a custom formula, or a label.
@@ -515,6 +546,16 @@ fn check_name(w: &WorkingParts, wb: &XlsxWorkbook, name: &str, own: Option<&Tabl
     if wb.defined_names.iter().any(|n| same(&n.name, name)) {
         return Err(error(format!("{name:?} is already a defined name")));
     }
+    check_unused(w, wb, name, own)
+}
+
+/// Refuses a name that a table other than `own` has.
+pub(crate) fn check_unused(
+    w: &WorkingParts,
+    wb: &XlsxWorkbook,
+    name: &str,
+    own: Option<&TableInfo>,
+) -> Result {
     for t in wb.parsed.values().flat_map(|d| &d.tables) {
         if own.is_some_and(|o| (o.sheet_id, &o.rel_id) == (t.sheet_id, &t.rel_id)) {
             continue;
@@ -580,12 +621,14 @@ fn pick(functions: &BTreeMap<String, TotalsFunction>, column: &str) -> Option<To
 type Convert<'a> = &'a dyn Fn(&Spec, Option<u32>) -> Result<Option<String>, ()>;
 
 /// Applies `convert` to every reference to `t` in cells, names, rules, charts and other tables.
-/// `skip` lists cells of the table's sheet that the edit rewrites anyway.
+/// `skip` lists cells of the table's sheet that the edit rewrites anyway. With `locks`, a
+/// formula that changes needs an unlocked cell; one that only follows a new name does not.
 fn rewrite_references(
     w: &mut WorkingParts,
     wb: &XlsxWorkbook,
     t: &TableInfo,
     skip: &BTreeSet<CellCoord>,
+    locks: Option<EditOptions>,
     convert: Convert,
 ) -> Result {
     let formula = |f: &str, s: &str, at: Option<(u32, CellCoord)>| -> Result<String, ()> {
@@ -635,6 +678,10 @@ fn rewrite_references(
             let new = formula(f, &s.name, Some((s.sheet_id, c.coord)))
                 .map_err(|()| refused(format!("{}!{}", s.name, c.coord)))?;
             if new != *f {
+                if let Some(opts) = locks {
+                    let cell = CellRange::single(c.coord);
+                    wb.check_target(s.sheet_id, cell, opts, ClearKind::Contents)?;
+                }
                 changed.insert(c.coord, new);
             }
         }
@@ -706,6 +753,7 @@ pub(crate) fn apply_table_edit(
     w: &mut WorkingParts,
     wb: &XlsxWorkbook,
     edit: &TableEdit,
+    opts: EditOptions,
 ) -> Result<(Vec<XlsxEdit>, ObjectChange)> {
     let (action, id, name, range, cells) = match edit {
         TableEdit::Add {
@@ -727,7 +775,7 @@ pub(crate) fn apply_table_edit(
         TableEdit::Delete { name } => {
             let t = find(wb, name)?;
             let sheet = format_sheet_prefix(&t.sheet);
-            rewrite_references(w, wb, t, &BTreeSet::new(), &|spec, row| {
+            rewrite_references(w, wb, t, &BTreeSet::new(), Some(opts), &|spec, row| {
                 let range = spec.range(t, row).ok_or(())?;
                 Ok(Some(format!("{sheet}{}", range_text(range))))
             })?;
@@ -883,7 +931,7 @@ fn update(
     // A reference to a row that goes away has no equivalent.
     let gone = |i: &String| !t.header && same(i, "Headers") || !t.totals && same(i, "Totals");
     if t.name != old.name || !renamed.is_empty() || !t.header || !t.totals {
-        rewrite_references(w, wb, old, &BTreeSet::new(), &|spec, _| {
+        rewrite_references(w, wb, old, &BTreeSet::new(), None, &|spec, _| {
             if spec.items.iter().any(gone) {
                 return Err(());
             }
@@ -1036,17 +1084,22 @@ fn resize(
         }
         for (c, col) in stored.iter().zip(old_cols) {
             let last = CellCoord { row: from, col };
-            if !kept(col) && c.function().is_some() {
+            if !kept(col) {
+                // Only the formula the table put there goes; other content is the user's.
+                let formula = cells.stored(last)?.0.formula;
+                if !formula.is_some_and(|f| c.generates(&old.name, &f)) {
+                    continue;
+                }
                 rewritten.insert(last);
                 cells.take(last)?;
-            } else if kept(col) && from != row {
+            } else if from != row {
                 if let Some(value) = cells.take(last)? {
                     cells.set(CellCoord { row, col }, value)?;
                 }
             }
         }
     }
-    rewrite_references(w, wb, old, &rewritten, &|spec, _| {
+    rewrite_references(w, wb, old, &rewritten, None, &|spec, _| {
         let gone = |s: &String| removed.contains(&s.to_lowercase());
         match &spec.columns {
             Some((a, b)) if gone(a) || gone(b) => Err(()),

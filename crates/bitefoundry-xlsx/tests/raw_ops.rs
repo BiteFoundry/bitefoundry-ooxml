@@ -852,3 +852,37 @@ fn the_outcome_lists_the_added_parts() {
     assert_eq!(run(&[&edits[..], &[unlink]].concat()), [b]);
     assert_eq!(run(&edits[1..2]), []);
 }
+
+#[test]
+fn an_added_part_keeps_its_index_after_a_range() {
+    let range = XlsxEdit::SetRange {
+        sheet_id: 1,
+        start: CellCoord::from_a1("A1").unwrap(),
+        rows: vec![vec![InputValue::Number(1.), InputValue::Number(2.)]],
+        parse_formulas: false,
+        style_patch: None,
+    };
+    let png = add(SHEET, "xl/media/i.png", "image/png", "image", b"\x89PNG<");
+    let picture = raw(
+        SHEET,
+        "/worksheet",
+        RawAction::Append,
+        Some(r#"<picture r:id=""/>"#),
+    );
+    let batch = |from| {
+        let id = take_id(SHEET, "//picture", from);
+        [range.clone(), png.clone(), picture.clone(), id]
+    };
+    let bytes = book("", "");
+    let out = open(apply(&bytes, &batch(1)).unwrap());
+    let found = out.raw_xml(SHEET, Some("//picture[@r:id='rId1']"), None, None);
+    assert_eq!(found.unwrap().matches, 1);
+    let view = open(bytes.clone()).staged_view(&batch(1), true, EditOptions::default());
+    assert!(view.is_ok());
+    // the index the range takes up once it is split into cells names nothing
+    refused(
+        &bytes,
+        &batch(2),
+        "edit 3 (0-based): attr_value_from_op 2 is not an earlier add_part",
+    );
+}

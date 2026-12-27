@@ -727,6 +727,11 @@ fn queries_find_rows_by_column_and_cells_by_property() {
         ("A5:B5".into(), 2, 1, Some(1), None)
     );
     assert_eq!(page(9, None, None, eng), (String::new(), 2, 9, None, None));
+    // an empty page has no next one, or a caller would ask for it forever
+    assert_eq!(
+        page(0, Some(0), None, eng),
+        (String::new(), 2, 0, Some(0), None)
+    );
     assert_eq!(page(0, None, Some(1), eng).0, "A2:B2 A4:B4 A5:B5 A6:B6");
 
     for q in [
@@ -785,4 +790,247 @@ fn requests_deserialize_with_their_defaults() {
         (request.sheet, request.limit, request.offset),
         (None, None, 0)
     );
+}
+
+fn resize(name: &str, r: &str) -> XlsxEdit {
+    XlsxEdit::Table(TableEdit::Resize {
+        name: name.into(),
+        range: area(r),
+    })
+}
+
+fn delete(name: &str) -> XlsxEdit {
+    XlsxEdit::Table(TableEdit::Delete { name: name.into() })
+}
+
+#[test]
+fn a_dropped_column_takes_only_its_own_total_with_it() {
+    let mut edit = add("Sales", "A1:B4");
+    if let TableEdit::Add {
+        totals_row,
+        totals_functions,
+        ..
+    } = &mut edit
+    {
+        (*totals_row, *totals_functions) = (true, sums(&["Rev"]));
+    }
+    let bytes = save(&sheet1(DATA, ""), &[XlsxEdit::Table(edit)], false);
+    let drop = resize("Sales", "A1:A4");
+    let text = |s: &str| set_on(1, "B4", EditValue::Text(s.into()));
+    for (own, left) in [
+        (None, ""),
+        (Some(num("B4", 42.)), "42"),
+        (Some(text("checked")), "checked"),
+        (
+            Some(fx("B4", "SUM(B2:B3)+32")),
+            if CALC { "42" } else { "" },
+        ),
+    ] {
+        // in one batch and in two
+        let edits: Vec<_> = own.clone().into_iter().chain([drop.clone()]).collect();
+        let before = save(&bytes, own.as_slice(), false);
+        for out in [
+            save(&bytes, &edits, false),
+            save(&before, std::slice::from_ref(&drop), false),
+        ] {
+            let wb = open(&out);
+            assert_eq!(table(&wb, "Sales").range, area("A1:A4"));
+            assert_eq!(shown(&wb, "B4"), left);
+            let kept = matches!(&own, Some(e) if *e == fx("B4", "SUM(B2:B3)+32"));
+            assert_eq!(!formula(&wb, "B4").is_empty(), kept);
+        }
+    }
+    // a formula of the user that needs the column stops the edit
+    let edits = [fx("B4", "SUM(Sales[Rev])*2"), drop];
+    assert!(message(&bytes, &edits).contains("Sheet1!B4"));
+}
+
+#[test]
+fn deleting_a_table_respects_the_locks_of_the_formulas_it_converts() {
+    let xml = r#"<table name="Sales" displayName="Sales" ref="A1:B4" totalsRowCount="1"><autoFilter ref="A1:B3"/><tableColumns count="2"><tableColumn id="1" name="Region"/><tableColumn id="2" name="Rev" totalsRowFunction="sum"/></tableColumns></table>"#;
+    const TOTAL: &str = "=SUBTOTAL(109,Sales[Rev])|10";
+    let lock = r#"<sheetProtection sheet="1"/>"#;
+    let book = |b4, [first, second]: [&str; 2], a1| {
+        let cells = [DATA, &[(b4, TOTAL)]].concat();
+        let sheet = Sheet {
+            cells: &cells,
+            tail: first,
+            tables: &[xml],
+            ..Sheet::default()
+        };
+        let other = Sheet {
+            cells: &[(a1, "=SUM(Sales[Rev])|10")],
+            tail: second,
+            ..Sheet::default()
+        };
+        book(&[sheet, other], "")
+    };
+    let edits = [delete("Sales")];
+    for (bytes, allowed) in [
+        (book("B4", [lock, ""], "A1"), false),
+        (book("B4", ["", lock], "A1"), false),
+        (book("B4@1", [lock, lock], "A1@1"), true),
+        (book("B4", ["", ""], "A1"), true),
+    ] {
+        if !allowed {
+            assert!(message(&bytes, &edits).contains("protected"));
+            let force = EditOptions {
+                force_unprotect: true,
+                ..EditOptions::default()
+            };
+            open(&bytes).apply_edits_bytes(&edits, force).unwrap();
+            continue;
+        }
+        let wb = open(&save(&bytes, &edits, false));
+        assert_eq!(formula(&wb, "B4"), "SUBTOTAL(109,Sheet1!B2:B3)");
+        assert_eq!(formula(&wb, "Sheet2!A1"), "SUM(Sheet1!B2:B3)");
+    }
+}
+
+#[test]
+fn a_table_part_is_found_by_the_namespace_of_its_id() {
+    let xml = |name: &str, r: &str| {
+        format!(
+            r#"<table name="{name}" displayName="{name}" ref="{r}"><tableColumns count="1"><tableColumn id="1" name="Region"/></tableColumns></table>"#
+        )
+    };
+    let (one, two) = (xml("One", "A1:A3"), xml("Two", "D1:D3"));
+    let cells = [DATA, &[("D1", "'Region"), ("D2", "1")]].concat();
+    let first = Sheet {
+        cells: &cells,
+        tables: &[&one, &two],
+        ..Sheet::default()
+    };
+    let source = OpcPackage::from_bytes(book(&[first], ""), OpcConfig::default()).unwrap();
+    let sheet = "xl/worksheets/sheet1.xml";
+    let xml = source.read_part_xml_utf8(sheet).unwrap();
+    let mut patch = bitefoundry_opc::PackagePatch::default();
+    patch.replace(
+        sheet,
+        xml.replace("xmlns:r=", "xmlns:rel=")
+            .replace("r:id=", "rel:id="),
+    );
+    let bytes = source.save_patched_to_bytes(&patch).unwrap();
+    assert_valid(&bytes);
+    let out = save(&bytes, &[delete("One")], true);
+    let left = part(&out, sheet);
+    assert!(left.contains(r#"<tableParts count="1"><tablePart rel:id="rId2"/></tableParts>"#));
+    let out = save(&out, &[delete("Two")], true);
+    assert!(!part(&out, sheet).contains("tablePart"));
+    // and a new one can follow
+    let wb = open(&save(&out, &[XlsxEdit::Table(add("Three", "A1:B3"))], true));
+    assert_eq!(table(&wb, "Three").range, area("A1:B3"));
+}
+
+#[test]
+fn a_defined_name_cannot_take_the_name_of_a_table() {
+    let name = |name: &str, local_sheet_id| {
+        XlsxEdit::Name(NameEdit::Set {
+            name: name.into(),
+            local_sheet_id,
+            formula: "Sheet1!$A$1".into(),
+            hidden: false,
+        })
+    };
+    let bytes = sheet1(DATA, "");
+    let sales = XlsxEdit::Table(add("Sales", "A1:B3"));
+    let mut rename = update("Sales");
+    if let TableEdit::Update { new_name, .. } = &mut rename {
+        *new_name = Some("Income".into());
+    }
+    let rename = XlsxEdit::Table(rename);
+    for local in [None, Some(1)] {
+        let taken = name("sALES", local);
+        for (edits, at) in [
+            (vec![sales.clone(), taken.clone()], 1),
+            (vec![taken.clone(), sales.clone()], 1),
+            (
+                vec![sales.clone(), rename.clone(), name("income", local)],
+                2,
+            ),
+        ] {
+            for defer in modes() {
+                assert_eq!(refused(&bytes, &edits, defer).0, at, "{edits:?}");
+            }
+        }
+        let stored = save(&bytes, std::slice::from_ref(&sales), true);
+        assert!(message(&stored, std::slice::from_ref(&taken)).contains("already exists"));
+        // a name that a rename or a deletion gives back is free again
+        for edits in [
+            [sales.clone(), rename.clone(), taken.clone()],
+            [sales.clone(), delete("Sales"), taken],
+        ] {
+            let wb = open(&save(&bytes, &edits, true));
+            assert_eq!(wb.view_meta().defined_names[0].name, "sALES");
+        }
+    }
+}
+
+#[test]
+fn shrinking_a_filtered_table_shows_the_rows_it_leaves() {
+    let xml = |name: &str, r: &str, rule: &str| {
+        format!(
+            r#"<table name="{name}" displayName="{name}" ref="{r}" totalsRowShown="0"><autoFilter ref="{r}">{rule}</autoFilter><tableColumns count="1"><tableColumn id="1" name="Region"/></tableColumns></table>"#
+        )
+    };
+    let rule = r#"<filterColumn colId="0"><filters><filter val="KR"/></filters></filterColumn>"#;
+    let cells = [
+        ("A1", "'Region"),
+        ("A2", "'KR"),
+        ("A3", "'US"),
+        ("A4", "'US"),
+        ("A5", "'KR"),
+        ("D1", "'Region"),
+        ("D2", "'KR"),
+        ("D3", "'KR"),
+        ("D4", "'US"),
+        ("D5", "'KR"),
+    ];
+    let book = |hidden, other: &str, tail| {
+        let (one, two) = (xml("One", "A1:A5", rule), xml("Two", "D1:D5", other));
+        let sheet = Sheet {
+            cells: &cells,
+            hidden,
+            tail,
+            tables: &[&one, &two],
+            ..Sheet::default()
+        };
+        super::book(&[sheet], "")
+    };
+    // row 5 is hidden by hand, and the filter of the other table hides row 4 as well
+    for (hidden_rows, other, r, left) in [
+        (&[3, 4][..], "", "A1:A2", &[][..]),
+        (&[3, 4], "", "A1:A3", &[3]),
+        (&[3, 4], "", "A1:A9", &[3, 4]),
+        (&[3, 4, 5], "", "A1:A2", &[5]),
+        (&[3, 4], rule, "A1:A2", &[4]),
+    ] {
+        let bytes = book(hidden_rows, other, "");
+        for defer in modes() {
+            let wb = open(&save(&bytes, &[resize("One", r)], defer));
+            assert_eq!(hidden(&wb, 1), left, "{r}");
+        }
+    }
+    // the reasons hold through a batch and through edits in memory
+    let bytes = book(&[5], "", "");
+    let edits = [
+        filter_by(1, table_owner("rId1"), 0, "KR"),
+        resize("One", "A1:A3"),
+        filter_by(1, table_owner("rId1"), 0, "US"),
+    ];
+    assert_eq!(hidden(&open(&save(&bytes, &edits, true)), 1), [2, 5]);
+    let mut wb = open(&bytes);
+    for (edit, rows) in edits.into_iter().zip([&[3, 4, 5][..], &[3, 5], &[2, 5]]) {
+        wb.apply_in_memory(&[edit], &CalcDiff::default(), EditOptions::default())
+            .unwrap();
+        assert_eq!(hidden(&wb, 1), rows);
+    }
+    // showing rows needs the filter permission, as deleting the table does
+    let lock = r#"<sheetProtection sheet="1"/>"#;
+    let bytes = book(&[3, 4], "", lock);
+    assert!(message(&bytes, &[resize("One", "A1:A2")]).contains("protected"));
+    assert!(message(&bytes, &[delete("One")]).contains("protected"));
+    let lock = r#"<sheetProtection sheet="1" autoFilter="0"/>"#;
+    let bytes = book(&[3, 4], "", lock);
+    assert!(hidden(&open(&save(&bytes, &[resize("One", "A1:A2")], true)), 1).is_empty());
 }

@@ -1,4 +1,5 @@
 //! Batch editing of existing SpreadsheetML parts using original byte offsets.
+use crate::coords::{scan, Token};
 use crate::reader::{self, ParsedSheet, RawCell, MAIN, REL, STRICT, STRICT_REL, XDA};
 use crate::sort_filter::HiddenRowReasons;
 use crate::types::*;
@@ -468,9 +469,47 @@ pub(crate) enum CalcPolicy {
     Full,
 }
 
+/// Whether `f` calls a function whose result depends on which rows are hidden.
 pub(crate) fn visibility_formula(f: &str) -> bool {
     let f = f.to_ascii_uppercase();
-    f.contains("SUBTOTAL") || f.contains("AGGREGATE")
+    let mut found = false;
+    if f.contains("SUBTOTAL") || f.contains("AGGREGATE") {
+        scan(&f, "", |token| {
+            if let Token::Call(name) = token {
+                let name = name.trim_start_matches("_XLFN.");
+                found |= matches!(name, "SUBTOTAL" | "AGGREGATE");
+            }
+            None
+        });
+    }
+    found
+}
+
+/// Whether `e` leaves every value and formula, and its address, as it is.
+fn keeps_values(e: &XlsxEdit, wb: &XlsxWorkbook) -> bool {
+    use XlsxEdit::*;
+    match e {
+        Format { .. }
+        | Clear {
+            kind: ClearKind::Formats,
+            ..
+        }
+        | ConditionalFormat(_)
+        | Validation(_)
+        | Comment(_)
+        | Hyperlink(_)
+        | Chart(_)
+        | Sparkline(_)
+        | PageSetup(_)
+        | Protection(_)
+        | Freeze(_)
+        | AddPart(_)
+        | Sheet(SheetEdit::SetTabColor { .. } | SheetEdit::SetVisibility { .. })
+        | Rows(AxisEdit::Resize { .. } | AxisEdit::SetOutline { .. })
+        | Columns(AxisEdit::Resize { .. } | AxisEdit::SetOutline { .. }) => true,
+        RawSet(op) => !crate::raw::affects_values(wb, &op.part_path),
+        _ => false,
+    }
 }
 
 pub(crate) fn batch_calc_policy(edits: &[XlsxEdit], wb: &XlsxWorkbook) -> CalcPolicy {
@@ -478,30 +517,12 @@ pub(crate) fn batch_calc_policy(edits: &[XlsxEdit], wb: &XlsxWorkbook) -> CalcPo
     let mut visibility = false;
     for e in edits {
         match e {
-            Format { .. }
-            | Clear {
-                kind: ClearKind::Formats,
-                ..
-            }
-            | ConditionalFormat(_)
-            | Validation(_)
-            | Comment(_)
-            | Hyperlink(_)
-            | Chart(_)
-            | Sparkline(_)
-            | PageSetup(_)
-            | Protection(_)
-            | Freeze(_)
-            | AddPart(_)
-            | Sheet(SheetEdit::SetTabColor { .. } | SheetEdit::SetVisibility { .. })
-            | Rows(AxisEdit::Resize { .. } | AxisEdit::SetOutline { .. })
-            | Columns(AxisEdit::Resize { .. } | AxisEdit::SetOutline { .. }) => {}
             Filter(_)
             | Rows(AxisEdit::SetHidden { .. } | AxisEdit::SetCollapsed { .. })
             | Columns(AxisEdit::SetHidden { .. } | AxisEdit::SetCollapsed { .. }) => {
                 visibility = true
             }
-            RawSet(op) if !crate::raw::affects_values(wb, &op.part_path) => {}
+            _ if keeps_values(e, wb) => {}
             _ => return CalcPolicy::Full,
         }
     }
@@ -892,6 +913,7 @@ impl XlsxWorkbook {
         w.keys.defer = defer;
         let (lowered, origin) =
             lower(edits).unwrap_or_else(|| (edits.to_vec(), (1..=edits.len()).collect()));
+        w.origin.clone_from(&origin);
         if !lowered.is_empty() {
             self.check_signature(opts)?;
             let staged = self.stage(&mut w, &lowered, opts, true);
@@ -918,6 +940,7 @@ impl XlsxWorkbook {
     ) -> Result<Executed<'d>, Keyed> {
         if let Some((lowered, origin)) = lower(edits) {
             let supplied = supplied.filter(|d| !inverse || **d != CalcDiff::default());
+            w.origin.clone_from(&origin);
             let result = self.execute_in(w, &lowered, supplied, defer, clear_defer, opts, inverse);
             let mut executed = restore_indices(w, result, &origin)?;
             for alert in &mut executed.1.outcome.validation_alerts {
@@ -929,9 +952,10 @@ impl XlsxWorkbook {
             self.check_signature(opts)?;
         }
         let sequential = self.sequential(w, edits, opts)?;
+        // An empty diff stands for no diff, unless a session evaluated these cells before.
+        let evaluated = !inverse || !sequential && cfg!(feature = "calc");
+        let supplied = supplied.filter(|d| evaluated || **d != CalcDiff::default());
         let deferred = supplied.map_or(defer || cfg!(not(feature = "calc")), |d| d.deferred);
-        #[cfg(not(feature = "calc"))]
-        let supplied = supplied.filter(|d| !inverse || **d != CalcDiff::default());
         let mut targets;
         let mut axis_cleared = false;
         let mut staged_live = None;
@@ -941,9 +965,10 @@ impl XlsxWorkbook {
             targets = changes;
             let live = &*staged_live.insert(live);
             let policy = batch_calc_policy(edits, live);
-            let (diff, trusted) = match supplied.filter(|d| !inverse || **d != CalcDiff::default())
-            {
-                Some(d) if cells_only(edits) => {
+            let in_place =
+                |e: &XlsxEdit| cells_only(std::slice::from_ref(e)) || keeps_values(e, live);
+            let (diff, trusted) = match supplied {
+                Some(d) if edits.iter().all(in_place) => {
                     // The caller evaluated against `self`, before staging split any spill.
                     let verified = self.verified_spills(self, live, w, edits, d, opts, true)?;
                     let mut trusted = verified.unwrap_or_default();
@@ -993,6 +1018,13 @@ impl XlsxWorkbook {
             for u in diff.updates.iter().filter(|u| u.value.is_some()) {
                 stale.remove(&(u.sheet_id, u.coord));
             }
+            // What an edit wrote over a stale result is current, unless it is a new formula.
+            stale.retain(|k| {
+                let missing = |s: &SheetInfo| {
+                    (live.parsed[&s.part_path].cell(k.1)).is_some_and(deps::uncached)
+                };
+                !targets.inputs.contains_key(k) || live.sheet(k.0).is_ok_and(missing)
+            });
             if !stale.is_empty() {
                 self.request_recalc(w)?;
                 batch.outcome.deferred_recalc = true;
@@ -1210,9 +1242,9 @@ impl XlsxWorkbook {
                 .entry(u.sheet_id)
                 .or_insert_with(|| self.array_ranges(u.sheet_id));
             match u.owner_anchor.filter(|a| *a != u.coord) {
-                Some(_) => !stored
-                    .iter()
-                    .any(|(a, r, _)| *a != u.coord && contains(*r, u.coord)),
+                Some(owner) => {
+                    !(stored.iter()).any(|(a, r, _)| *a == owner && contains(*r, u.coord))
+                }
                 None => u.array_range.is_some_and(|r| {
                     !stored.iter().any(|(a, e, _)| {
                         *a == u.coord && contains(*e, r.start) && contains(*e, r.end)
@@ -1250,6 +1282,8 @@ impl XlsxWorkbook {
         }
         let mut i = 0;
         while i < edits.len() {
+            // Raw edits name an added part by the caller's index of its edit.
+            let op_index = w.origin.get(i).map_or(i, |o| o - 1);
             let live = current.as_ref().unwrap_or(self);
             let e = &edits[i];
             // Independent cell edits share one plan and one reload.
@@ -1376,7 +1410,7 @@ impl XlsxWorkbook {
                     Table(t) => {
                         let staged = tables::release_filter(w, live, t, &mut reasons, opts)?;
                         let live = staged.as_ref().unwrap_or(live);
-                        let (cells, change) = tables::apply_table_edit(w, live, t)?;
+                        let (cells, change) = tables::apply_table_edit(w, live, t, opts)?;
                         outcome.objects.push(change);
                         let live = reader::reload_working(live, w, &w.dirty, w.sst_items_changed)?;
                         let plan = live.plan(&cells, opts, false, false)?;
@@ -1393,11 +1427,14 @@ impl XlsxWorkbook {
                         outcome.edited.extend(out.edited);
                     }
                     RawSet(op) => {
-                        crate::raw::raw_set(w, live, i, op, opts)?;
+                        crate::raw::raw_set(w, live, op_index, op, opts)?;
                         reasons.clear();
                     }
-                    AddPart(op) => crate::raw::add_part(w, live, i, op, opts)?,
+                    AddPart(op) => crate::raw::add_part(w, live, op_index, op, opts)?,
                     _ => {
+                        if let Name(NameEdit::Set { name, .. }) = e {
+                            tables::check_unused(w, live, name, None)?;
+                        }
                         w.apply(e, i + 1, opts)?;
                         if matches!(e, Rows(_) | Sheet(SheetEdit::Delete { .. })) {
                             reasons.clear();
@@ -1725,7 +1762,7 @@ impl XlsxWorkbook {
             .ok_or_else(|| XlsxError::SheetNotFound(id.to_string()))
     }
 
-    fn check_target(
+    pub(crate) fn check_target(
         &self,
         id: u32,
         range: CellRange,
@@ -1966,10 +2003,11 @@ impl XlsxWorkbook {
             }
             if let Some(stored) = arrays.get(&id) {
                 let formula = data.cell(at).is_some_and(|c| c.formula.is_some());
-                let member = stored.iter().any(|(a, r, _)| *a != at && contains(*r, at));
+                let member = (stored.iter())
+                    .any(|(a, r, _)| *a != at && contains(*r, at) && owner.is_none_or(|o| o == *a));
                 let allowed = match owner {
                     // A follower write drops the formula, so it may only claim a stored
-                    // member or a verified spill.
+                    // member of the same array or a verified spill.
                     Some(a) => {
                         !formula
                             && (member

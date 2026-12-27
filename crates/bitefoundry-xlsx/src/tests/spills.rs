@@ -488,3 +488,116 @@ fn an_array_spills_once_its_way_is_clear() {
         }
     }
 }
+
+#[test]
+fn an_overwrite_in_memory_ends_the_spill_like_a_saved_one() {
+    let bytes = spilled(false, false);
+    let opts = EditOptions::default();
+    let edits = [num("E2", 99.)];
+    let mut wb = open(&bytes);
+    let batch = (wb.apply_in_memory(&edits, &CalcDiff::default(), opts)).unwrap();
+    assert_eq!(all_shown(&wb, "B2 E2 A3 E3"), " 99  ");
+    assert_eq!(
+        (arrays(&wb), wb.full_calc_on_load()),
+        (vec!["A2".into()], true)
+    );
+    let out = wb.to_zip_bytes().unwrap();
+    assert_valid(&out);
+    let sheet = "xl/worksheets/sheet1.xml";
+    let saved = save(&bytes, &edits, true);
+    if !CALC {
+        assert_eq!(part(&out, sheet), part(&saved, sheet));
+    }
+    #[cfg(feature = "calc")]
+    for bytes in [&out, &saved] {
+        let mut wb = open(bytes);
+        let diff = (calc::CalcSession::open(&wb).unwrap())
+            .recalculate_all(&wb)
+            .unwrap();
+        wb.apply_in_memory_recalc(&diff, opts).unwrap();
+        assert_eq!(all_shown(&wb, "A2 E2"), "#SPILL! 99");
+    }
+    let BatchReplay::PartDelta { before, .. } = batch.replay else {
+        panic!("asking for a recalculation changes the workbook part")
+    };
+    wb.apply_part_delta(&before, false).unwrap();
+    assert_eq!(
+        part(&wb.to_zip_bytes().unwrap(), sheet),
+        part(&bytes, sheet)
+    );
+}
+
+#[test]
+fn a_formatted_range_keeps_the_followers_a_diff_leaves_out() {
+    let patch = StylePatch {
+        bold: PatchField::Set(true),
+        ..StylePatch::default()
+    };
+    let mut styled = range("E2", "99|88|2", false);
+    if let XlsxEdit::SetRange { style_patch, .. } = &mut styled {
+        *style_patch = Some(patch.clone());
+    }
+    let format = XlsxEdit::Format {
+        sheet_id: 1,
+        range: area("E2:G2"),
+        patch,
+    };
+    let color = XlsxEdit::Sheet(SheetEdit::SetTabColor {
+        sheet_id: 1,
+        color: None,
+    });
+    let batches = [
+        vec![styled.clone()],
+        vec![styled, color],
+        vec![format.clone(), range("E2", "99|88|2", false)],
+        vec![num("E2", 99.), num("F2", 88.), num("G2", 2.), format],
+    ];
+    let diff = outside_diff(Some("A2:B3"), "A3=13 B3=14", "C2 D2 C3 D3 E3");
+    let opts = EditOptions::default();
+    for protected in [false, true] {
+        let bytes = spilled(protected, false);
+        for edits in &batches {
+            let mut live = open(&bytes);
+            live.apply_in_memory(edits, &diff, opts).unwrap();
+            let out = open(&bytes).apply_edits_with_diff(edits, &diff, opts);
+            for out in [live.to_zip_bytes().unwrap(), out.unwrap().0] {
+                assert_valid(&out);
+                let wb = open(&out);
+                assert_eq!(arrays(&wb), ["A2:B3"], "{protected} {edits:?}");
+                assert_eq!(
+                    all_shown(&wb, "A2 B2 C2 E2 F2 G2 A3 B3 C3 E3"),
+                    "11 12  99 88 2 13 14  ",
+                    "{protected} {edits:?}"
+                );
+                let style = wb.get_cell("Sheet1", at("E2")).unwrap().style_index;
+                assert!(wb.style_at(style).font.bold);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_follower_of_another_array_does_not_open_a_lock() {
+    let bytes = spilled(true, false);
+    let opts = EditOptions::default();
+    let staged = [num("J5", 4.), clear("H5", ClearKind::All)];
+    for edits in [&staged[..1], &staged[..]] {
+        for (owner, allowed) in [("A2", true), ("A1", false), ("H5", false)] {
+            let mut diff = outside_diff(None, "K5=8 B2=77", "");
+            let b2 = diff.updates.last_mut().unwrap();
+            (b2.owner_anchor, b2.dynamic_array) = (Some(at(owner)), true);
+            let mut live = open(&bytes);
+            for result in [
+                live.apply_in_memory(edits, &diff, opts).map(drop),
+                (open(&bytes).apply_edits_with_diff(edits, &diff, opts)).map(drop),
+            ] {
+                match result {
+                    Ok(()) => assert!(allowed, "{owner} {edits:?}"),
+                    Err(e) => {
+                        assert!(!allowed && e.to_string().contains("protected"), "{e}")
+                    }
+                }
+            }
+        }
+    }
+}
