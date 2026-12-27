@@ -13,8 +13,9 @@ use crate::types::{
 };
 use crate::DocxDocument;
 use bitefoundry_opc::{parse_relationships, rels_path_for, resolve_rel_target, OpcPackage};
+use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesRef, BytesStart, Event};
-use quick_xml::name::{Namespace, ResolveResult};
+use quick_xml::name::{Namespace, NamespaceResolver, ResolveResult};
 use quick_xml::reader::NsReader;
 use quick_xml::XmlVersion;
 use std::collections::{HashMap, HashSet};
@@ -428,6 +429,14 @@ pub(crate) fn attr(e: &BytesStart, local: &str) -> Option<String> {
     )
 }
 
+/// The `id` of `e` that `names` puts in the WordprocessingML namespace.
+pub(crate) fn wml_id<'a>(names: &NamespaceResolver, e: &'a BytesStart) -> Option<Attribute<'a>> {
+    e.attributes().flatten().find(|a| {
+        let (ns, name) = names.resolve_attribute(a.key);
+        ns == ResolveResult::Bound(Namespace(WML_NS)) && name.as_ref() == "id"
+    })
+}
+
 /// The character an `&...;` reference stands for (OOXML forbids DTDs, so only the predefined ones).
 pub(crate) fn decode_ref(r: &BytesRef, part: &str) -> Result<char, DocxError> {
     let named = match &**r {
@@ -676,15 +685,23 @@ fn is_cjk(c: char) -> bool {
 }
 
 impl RunProps {
-    /// Reads an `<w:rPr>` without `<w:rPrChange>`.
-    pub(crate) fn read(rpr: &str) -> Result<RunProps, DocxError> {
-        let (mut reader, mut props) = (xml_reader(rpr), RunProps::default());
+    /// Reads the direct children of an `<w:rPr>` but those named in `foreign`, which are of
+    /// another namespace.
+    pub(crate) fn read(rpr: &str, foreign: &[String]) -> Result<RunProps, DocxError> {
+        let (mut reader, mut props, mut depth) = (xml_reader(rpr), RunProps::default(), 0usize);
         loop {
-            match next(&mut reader, "")?.1 {
-                Event::Start(e) | Event::Empty(e) => props.apply(e.local_name().as_ref(), &e),
+            let event = next(&mut reader, "")?.1;
+            depth -= usize::from(matches!(event, Event::End(_)));
+            match &event {
+                Event::Start(e) | Event::Empty(e)
+                    if depth == 1 && !foreign.iter().any(|name| name == e.name().as_ref()) =>
+                {
+                    props.apply(e.local_name().as_ref(), e)
+                }
                 Event::Eof => return Ok(props),
                 _ => {}
             }
+            depth += usize::from(matches!(event, Event::Start(_)));
         }
     }
 

@@ -291,20 +291,21 @@ impl Batch<'_> {
                 continue;
             };
             let raw_rpr = &xml[run.rpr.clone()];
-            let (live, record) = split_change(raw_rpr);
+            let (live, record) = split_change(xml, run.rpr.clone());
             let styled = |style| {
                 let old = Some(live.as_str()).filter(|l| !l.is_empty());
                 crate::styles_edit::patch_rpr(old, &emit.batch.part, style)
             };
             let styled = change.style.map(styled).transpose()?;
-            let look = styled.as_deref().map(RunProps::read).transpose()?;
+            let read = |rpr| RunProps::read(rpr, &run.foreign);
+            let look = styled.as_deref().map(read).transpose()?;
             let same = |new| (emit.batch.styles).same_look(&run.props, &new, base.as_ref());
             if tracked && look.is_some_and(same) {
                 // a format that the run already shows is no revision
                 emit.raw(link, wrap, &xml[unit.raw.clone()])?;
                 continue;
             }
-            let (open, joined) = emit.run_tags(run, wrap);
+            let (open, joined) = emit.run_tags(run, wrap)?;
             for piece in &run.pieces {
                 let (k, raw) = match piece {
                     Piece::Raw(raw) => (None, raw),
@@ -323,15 +324,15 @@ impl Batch<'_> {
                     (Some(_), Some(rpr)) => {
                         // with tracking off, text of a pending insertion records no new change
                         let quiet = !tracked || (wrap.is_some() && !emit.batch.track_all);
-                        let prev = match record {
-                            "" if quiet || live == *rpr => None,
-                            "" => Some(PrevRpr::Fresh(live.clone())),
+                        let prev = match record.clone() {
+                            None if quiet || live == *rpr => None,
+                            None => Some(PrevRpr::Fresh(live.clone())),
                             // one run holds one record: ours, from the look recorded first
-                            record if emit.batch.track_all && live != *rpr => {
-                                let old = crate::revisions::recorded_rpr(record, "")?;
+                            Some(record) if emit.batch.track_all && live != *rpr => {
+                                let old = crate::revisions::recorded_rpr(xml, record, "")?;
                                 Some(PrevRpr::Fresh(old))
                             }
-                            record => Some(PrevRpr::Record(record.to_string())),
+                            Some(record) => Some(PrevRpr::Record(record)),
                         };
                         (Mode::Text, rpr.clone(), prev)
                     }

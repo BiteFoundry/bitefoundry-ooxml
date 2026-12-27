@@ -9,9 +9,10 @@
 
 use crate::comments::name_end;
 use crate::fill::{illegal_xml_char, track_fld};
+use crate::notes::Decls;
 use crate::reader::{
-    attr, decode_ref, hex_color, is_opaque, next, xml_err, xml_reader, Mark, Ns, RunProps, Styles,
-    Tracker, HIGHLIGHTS, MC_NS, WML_NS,
+    attr, decode_ref, hex_color, is_opaque, next, wml_id, xml_err, xml_reader, Mark, Ns, RunProps,
+    Styles, Tracker, HIGHLIGHTS, MC_NS,
 };
 use crate::types::{
     DocEdit, DocTarget, DocxError, EditOptions, EditOutcome, HeaderFooterAction, ListSpec,
@@ -25,7 +26,10 @@ use bitefoundry_opc::{
     strip_utf8_bom, xml_escape_text, ContentTypeUpdate, OpcPackage, PackagePatch, Relationship,
 };
 use quick_xml::escape::escape;
+use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
+use quick_xml::name::{Namespace, NamespaceResolver, QName, ResolveResult};
+use quick_xml::XmlVersion;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
@@ -803,17 +807,23 @@ pub(crate) fn max_ids(xml: &str, part: &str) -> Result<(u64, u64), DocxError> {
         "bookmarkStart",
         "bookmarkEnd",
     ];
-    let id = |e: &BytesStart| attr(e, "id").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let value = |a: Attribute| {
+        a.normalized_value(XmlVersion::Implicit1_0)
+            .ok()?
+            .parse()
+            .ok()
+    };
+    let id = |a: Option<Attribute>| a.and_then(value).unwrap_or(0);
     let (mut reader, mut max) = (xml_reader(xml), (0, 0));
     loop {
         match next(&mut reader, part)? {
             (Ns::W, Event::Start(e) | Event::Empty(e))
                 if OWNERS.contains(&e.local_name().as_ref()) =>
             {
-                max.0 = max.0.max(id(&e));
+                max.0 = max.0.max(id(wml_id(reader.resolver(), &e)));
             }
             (_, Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == "docPr" => {
-                max.1 = max.1.max(id(&e));
+                max.1 = max.1.max(id(e.try_get_attribute("id").ok().flatten()));
             }
             (_, Event::Eof) => return Ok(max),
             _ => {}
@@ -964,6 +974,10 @@ struct Run {
     open: Range<usize>,
     rpr: Range<usize>,
     props: RunProps,
+    /// qualified names of the children of its `<w:rPr>` that are of another namespace
+    foreign: Vec<String>,
+    /// qualified name of the `w:id` of its `<w:rPrChange>`
+    id: Option<String>,
     pieces: Vec<Piece>,
 }
 
@@ -1111,8 +1125,7 @@ pub(crate) const RPR_ORDER: &[&str] = &[
 impl Para {
     fn start(
         &mut self,
-        ns: Ns,
-        e: &BytesStart,
+        (ns, e, names): (Ns, &BytesStart, &NamespaceResolver),
         empty: bool,
         depth: usize,
         span: Range<usize>,
@@ -1178,6 +1191,10 @@ impl Para {
                         self.child = 2;
                     }
                     (1, _) => self.child = if keep { 3 } else { 0 },
+                    (2, "") if parent == "rPr" => run.foreign.push(e.name().as_ref().to_string()),
+                    (2, "rPrChange") if parent == "rPr" => {
+                        run.id = wml_id(names, e).map(|a| a.key.as_ref().to_string());
+                    }
                     (2, _) if parent == "rPr" => run.props.apply(local, e),
                     _ => {}
                 }
@@ -1518,7 +1535,8 @@ fn scan_picked(
                         fld: (fld, fld),
                     });
                 } else if let Some(p) = para.as_mut() {
-                    p.start(ns, e, empty, tracker.depth, span.clone(), fld);
+                    let tag = (ns, e, reader.resolver());
+                    p.start(tag, empty, tracker.depth, span.clone(), fld);
                 }
                 empty
             }
@@ -1853,41 +1871,68 @@ fn whole_run(open: &str, inner: &str) -> String {
 }
 
 /// The namespace declarations of the start tag `tag` begins with, the name and the value of its
-/// `mc:Ignorable` and its length.
-fn scope(tag: &str) -> (crate::notes::Decls, Option<(String, String)>, usize) {
+/// `Ignorable` attributes of any namespace, and its length.
+fn scope(tag: &str) -> (Decls, Decls, usize) {
     let mut reader = xml_reader(tag);
     let Ok((_, Event::Start(e) | Event::Empty(e))) = next(&mut reader, "") else {
         return Default::default();
     };
-    let declared = crate::notes::declarations(&e);
-    let listed = e.attributes().flatten().find(|a| {
-        let key = a.key.as_ref().strip_suffix(":Ignorable");
-        // never the attribute of another namespace the tag declares
-        let mc = |key| (declared.iter()).all(|d| d.0 != key || d.1 == MC_NS);
-        key.is_some_and(|p| mc(format!("xmlns:{p}")))
-    });
+    let listed = e.attributes().flatten();
+    let listed = listed.filter(|a| a.key.as_ref().ends_with(":Ignorable"));
     let listed = listed.map(|a| (a.key.as_ref().to_string(), a.value.to_string()));
-    (declared, listed, reader.buffer_position() as usize)
+    let end = reader.buffer_position() as usize;
+    (crate::notes::declarations(&e), listed.collect(), end)
+}
+
+/// Whether `name`, a qualified attribute name, is in the namespace `uri` on a tag that has the
+/// declarations `decls`, the nearest first, around it and then what is in scope at `at` in `xml`.
+fn in_ns(name: &str, uri: &str, decls: &[&Decls], xml: &str, at: usize) -> bool {
+    let key = name.split(':').next().map(|p| format!("xmlns:{p}"));
+    let mut decls = decls.iter().copied().flatten();
+    if let Some(d) = decls.find(|d| Some(&d.0) == key.as_ref()) {
+        return d.1 == uri;
+    }
+    let mut reader = xml_reader(&xml[..at]);
+    while next(&mut reader, "").is_ok_and(|n| n.1 != Event::Eof) {}
+    reader.resolver().resolve_attribute(QName(name)).0 == ResolveResult::Bound(Namespace(uri))
 }
 
 /// The splice that gives the start tag `tag` begins with the namespace declarations and the
-/// `mc:Ignorable` prefixes of the start tag `from` that it lacks.
-pub(crate) fn missing_ns(tag: &str, from: &str) -> Option<(Range<usize>, String)> {
+/// `mc:Ignorable` prefixes that it lacks of the start tag at `from` in `xml`, the one around it.
+pub(crate) fn missing_ns(
+    tag: &str,
+    xml: &str,
+    from: Range<usize>,
+) -> Option<(Range<usize>, String)> {
+    let (outer, from) = (from.start, &xml[from]);
     if tag.is_empty() || !(from.contains("xmlns") || from.contains(":Ignorable")) {
         return None;
     }
     let ((own, listed, end), (mut all, ignorable, _)) = (scope(tag), scope(from));
-    let (name, more) = ignorable.unwrap_or_default();
+    let mc = |name: &str, decls: &[&Decls]| in_ns(name, MC_NS, decls, xml, outer);
+    let ignorable = ignorable.into_iter().find(|l| mc(&l.0, &[&all]));
+    let (mut name, more) = ignorable.unwrap_or_default();
+    let own_mc = |l: &(String, String)| !more.is_empty() && mc(&l.0, &[&own, &all]);
+    let listed = listed.into_iter().find(own_mc);
     let mut more: Vec<&str> = more.split_whitespace().collect();
     // but no prefix `tag` has already or binds to another namespace
     let has: Vec<&str> = (listed.iter())
         .flat_map(|l| l.1.split_whitespace())
         .collect();
-    let other = |o: &(String, String)| all.iter().any(|d| d.0 == o.0 && d.1 != o.1);
-    let rebound = |p: &str| (own.iter()).any(|o| o.0.strip_prefix("xmlns:") == Some(p) && other(o));
+    let other =
+        |o: &(String, String), p: &str| !in_ns(&format!("{p}:x"), &o.1, &[&all], xml, outer);
+    let rebound =
+        |p: &str| (own.iter()).any(|o| o.0.strip_prefix("xmlns:") == Some(p) && other(o, p));
     more.retain(|p| !has.contains(p) && !rebound(p));
     all.retain(|d| own.iter().all(|o| o.0 != d.0));
-    let new: String = all.iter().map(|(k, v)| format!(r#" {k}="{v}""#)).collect();
+    let mut new: String = all.iter().map(|(k, v)| format!(r#" {k}="{v}""#)).collect();
+    // `tag` gives the prefix of the attribute to another namespace: it takes an unused one
+    if listed.is_none() && !more.is_empty() && !mc(&name, &[&own, &all]) {
+        let mut unused = (1..).map(|n| format!("mc{n}"));
+        let prefix = unused.find(|p| !xml.contains(p.as_str()))?;
+        new += &format!(r#" xmlns:{prefix}="{MC_NS}""#);
+        name = prefix + ":Ignorable";
+    }
     let (at, more) = (name_end(tag), more.join(" "));
     match listed {
         _ if more.is_empty() => (!new.is_empty()).then_some((at..at, new)),
@@ -1899,9 +1944,9 @@ pub(crate) fn missing_ns(tag: &str, from: &str) -> Option<(Range<usize>, String)
     }
 }
 
-/// The element `xml` with what [`missing_ns`] finds, for a place outside `from`.
-pub(crate) fn with_ns(xml: &str, from: &str) -> String {
-    splice(xml, missing_ns(xml, from).into_iter().collect())
+/// The element `tag` with what [`missing_ns`] finds, for a place outside `from`.
+pub(crate) fn with_ns(tag: &str, xml: &str, from: Range<usize>) -> String {
+    splice(tag, missing_ns(tag, xml, from).into_iter().collect())
 }
 
 fn text_xml(text: &str, tag: &str) -> String {
@@ -2270,28 +2315,30 @@ enum LinkOut {
 /// How a restyled run looked before, for its `<w:rPrChange>`.
 #[derive(PartialEq)]
 enum PrevRpr {
-    /// the pending `<w:rPrChange>` it already carries
-    Record(String),
+    /// where the pending `<w:rPrChange>` is that it already carries
+    Record(Range<usize>),
     /// the `<w:rPr>` it had, nothing when it had none
     Fresh(String),
 }
 
-/// A run's `<w:rPr>` without its `<w:rPrChange>` (nothing when that leaves it empty and it has no
-/// attribute, such as a namespace the record may use), and that `<w:rPrChange>`.
-fn split_change(rpr: &str) -> (String, &str) {
+/// The run's `<w:rPr>` at `at` in `xml` without its `<w:rPrChange>` (nothing when that leaves it
+/// empty and it has no attribute, such as a namespace the record may use), and where in `xml` that
+/// `<w:rPrChange>` is, if any.
+fn split_change(xml: &str, at: Range<usize>) -> (String, Option<Range<usize>>) {
+    let (start, rpr) = (at.start, &xml[at]);
     if !rpr.contains("rPrChange") {
-        return (rpr.to_string(), "");
+        return (rpr.to_string(), None);
     }
     let kids = crate::page_setup::children(rpr, "").unwrap_or_default();
     let Some(change) = kids.iter().find(|k| k.name == "rPrChange") else {
-        return (rpr.to_string(), "");
+        return (rpr.to_string(), None);
     };
     let range = change.range.clone();
     let live = match kids.len() {
         1 if !rpr[..range.start].contains('=') => String::new(),
         _ => splice(rpr, vec![(range.clone(), String::new())]),
     };
-    (live, &rpr[range])
+    (live, Some(start + range.start..start + range.end))
 }
 
 struct PendingRun {
@@ -2321,6 +2368,8 @@ struct Emit<'a, 'b> {
     pending: Option<PendingRun>,
     /// ids of the `<w:rPrChange>` records written so far
     seen: HashSet<String>,
+    /// [`Run::id`] of the last run that has one
+    id: String,
 }
 
 impl<'a, 'b> Emit<'a, 'b> {
@@ -2338,6 +2387,7 @@ impl<'a, 'b> Emit<'a, 'b> {
             used: vec![false; para.wraps.len()],
             pending: None,
             seen: HashSet::new(),
+            id: String::new(),
         }
     }
 
@@ -2349,12 +2399,17 @@ impl<'a, 'b> Emit<'a, 'b> {
         Ok(self.out + &self.para.tags(self.xml).1)
     }
 
-    /// The start tag of `run`, and the one for new text that joins it outside its `<w:ins>`
-    /// `wrap`.
-    fn run_tags(&self, run: &Run, wrap: Option<usize>) -> (&'a str, String) {
+    /// Begins the pieces of `run`: its start tag, and the one for new text that joins it outside
+    /// its `<w:ins>` `wrap`.
+    fn run_tags(&mut self, run: &Run, wrap: Option<usize>) -> Result<(&'a str, String), DocxError> {
+        if let Some(id) = run.id.as_ref().filter(|id| **id != self.id) {
+            self.flush()?;
+            self.id.clone_from(id);
+        }
         let open = &self.xml[run.open.clone()];
-        let wrap = wrap.map_or("", |k| &self.xml[self.para.wraps[k].0.clone()]);
-        (open, with_ns(open, wrap))
+        let wrap = wrap.map(|k| self.para.wraps[k].0.clone());
+        let joined = wrap.map(|wrap| with_ns(open, self.xml, wrap));
+        Ok((open, joined.unwrap_or_else(|| open.to_string())))
     }
 
     /// `rpr` as one more run may carry it: a `<w:rPrChange>` id an earlier piece of the split run
@@ -2362,14 +2417,7 @@ impl<'a, 'b> Emit<'a, 'b> {
     fn unique(&mut self, rpr: &str) -> Result<String, DocxError> {
         let kids = crate::page_setup::children(rpr, "").unwrap_or_default();
         let record = kids.iter().find(|k| k.name == "rPrChange");
-        // the `id` with the prefix of the record, or one the part binds to WordprocessingML
-        let bound = |p: &str| self.xml.contains(&format!(r#"xmlns:{p}="{WML_NS}""#));
-        let id = |k: &crate::page_setup::Kid| {
-            let own = |p: &str| rpr[k.range.start + 1..].starts_with(&format!("{p}:"));
-            let wml = |p: &str| own(p) || bound(p);
-            let mut attrs = k.attrs.iter().cloned();
-            attrs.find(|a| a.0.strip_suffix(":id").is_some_and(wml))
-        };
+        let id = |k: &crate::page_setup::Kid| k.attrs.iter().find(|a| a.0 == self.id).cloned();
         match record.and_then(|k| Some((k.range.clone(), id(k)?))) {
             Some((range, (name, mut id))) if !self.seen.insert(id.clone()) => {
                 while !self.seen.insert(id.clone()) {
@@ -2424,11 +2472,11 @@ impl<'a, 'b> Emit<'a, 'b> {
         }
         if let Some(k) = want {
             let para = self.para;
-            let (tag, author, date) = &para.wraps[k];
-            let mut tag = self.xml[tag.clone()].to_string();
+            let (at, author, date) = &para.wraps[k];
+            let mut tag = self.xml[at.clone()].to_string();
             if std::mem::replace(&mut self.used[k], true) {
                 let by = Some((author.as_deref(), date.as_deref()));
-                tag = with_ns(&self.revision("ins", by)?, &tag);
+                tag = with_ns(&self.revision("ins", by)?, self.xml, at.clone());
             }
             self.close = close_tag(&tag);
             self.out.push_str(&tag);
@@ -2486,9 +2534,9 @@ impl<'a, 'b> Emit<'a, 'b> {
         let bare = crate::page_setup::children(&rpr, "")?.is_empty();
         let back = |old: &str| old == rpr || (old.is_empty() && bare);
         let change = match prev {
-            Some(PrevRpr::Record(c)) => {
-                let old = crate::revisions::recorded_rpr(&c, "")?;
-                (!back(&old)).then_some(c)
+            Some(PrevRpr::Record(at)) => {
+                let old = crate::revisions::recorded_rpr(self.xml, at.clone(), "")?;
+                (!back(&old)).then(|| self.xml[at].to_string())
             }
             Some(PrevRpr::Fresh(old)) if back(&old) => None,
             Some(PrevRpr::Fresh(old)) => {
@@ -4205,7 +4253,7 @@ impl Batch<'_> {
                 emit.raw(orig_link, unit.ins, &xml[unit.raw.clone()])?;
                 continue;
             }
-            let (live_rpr, _) = split_change(raw_rpr);
+            let (live_rpr, _) = split_change(xml, run.rpr.clone());
             // what the run's direct formatting is written against: its character style, if any
             let char_base = emit.batch.styles.char_base(&run.props, &base);
             // the same two for an input run that gives this run another character style
@@ -4233,7 +4281,7 @@ impl Batch<'_> {
                 let fits = !preserve && same_link(r) && !differs(&now, &runs[r]);
                 fits.then(|| restyle(&live_rpr, r, true))
             };
-            let (open, joined) = emit.run_tags(run, unit.ins);
+            let (open, joined) = emit.run_tags(run, unit.ins)?;
             let host: Host = Some((&hosted, unit.link, &joined));
             for piece in &run.pieces {
                 let (k, raw) = match piece {
@@ -4249,7 +4297,7 @@ impl Batch<'_> {
                 match keep[k] {
                     Some(j) if restyled(j) => {
                         let r_idx = new[j].1;
-                        let (live, change) = split_change(raw_rpr);
+                        let (live, change) = split_change(xml, run.rpr.clone());
                         let rpr = restyle(&live, r_idx, !preserve);
                         let link = if p.edit_hyperlinks {
                             link_for(unit.link, runs[r_idx].hyperlink.as_deref())
@@ -4259,9 +4307,9 @@ impl Batch<'_> {
                         // a tracked restyle of text that was already there records its old look
                         let prev = match change {
                             _ if !tracked || unit.ins.is_some() => None,
-                            "" if live == rpr => None,
-                            "" => Some(PrevRpr::Fresh(live)),
-                            change => Some(PrevRpr::Record(change.to_string())),
+                            None if live == rpr => None,
+                            None => Some(PrevRpr::Fresh(live)),
+                            Some(change) => Some(PrevRpr::Record(change)),
                         };
                         emit.put(Mode::Text, link, unit.ins, (open, &rpr), prev, old[k])?;
                     }
