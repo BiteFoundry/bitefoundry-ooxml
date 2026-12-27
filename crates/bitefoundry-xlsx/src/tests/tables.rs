@@ -1,0 +1,788 @@
+//! `set_range` input, tables and queries.
+use super::*;
+use std::collections::BTreeMap;
+
+fn add(name: &str, r: &str) -> TableEdit {
+    TableEdit::Add {
+        sheet_id: 1,
+        name: name.into(),
+        range: area(r),
+        columns: None,
+        has_header: true,
+        auto_filter: true,
+        totals_row: false,
+        totals_functions: BTreeMap::new(),
+        style: None,
+    }
+}
+
+fn update(name: &str) -> TableEdit {
+    TableEdit::Update {
+        name: name.into(),
+        new_name: None,
+        columns: None,
+        has_header: None,
+        auto_filter: None,
+        totals_row: None,
+        totals_functions: BTreeMap::new(),
+        style: None,
+    }
+}
+
+fn sums(columns: &[&str]) -> BTreeMap<String, TotalsFunction> {
+    columns
+        .iter()
+        .map(|c| (c.to_string(), TotalsFunction::Sum))
+        .collect()
+}
+
+const DATA: &[(&str, &str)] = &[
+    ("A1", "'Region"),
+    ("B1", "'Rev"),
+    ("A2", "'KR"),
+    ("B2", "4"),
+    ("A3", "'US"),
+    ("B3", "6"),
+];
+
+fn sheet1(cells: &[(&str, &str)], tail: &str) -> Vec<u8> {
+    book(
+        &[
+            Sheet {
+                cells,
+                tail,
+                ..Sheet::default()
+            },
+            Sheet::default(),
+        ],
+        "",
+    )
+}
+
+fn table(wb: &XlsxWorkbook, name: &str) -> TableInfo {
+    wb.tables().into_iter().find(|t| t.name == name).unwrap()
+}
+
+fn message(bytes: &[u8], edits: &[XlsxEdit]) -> String {
+    let messages: Vec<_> = modes()
+        .into_iter()
+        .map(|d| refused(bytes, edits, d).2)
+        .collect();
+    assert!(messages.iter().all(|m| *m == messages[0]), "{messages:?}");
+    messages[0].clone()
+}
+
+#[test]
+fn set_range_keeps_text_unless_formulas_are_asked_for() {
+    let bytes = sheet1(&[("D2", "5")], "");
+    let rows = vec![
+        vec!["0012", "+12", "TRUE", "=CMD()"]
+            .into_iter()
+            .map(|s| InputValue::Text(s.into()))
+            .collect(),
+        vec![
+            InputValue::Number(1.5),
+            InputValue::Bool(true),
+            InputValue::Text("=".into()),
+            InputValue::Null,
+        ],
+        vec![InputValue::Text("=1+1".into())],
+    ];
+    let bold = StylePatch {
+        bold: PatchField::Set(true),
+        ..StylePatch::default()
+    };
+    let edit = |parse_formulas, rows: &Vec<Vec<InputValue>>| XlsxEdit::SetRange {
+        sheet_id: 1,
+        start: at("A1"),
+        rows: rows.clone(),
+        parse_formulas,
+        style_patch: Some(bold.clone()),
+    };
+    let wb = open(&save(&bytes, &[edit(false, &rows)], false));
+    assert_eq!(
+        all_shown(&wb, "A1 B1 C1 D1 A2 B2 C2 D2 A3"),
+        "0012 +12 TRUE =CMD() 1.5 TRUE =  =1+1"
+    );
+    let value = |a1| wb.get_cell("Sheet1", at(a1)).unwrap();
+    assert_eq!(value("C1").value, CellValue::Text("TRUE".into()));
+    assert_eq!(value("B2").value, CellValue::Bool(true));
+    assert!(value("D1").formula.is_none() && value("A3").formula.is_none());
+    assert!(wb.style_at(value("C3").style_index).font.bold);
+    let wb = open(&save(&bytes, &[edit(true, &rows[2..].to_vec())], false));
+    assert_eq!(
+        (formula(&wb, "A1").as_str(), shown(&wb, "A1").as_str()),
+        ("1+1", if CALC { "2" } else { "" })
+    );
+    // an address past the last column fails before anything is written, as the edit it came from
+    let edits = [num("A9", 1.), range("XFD1", "1|2", false)];
+    assert_eq!(refused(&bytes, &edits, true).0, 1);
+}
+
+#[test]
+fn a_new_table_is_sorted_below_its_header() {
+    let bytes = sheet1(&[], "");
+    for (has_header, defer) in [(false, false), (true, false), (false, true)] {
+        let sort = XlsxEdit::Sort(SortEdit {
+            sheet_id: 1,
+            owner: table_owner("rId1"),
+            range: area("A1:A3"),
+            has_header,
+            case_sensitive: false,
+            keys: vec![SortKey {
+                col_offset: 0,
+                descending: false,
+            }],
+        });
+        let edits = [
+            range("A1", "Price;2;1", false),
+            XlsxEdit::Table(add("Prices", "A1:A3")),
+            sort,
+        ];
+        let wb = open(&save(&bytes, &edits, defer));
+        assert_eq!(all_shown(&wb, "A1 A2 A3"), "Price 1 2");
+        assert_eq!(wb.full_calc_on_load(), defer || !CALC);
+    }
+    // one calculation at the end, and none without formulas
+    #[cfg(feature = "calc")]
+    for (cells, count) in [(&[][..], 0), (&[("C1", "=A2*10|0")][..], 1)] {
+        let bytes = sheet1(cells, "");
+        let edits = [
+            range("A1", "Price;2;1", false),
+            XlsxEdit::Table(add("Prices", "A1:A3")),
+        ];
+        crate::calc::EVALUATIONS.set(0);
+        save(&bytes, &edits, false);
+        assert_eq!(crate::calc::EVALUATIONS.get(), count);
+    }
+}
+
+#[test]
+fn tables_are_listed_with_what_they_were_given() {
+    let mut edit = add("Sales", "A1:B4");
+    if let TableEdit::Add {
+        totals_row,
+        totals_functions,
+        ..
+    } = &mut edit
+    {
+        (*totals_row, *totals_functions) = (true, sums(&["rev"]));
+    }
+    let bytes = save(&sheet1(DATA, ""), &[XlsxEdit::Table(edit)], false);
+    let wb = open(&bytes);
+    let t = table(&wb, "Sales");
+    let column = |id, name: &str, f: Option<&str>| TableColumnInfo {
+        id,
+        name: name.into(),
+        totals_function: f.map(str::to_owned),
+    };
+    assert_eq!(
+        t,
+        TableInfo {
+            sheet_id: 1,
+            sheet: "Sheet1".into(),
+            rel_id: "rId1".into(),
+            id: 1,
+            name: "Sales".into(),
+            range: area("A1:B4"),
+            columns: vec![column(1, "Region", None), column(2, "Rev", Some("sum"))],
+            header_rows: 1,
+            totals_rows: 1,
+            auto_filter: true,
+            style: Some("TableStyleMedium2".into()),
+        }
+    );
+    assert_eq!(formula(&wb, "B4"), "SUBTOTAL(109,Sales[Rev])");
+    assert_eq!(shown(&wb, "B4"), if CALC { "10" } else { "" });
+    assert!(part(&bytes, "xl/tables/table1.xml").contains(r#"<autoFilter ref="A1:B3"/>"#));
+    assert!(part(&bytes, "xl/worksheets/sheet1.xml").contains(r#"<tableParts count="1">"#));
+    assert!(part(&bytes, "[Content_Types].xml").contains("/xl/tables/table1.xml"));
+
+    // headers come from the cells: blank ones are named, repeated ones numbered, numbers are text
+    let cells = [("A1", "'x"), ("B1", "'X"), ("D1", "2024"), ("A2", "1")];
+    let wb = open(&save(
+        &sheet1(&cells, ""),
+        &[XlsxEdit::Table(add("T", "A1:D2"))],
+        false,
+    ));
+    let names: Vec<_> = table(&wb, "T")
+        .columns
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(names, ["x", "X2", "Column3", "2024"]);
+    assert_eq!(all_shown(&wb, "A1 B1 C1 D1"), "x X2 Column3 2024");
+    assert_eq!(
+        wb.get_cell("Sheet1", at("D1")).unwrap().value,
+        CellValue::Text("2024".into())
+    );
+}
+
+#[test]
+fn ids_and_names_are_unique_in_the_workbook() {
+    let names = "<definedName name=\"Rate\">Sheet1!$A$1</definedName>";
+    let sheets = [
+        Sheet {
+            cells: DATA,
+            ..Sheet::default()
+        },
+        Sheet {
+            cells: DATA,
+            ..Sheet::default()
+        },
+    ];
+    let bytes = save(
+        &book(&sheets, names),
+        &[XlsxEdit::Table(add("Sales", "A1:B3"))],
+        false,
+    );
+    let other = |name: &str| {
+        let mut edit = add(name, "A1:B3");
+        if let TableEdit::Add { sheet_id, .. } = &mut edit {
+            *sheet_id = 2;
+        }
+        XlsxEdit::Table(edit)
+    };
+    for name in ["SALES", "rate", "A1", "R1C1", "R", "two words", "1st", ""] {
+        assert!(!message(&bytes, &[other(name)]).is_empty(), "{name}");
+    }
+    let edits = [other("Costs"), XlsxEdit::Table(add("costs", "D1:E3"))];
+    for defer in modes() {
+        assert_eq!(refused(&bytes, &edits, defer).0, 1);
+    }
+    let out = save(&bytes, &edits[..1], false);
+    let wb = open(&out);
+    let costs = table(&wb, "Costs");
+    // the same relationship id on another sheet is another table
+    assert_eq!(
+        (costs.id, costs.rel_id.as_str(), costs.sheet.as_str()),
+        (2, "rId1", "Sheet2")
+    );
+    let sort = XlsxEdit::Sort(SortEdit {
+        sheet_id: 2,
+        owner: table_owner("rId1"),
+        range: area("A1:B3"),
+        has_header: false,
+        case_sensitive: false,
+        keys: vec![SortKey {
+            col_offset: 1,
+            descending: true,
+        }],
+    });
+    let wb = open(&save(&out, &[sort], false));
+    assert_eq!(
+        all_shown(&wb, "A2 A3 Sheet2!A1 Sheet2!A2 Sheet2!A3"),
+        "KR US Region US KR"
+    );
+}
+
+#[test]
+fn a_table_never_overwrites_cells_it_does_not_own() {
+    let with = |edit: fn(&mut TableEdit)| {
+        let mut t = add("T", "A1:B3");
+        edit(&mut t);
+        [XlsxEdit::Table(t)]
+    };
+    let renamed = with(|t| {
+        if let TableEdit::Add { columns, .. } = t {
+            *columns = Some(vec!["Region".into(), "Other".into()]);
+        }
+    });
+    let totals = with(|t| {
+        if let TableEdit::Add {
+            totals_row,
+            totals_functions,
+            ..
+        } = t
+        {
+            (*totals_row, *totals_functions) = (true, sums(&["Rev"]));
+        }
+    });
+    let plain = with(|_| {});
+    assert!(message(&sheet1(DATA, ""), &renamed).contains("Sheet1!B1"));
+    assert!(message(&sheet1(DATA, ""), &totals).contains("Sheet1!B3"));
+    let formula_header = [("A1", "=1+1|2"), ("B1", "'b"), ("A2", "1")];
+    assert!(message(&sheet1(&formula_header, ""), &plain).contains("Sheet1!A1"));
+    let spill = [
+        ("A1", "'a"),
+        ("B1", "{B1:C1}=SEQUENCE(1,2)|1"),
+        ("C1", "2"),
+        ("A2", "1"),
+    ];
+    let mut headers = add("T", "C1:C3");
+    if let TableEdit::Add { columns, .. } = &mut headers {
+        *columns = Some(vec!["2".into()]);
+    }
+    assert!(message(&sheet1(&spill, ""), &[XlsxEdit::Table(headers)]).contains("array"));
+    let merged = r#"<mergeCells count="1"><mergeCell ref="B2:B3"/></mergeCells>"#;
+    assert!(message(&sheet1(DATA, merged), &plain).contains("B2:B3"));
+    assert!(message(&sheet1(DATA, r#"<autoFilter ref="A1:B3"/>"#), &plain).contains("AutoFilter"));
+    assert!(message(&sheet1(DATA, ""), &[XlsxEdit::Table(add("T", "A1:B1"))]).contains("data row"));
+    let both = [plain[0].clone(), XlsxEdit::Table(add("U", "B2:C5"))];
+    assert_eq!(refused(&sheet1(DATA, ""), &both, true).0, 1);
+    // protection: objects, and then the locks of the cells written
+    let lock = r#"<sheetProtection sheet="1" objects="1"/>"#;
+    assert!(message(&sheet1(DATA, lock), &plain).contains("protected"));
+    let lock = r#"<sheetProtection sheet="1"/>"#;
+    let blank = [("A2", "1")];
+    assert!(
+        message(&sheet1(&blank, lock), &[XlsxEdit::Table(add("T", "A1:A2"))]).contains("protected")
+    );
+    save(&sheet1(DATA, lock), &plain, false);
+}
+
+const SALES_USERS: &[(&str, &str)] = &[
+    ("D1", "=SUM(Sales[Rev])|10"),
+    ("D2", "=Sales[[#This Row],[Rev]]*2|8"),
+    ("D3", "=ROWS(Sales[#All])|3"),
+    (
+        "D4",
+        "=\"Sales[Rev]\"&COUNTA(Sales[[Region]:[Rev]])|'Sales[Rev]4",
+    ),
+];
+
+/// A `Sales` table used by cells, a name, another sheet and a validation rule.
+fn used_table() -> Vec<u8> {
+    let cells = [DATA, SALES_USERS].concat();
+    let rule = r#"<dataValidations count="1"><dataValidation type="custom" sqref="F1"><formula1>SUM(Sales[Rev])&gt;0</formula1></dataValidation></dataValidations>"#;
+    let xml = r#"<table name="Sales" displayName="Sales" ref="A1:B3" totalsRowShown="0"><autoFilter ref="A1:B3"/><tableColumns count="2"><tableColumn id="1" name="Region"/><tableColumn id="2" name="Rev"/></tableColumns><extLst><ext uri="{keep}"/></extLst></table>"#;
+    let names = "<definedName name=\"Total\">SUM(Sales[Rev])</definedName>";
+    let first = Sheet {
+        cells: &cells,
+        tail: rule,
+        tables: &[xml],
+        ..Sheet::default()
+    };
+    book(
+        &[
+            first,
+            Sheet {
+                cells: &[("A1", "=SUM(Sales[Rev])|10")],
+                ..Sheet::default()
+            },
+        ],
+        names,
+    )
+}
+
+#[test]
+fn deleting_a_table_keeps_its_values_and_converts_references() {
+    let bytes = used_table();
+    for defer in modes() {
+        let out = save(
+            &bytes,
+            &[XlsxEdit::Table(TableEdit::Delete {
+                name: "sales".into(),
+            })],
+            defer,
+        );
+        let wb = open(&out);
+        assert!(wb.tables().is_empty());
+        assert_eq!(all_shown(&wb, "A1 B1 A2 B2 B3"), "Region Rev KR 4 6");
+        assert_eq!(formula(&wb, "D1"), "SUM(Sheet1!B2:B3)");
+        assert_eq!(formula(&wb, "D2"), "Sheet1!B2*2");
+        assert_eq!(formula(&wb, "D3"), "ROWS(Sheet1!A1:B3)");
+        assert_eq!(formula(&wb, "D4"), "\"Sales[Rev]\"&COUNTA(Sheet1!A2:B3)");
+        assert_eq!(formula(&wb, "Sheet2!A1"), "SUM(Sheet1!B2:B3)");
+        assert_eq!(wb.view_meta().defined_names[0].formula, "SUM(Sheet1!B2:B3)");
+        assert!(part(&out, "xl/worksheets/sheet1.xml").contains("SUM(Sheet1!B2:B3)&gt;0"));
+        assert!(!part(&out, "[Content_Types].xml").contains("table1.xml"));
+        if !defer {
+            assert_eq!(all_shown(&wb, "D1 D2 D3 Sheet2!A1"), "10 8 3 10");
+        }
+    }
+    // a row reference outside the rows of the table has no range to stand for it
+    let bytes = save(&bytes, &[fx("D9", "Sales[[#This Row],[Rev]]")], true);
+    let delete = [XlsxEdit::Table(TableEdit::Delete {
+        name: "Sales".into(),
+    })];
+    assert!(message(&bytes, &delete).contains("Sheet1!D9"));
+}
+
+#[test]
+fn a_shared_formula_is_split_when_its_rows_convert_differently() {
+    let shared = r#"<f t="shared" ref="D2:D3" si="0">Sales[[#This Row],[Rev]]*2</f>"#;
+    let source = OpcPackage::from_bytes(used_table(), OpcConfig::default()).unwrap();
+    let sheet = "xl/worksheets/sheet1.xml";
+    let xml = source.read_part_xml_utf8(sheet).unwrap();
+    let xml = xml.replace("<f>Sales[[#This Row],[Rev]]*2</f>", shared);
+    let xml = xml.replace(
+        "<f>ROWS(Sales[#All])</f><v>3</v>",
+        r#"<f t="shared" si="0"/><v>12</v>"#,
+    );
+    assert!(xml.matches("shared").count() == 2);
+    let mut patch = bitefoundry_opc::PackagePatch::default();
+    patch.replace(sheet, xml);
+    let bytes = source.save_patched_to_bytes(&patch).unwrap();
+    let delete = XlsxEdit::Table(TableEdit::Delete {
+        name: "Sales".into(),
+    });
+    let wb = open(&save(&bytes, &[delete], true));
+    assert_eq!(
+        (formula(&wb, "D2"), formula(&wb, "D3")),
+        ("Sheet1!B2*2".into(), "Sheet1!B3*2".into())
+    );
+}
+
+#[test]
+fn a_table_edit_can_be_undone() {
+    let bytes = used_table();
+    let mut wb = open(&bytes);
+    let edits = [
+        XlsxEdit::Table(TableEdit::Delete {
+            name: "Sales".into(),
+        }),
+        range("A2", "JP;CN", false),
+    ];
+    let batch = wb
+        .apply_in_memory(&edits, &CalcDiff::default(), EditOptions::default())
+        .unwrap();
+    assert!(wb.tables().is_empty());
+    let BatchReplay::PartDelta {
+        before,
+        stripped_signatures,
+        ..
+    } = batch.replay
+    else {
+        panic!("a table edit changes whole parts")
+    };
+    wb.apply_part_delta(&before, stripped_signatures).unwrap();
+    assert_eq!(
+        (wb.tables(), formula(&wb, "D1")),
+        (open(&bytes).tables(), "SUM(Sales[Rev])".into())
+    );
+    assert_eq!(all_shown(&wb, "A2 A3"), "KR US");
+}
+
+#[cfg(feature = "calc")]
+#[test]
+fn a_session_evaluates_a_range_like_its_cells() {
+    let rule = r#"<dataValidations count="1"><dataValidation type="whole" operator="greaterThan" sqref="B1"><formula1>0</formula1></dataValidation></dataValidations>"#;
+    let wb = open(&sheet1(&[("C1", "=A1+B1|0")], rule));
+    let evaluate = |edits: &[XlsxEdit]| {
+        calc::CalcSession::open(&wb)
+            .unwrap()
+            .apply_edits_and_evaluate(&wb, edits)
+    };
+    let cells = evaluate(&[num("A1", 1.), num("B1", 2.)]).unwrap();
+    assert_eq!(cells.updates.len(), 1);
+    assert_eq!(evaluate(&[range("A1", "1|2", false)]).unwrap(), cells);
+    let Err(XlsxError::ValidationFailed { index, coord, .. }) =
+        evaluate(&[num("D1", 1.), range("A1", "1|-2", false)])
+    else {
+        panic!()
+    };
+    assert_eq!((index, coord.as_str()), (2, "B1"));
+}
+
+#[test]
+fn deleting_a_table_shows_the_rows_its_filter_hid() {
+    let bytes = save(
+        &used_table(),
+        &[filter_by(1, table_owner("rId1"), 0, "KR")],
+        true,
+    );
+    assert_eq!(hidden(&open(&bytes), 1), [3]);
+    let bytes = save(
+        &bytes,
+        &[XlsxEdit::Table(TableEdit::Delete {
+            name: "Sales".into(),
+        })],
+        true,
+    );
+    assert!(hidden(&open(&bytes), 1).is_empty());
+}
+
+#[test]
+fn updating_a_table_keeps_formulas_and_unknown_parts() {
+    let mut edit = update("Sales");
+    if let TableEdit::Update {
+        new_name,
+        columns,
+        totals_row,
+        totals_functions,
+        style,
+        ..
+    } = &mut edit
+    {
+        *new_name = Some("Income".into());
+        *columns = Some(vec!["Region".into(), "Won #".into()]);
+        (*totals_row, *totals_functions) = (Some(true), sums(&["Won #"]));
+        *style = Some("TableStyleLight1".into());
+    }
+    let out = save(&used_table(), &[XlsxEdit::Table(edit)], false);
+    let wb = open(&out);
+    let t = table(&wb, "Income");
+    assert_eq!(
+        (t.range, t.totals_rows, t.style.as_deref()),
+        (area("A1:B4"), 1, Some("TableStyleLight1"))
+    );
+    assert_eq!(formula(&wb, "D1"), "SUM(Income[Won '#])");
+    assert_eq!(formula(&wb, "D2"), "Income[[#This Row],[Won '#]]*2");
+    assert_eq!(formula(&wb, "B4"), "SUBTOTAL(109,Income[Won '#])");
+    assert_eq!(shown(&wb, "B1"), "Won #");
+    if CALC {
+        assert_eq!(all_shown(&wb, "D1 D2 B4 Sheet2!A1"), "10 8 10 10");
+    }
+    assert!(part(&out, "xl/tables/table1.xml").contains(r#"<ext uri="{keep}"/>"#));
+
+    // the totals row goes again, and so does the header with its filter
+    let mut edit = update("Income");
+    if let TableEdit::Update {
+        totals_row,
+        has_header,
+        ..
+    } = &mut edit
+    {
+        (*totals_row, *has_header) = (Some(false), Some(false));
+    }
+    let bytes = save(&out, &[XlsxEdit::Table(edit)], false);
+    let wb = open(&bytes);
+    let t = table(&wb, "Income");
+    assert_eq!(
+        (t.range, t.header_rows, t.totals_rows, t.auto_filter),
+        (area("A2:B3"), 0, 0, false)
+    );
+    assert_eq!(all_shown(&wb, "A1 B1 A2 B4"), "  KR ");
+    let mut edit = update("Income");
+    if let TableEdit::Update {
+        has_header,
+        auto_filter,
+        ..
+    } = &mut edit
+    {
+        (*has_header, *auto_filter) = (Some(true), Some(true));
+    }
+    let wb = open(&save(&bytes, &[XlsxEdit::Table(edit)], false));
+    assert_eq!(
+        (all_shown(&wb, "A1 B1"), table(&wb, "Income").auto_filter),
+        ("Region Won #".into(), true)
+    );
+}
+
+#[test]
+fn resizing_moves_the_totals_and_keeps_columns() {
+    let resize = |r: &str| {
+        [XlsxEdit::Table(TableEdit::Resize {
+            name: "Sales".into(),
+            range: area(r),
+        })]
+    };
+    let mut totals = update("Sales");
+    if let TableEdit::Update {
+        totals_row,
+        totals_functions,
+        ..
+    } = &mut totals
+    {
+        (*totals_row, *totals_functions) = (Some(true), sums(&["Rev"]));
+    }
+    let bytes = save(&used_table(), &[XlsxEdit::Table(totals)], false);
+    let out = save(&bytes, &resize("A1:C6"), false);
+    let wb = open(&out);
+    let t = table(&wb, "Sales");
+    let names: Vec<_> = t.columns.iter().map(|c| (c.id, c.name.as_str())).collect();
+    assert_eq!(
+        (t.range, names),
+        (
+            area("A1:C6"),
+            vec![(1, "Region"), (2, "Rev"), (3, "Column3")]
+        )
+    );
+    assert_eq!(
+        (formula(&wb, "B6").as_str(), formula(&wb, "B4").as_str()),
+        ("SUBTOTAL(109,Sales[Rev])", "")
+    );
+    assert!(part(&out, "xl/tables/table1.xml").contains(r#"<autoFilter ref="A1:C5"/>"#));
+    // a removed column that formulas still use, and cells in the way of the totals row
+    assert!(message(&bytes, &resize("A1:A4")).contains("Sheet1!D1"));
+    assert!(message(&bytes, &resize("A1:B3")).contains("Sheet1!A3"));
+    assert!(message(&bytes, &resize("A2:B4")).contains("header"));
+}
+
+fn query(wb: &XlsxWorkbook, q: &str) -> QueryResult {
+    let request = QueryRequest {
+        query: q.into(),
+        ..QueryRequest::default()
+    };
+    wb.query_workbook(&request).unwrap()
+}
+
+fn found(wb: &XlsxWorkbook, q: &str) -> String {
+    let all = query(wb, q).matches.into_iter();
+    let all: Vec<_> = all.map(|m| format!("{}!{}", m.sheet, m.address)).collect();
+    all.join(" ").replace("Sheet", "")
+}
+
+#[test]
+fn queries_find_rows_by_column_and_cells_by_property() {
+    let staff = [
+        ("B2", "'Name"),
+        ("C2", "'Dept"),
+        ("D2", "'Salary"),
+        ("E2", "'Unit Price"),
+        ("B3", "'Kim"),
+        ("C3", "'Eng"),
+        ("D3", "6000"),
+        ("E3", "1"),
+        ("B4", "'Lee"),
+        ("C4", "'Ops"),
+        ("D4", "7000"),
+        ("E4", "2"),
+        ("B5", "'Park"),
+        ("C5", "'Engineering"),
+        ("D5", "4000"),
+        ("B7", "'Choi"),
+        ("C7", "'Eng"),
+        ("D7", "'n/a"),
+        ("E7", "=XLOOKUP(1,D3:D5,E3:E5)|#N/A"),
+        ("G3@2", "'bold"),
+        ("H3@3", "=1+41|42"),
+        ("H4", "=2*21|42"),
+        ("H5", "=0-1|-1"),
+        ("I3@2", ""),
+    ];
+    let first = Sheet {
+        cells: &staff,
+        tail: r#"<sheetProtection sheet="1"/>"#,
+        ..Sheet::default()
+    };
+    let sales = r#"<table name="Sales" displayName="Sales" ref="A3:B6" totalsRowCount="1"><tableColumns count="2"><tableColumn id="1" name="Dept"/><tableColumn id="2" name="Salary"/></tableColumns></table>"#;
+    let cells = [
+        ("A1", "'Dept"),
+        ("A2", "'Eng"),
+        ("A3", "'Dept"),
+        ("B3", "'Salary"),
+        ("A4", "'Eng"),
+        ("B4", "9000"),
+        ("A5", "'Eng"),
+        ("B5", "1"),
+        ("A6", "'Eng"),
+        ("B6", "9001"),
+    ];
+    let second = Sheet {
+        cells: &cells,
+        tables: &[sales],
+        ..Sheet::default()
+    };
+    let bytes = book(&[first, second], "");
+    let wb = open(&bytes);
+    // one sheet, then every sheet that has the columns; a table leaves out its totals
+    for (q, rows) in [
+        (r#"Sheet1!row[Salary > 5000 and Dept = "Eng"]"#, "1!A3:I3"),
+        (r#"row[salary>=6000 AND dept=Eng]"#, "1!A3:I3 2!A4:B4"),
+        (r#"Sheet1!row[Dept ~= "ENG"]"#, "1!A3:I3 1!A5:I5 1!A7:I7"),
+        (r#"Sheet1!row[Dept != "Eng"]"#, "1!A4:I4 1!A5:I5"),
+        (
+            r#"Sheet1!row[Name=Lee or Dept=Eng and Salary<7000]"#,
+            "1!A3:I3 1!A4:I4",
+        ),
+        (
+            r#"Sheet1!row[(Name=Lee or Dept=Eng) and "Unit Price" <= 1]"#,
+            "1!A3:I3",
+        ),
+        (r#"'Sheet1'!row[Salary = "6000"]"#, ""),
+        (r#"Sheet1!row["Unit Price" = "" ]"#, "1!A5:I5"),
+        ("cell[type=error]", "1!E7"),
+        ("cell[formula~=xlookup]", "1!E7"),
+        ("cell[bold=true]", "1!G3"),
+        ("cell[has=formula and value>0]", "1!H4"),
+        ("Sheet2!cell[type=number and value > 9000]", "2!B6"),
+    ] {
+        assert_eq!(found(&wb, q), rows, "{q}");
+    }
+    // hidden formulas neither match nor show, though the value does
+    assert_eq!(found(&wb, "cell[formula~=41]"), "");
+    let hit = query(&wb, "cell[value=42]").matches;
+    assert_eq!(
+        (
+            hit[0].address.as_str(),
+            &hit[0].cells[0].formula,
+            hit[0].cells[0].formula_hidden
+        ),
+        ("H3", &None, true)
+    );
+    let row = &query(&wb, "Sheet1!row[Name=Kim]").matches[0];
+    assert!(row.cells.iter().all(|c| c.formula.is_none()));
+
+    let page = |offset, limit, header_row, q: &str| {
+        let request = QueryRequest {
+            query: q.into(),
+            sheet: Some("Sheet2".into()),
+            header_row,
+            limit,
+            offset,
+        };
+        let r = wb.query_workbook(&request).unwrap();
+        let rows: Vec<_> = r.matches.iter().map(|m| m.address.clone()).collect();
+        (rows.join(" "), r.total, r.offset, r.limit, r.next_offset)
+    };
+    let eng = "row[Dept=Eng]";
+    assert_eq!(
+        page(0, Some(1), None, eng),
+        ("A4:B4".into(), 2, 0, Some(1), Some(1))
+    );
+    assert_eq!(
+        page(1, Some(1), None, eng),
+        ("A5:B5".into(), 2, 1, Some(1), None)
+    );
+    assert_eq!(page(9, None, None, eng), (String::new(), 2, 9, None, None));
+    assert_eq!(page(0, None, Some(1), eng).0, "A2:B2 A4:B4 A5:B5 A6:B6");
+
+    for q in [
+        "",
+        "row",
+        "row[]",
+        "table[a=1]",
+        "row[Dept]",
+        "row[Dept=]",
+        "row[(Dept=1]",
+        "row[Dept=1)]",
+        "row[Dept=1 Dept=2]",
+        "row[Dept=\"x]",
+        "row[Unit Price=1]",
+        "row[Nope=1]",
+        "cell[colour=red]",
+        "cell[bold=5]",
+        "cell[has=x]",
+        "Nope!row[a=1]",
+    ] {
+        let request = QueryRequest {
+            query: q.into(),
+            ..QueryRequest::default()
+        };
+        assert!(wb.query_workbook(&request).is_err(), "{q}");
+    }
+    let deep = format!(
+        "cell[{}value=42{}]",
+        "(".repeat(100_000),
+        ")".repeat(100_000)
+    );
+    assert_eq!(found(&wb, &deep), "1!H3 1!H4");
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn requests_deserialize_with_their_defaults() {
+    use serde::de::{value, DeserializeOwned, IntoDeserializer};
+    use serde::{Deserialize, Serialize};
+    type Error = value::Error;
+    fn both<T: Serialize + DeserializeOwned>() {}
+    both::<XlsxEdit>();
+    both::<TableInfo>();
+    both::<QueryResult>();
+    let text: Result<_, Error> = InputValue::deserialize("0012".into_deserializer());
+    assert_eq!(text.unwrap(), InputValue::Text("0012".into()));
+    let number: Result<_, Error> = InputValue::deserialize(5i64.into_deserializer());
+    assert_eq!(number.unwrap(), InputValue::Number(5.));
+    let flag: Result<_, Error> = InputValue::deserialize(true.into_deserializer());
+    assert_eq!(flag.unwrap(), InputValue::Bool(true));
+    let null: Result<_, Error> = InputValue::deserialize(().into_deserializer());
+    assert_eq!(null.unwrap(), InputValue::Null);
+    let map = value::MapDeserializer::<_, Error>::new([("query", "cell[bold=true]")].into_iter());
+    let request = QueryRequest::deserialize(map).unwrap();
+    assert_eq!(
+        (request.sheet, request.limit, request.offset),
+        (None, None, 0)
+    );
+}

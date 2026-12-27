@@ -7,9 +7,9 @@ use crate::xml_util::{
     Element,
 };
 use crate::{
-    charts, page_setup, review, rules, sort_filter,
+    charts, deps, page_setup, review, rules, sort_filter,
     struct_edit::{rel_uri, strict, WorkingParts},
-    styles, XlsxWorkbook,
+    styles, tables, XlsxWorkbook,
 };
 use bitefoundry_opc::{
     add_relationship, ensure_content_type_override, parse_relationships, rels_path_for,
@@ -93,6 +93,14 @@ struct Write {
     array: Option<CellRange>,
     dynamic: bool,
     restore: Option<Attributes>,
+}
+
+impl Write {
+    /// Whether the cell gets a new formula or value rather than being emptied.
+    fn fills(&self) -> bool {
+        let value = self.value.as_ref().is_some_and(|v| *v != CellValue::Empty);
+        self.replace && (self.formula.is_some() || value)
+    }
 }
 
 type Writes = BTreeMap<CellCoord, Write>;
@@ -262,6 +270,23 @@ fn blanks(
     Ok(out)
 }
 
+/// Whether `writes` puts new content of an edit into the spill below or right of `anchor`.
+fn overwritten(writes: &Writes, anchor: CellCoord, range: CellRange) -> bool {
+    let mut inside = writes.range(range.start..=range.end);
+    inside.any(|(&c, w)| c != anchor && contains(range, c) && w.edit.is_some() && w.fills())
+}
+
+/// Empties the stored followers of `anchor` that no edit writes.
+fn empty_followers(writes: &mut Writes, data: &ParsedSheet, anchor: CellCoord, range: CellRange) {
+    for cell in data.cells_in(range).filter(|c| c.coord != anchor) {
+        let w = writes.entry(cell.coord).or_default();
+        if !w.replace {
+            w.replace = true;
+            w.value = Some(CellValue::Empty);
+        }
+    }
+}
+
 fn address(r: CellRange) -> String {
     if r.is_single() {
         r.start.to_a1()
@@ -286,7 +311,7 @@ fn spill_ranges(diff: &CalcDiff) -> Vec<Spill> {
 }
 
 /// `r` without its top-left `anchor`, as at most two rectangles.
-fn beside(r: CellRange, anchor: CellCoord) -> Vec<CellRange> {
+pub(crate) fn beside(r: CellRange, anchor: CellCoord) -> Vec<CellRange> {
     if r.start != anchor {
         return vec![r];
     }
@@ -313,6 +338,91 @@ fn beside(r: CellRange, anchor: CellCoord) -> Vec<CellRange> {
         });
     }
     parts
+}
+
+/// Splits each [`XlsxEdit::SetRange`] into the cell edits and the format it stands for, with the
+/// 1-based index of the edit every result comes from. `None` when there is nothing to split.
+pub(crate) fn lower(edits: &[XlsxEdit]) -> Option<(Vec<XlsxEdit>, Vec<usize>)> {
+    if !(edits.iter()).any(|e| matches!(e, XlsxEdit::SetRange { .. })) {
+        return None;
+    }
+    let mut out = vec![];
+    let mut origin = vec![];
+    for (i, e) in edits.iter().enumerate() {
+        let XlsxEdit::SetRange {
+            sheet_id,
+            start,
+            rows,
+            parse_formulas,
+            style_patch,
+        } = e
+        else {
+            out.push(e.clone());
+            origin.push(i + 1);
+            continue;
+        };
+        let at = |row: usize, col: usize| CellCoord {
+            row: start.row.saturating_add(row as u32),
+            col: start.col.saturating_add(col as u32),
+        };
+        for (r, row) in rows.iter().enumerate() {
+            for (c, value) in row.iter().enumerate() {
+                let value = match value {
+                    InputValue::Null => EditValue::Empty,
+                    InputValue::Bool(b) => EditValue::Bool(*b),
+                    InputValue::Number(n) => EditValue::Number(*n),
+                    InputValue::Text(s) if *parse_formulas && s.len() > 1 && s.starts_with('=') => {
+                        EditValue::Formula(s[1..].to_owned())
+                    }
+                    InputValue::Text(s) => EditValue::Text(s.clone()),
+                };
+                out.push(XlsxEdit::Set {
+                    sheet_id: *sheet_id,
+                    coord: at(r, c),
+                    value,
+                });
+            }
+        }
+        let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+        if let Some(patch) = style_patch.as_ref().filter(|_| width > 0) {
+            out.push(XlsxEdit::Format {
+                sheet_id: *sheet_id,
+                range: CellRange {
+                    start: *start,
+                    end: at(rows.len() - 1, width - 1),
+                },
+                patch: patch.clone(),
+            });
+        }
+        origin.resize(out.len(), i + 1);
+    }
+    Some((out, origin))
+}
+
+/// Points the trace and the error of a [`lower`]ed batch back at the caller's edits.
+pub(crate) fn restore_indices<T>(
+    w: &mut WorkingParts,
+    result: Result<T, Keyed>,
+    origin: &[usize],
+) -> Result<T, Keyed> {
+    for event in w.trace.iter_mut().flat_map(|t| &mut t.events) {
+        let (TraceEvent::Sorted { index, .. } | TraceEvent::ValidationsRemoved { index, .. }) =
+            event;
+        *index = origin[*index - 1];
+    }
+    result.map_err(|mut e| {
+        if let XlsxError::BatchError { index, .. }
+        | XlsxError::ValidationFailed { index, .. }
+        | XlsxError::MergeDataLoss { index, .. } = &mut *e.error
+        {
+            *index = origin[*index - 1];
+        }
+        e
+    })
+}
+
+fn cells_only(edits: &[XlsxEdit]) -> bool {
+    (edits.iter()).all(|e| matches!(e, XlsxEdit::Set { .. } | XlsxEdit::Clear { .. }))
 }
 
 fn target(edit: &XlsxEdit) -> Result<(u32, CellRange), XlsxError> {
@@ -485,6 +595,14 @@ pub(crate) struct Targets {
 }
 
 impl Targets {
+    /// The cells `edits` wrote, where they are now. The formulas of a table are its own.
+    fn written(&self, edits: &[XlsxEdit]) -> BTreeSet<(u32, CellCoord)> {
+        (self.inputs.iter())
+            .filter(|(_, &i)| !matches!(edits[i - 1], XlsxEdit::Table(_)))
+            .map(|(&k, _)| k)
+            .collect()
+    }
+
     fn cells(&mut self, plan: &Plan, offset: usize) {
         for (&id, writes) in plan {
             for (&c, w) in writes {
@@ -501,8 +619,21 @@ impl Targets {
         new: &XlsxWorkbook,
         edit: &XlsxEdit,
         index: usize,
+        sorted: Option<&(CellRange, BTreeMap<u32, u32>)>,
     ) -> Result<(), XlsxError> {
         use XlsxEdit::*;
+        if let (Sort(s), Some((range, rows))) = (edit, sorted) {
+            // An input keeps its edit when the sort moves its cell.
+            self.inputs = std::mem::take(&mut self.inputs)
+                .into_iter()
+                .map(|((id, mut c), i)| {
+                    if id == s.sheet_id && contains(*range, c) {
+                        c.row = rows.get(&c.row).copied().unwrap_or(c.row);
+                    }
+                    ((id, c), i)
+                })
+                .collect();
+        }
         if let MoveRange {
             src_sheet_id,
             src_range,
@@ -519,7 +650,9 @@ impl Targets {
                 for cell in &wb.parsed[&s.part_path].cells {
                     if contains(r, cell.coord) {
                         self.touched.insert((s.name.clone(), cell.coord));
-                        if validate {
+                        if validate && sorted.is_some() {
+                            self.inputs.entry((id, cell.coord)).or_insert(index);
+                        } else if validate {
                             self.inputs.insert((id, cell.coord), index);
                         }
                     }
@@ -669,7 +802,7 @@ impl XlsxWorkbook {
         let (targets, plan) = if let Some(targets) = staged {
             (targets, Plan::new())
         } else {
-            let plan = self.plan(edits, opts, true)?;
+            let plan = self.plan(edits, opts, true, false)?;
             let mut targets = Targets::default();
             targets.cells(&plan, 0);
             (targets, plan)
@@ -702,6 +835,75 @@ impl XlsxWorkbook {
         Ok(self.execute_in(&mut w, edits, supplied, defer, clear_defer, opts, inverse)?)
     }
 
+    /// Whether the batch is staged edit by edit and evaluated once on the final grid. Pass
+    /// [`Self::apply_in_memory`] an empty diff for such a batch. Otherwise it only writes cells,
+    /// and a [`calc::CalcSession`](crate::calc) may evaluate it first.
+    pub fn requires_sequential_stage(
+        &self,
+        edits: &[XlsxEdit],
+        opts: EditOptions,
+    ) -> Result<bool, XlsxError> {
+        let mut w = WorkingParts::new(&self.package);
+        if let Some((lowered, origin)) = lower(edits) {
+            let result = self.sequential(&mut w, &lowered, opts);
+            return Ok(restore_indices(&mut w, result, &origin)?);
+        }
+        Ok(self.sequential(&mut w, edits, opts)?)
+    }
+
+    /// Structural edits, and clears that remove links, notes or rules, change other parts too.
+    fn sequential(
+        &self,
+        w: &mut WorkingParts,
+        edits: &[XlsxEdit],
+        opts: EditOptions,
+    ) -> Result<bool, Keyed> {
+        if !cells_only(edits) {
+            return Ok(true);
+        }
+        let traced = w.trace.is_some();
+        for (i, e) in edits.iter().enumerate() {
+            clear_links(w, self, e, opts.force_unprotect)
+                .map_err(|err| self.cell_edit_error(traced, i, e, err))?;
+            if !w.parts.is_empty() {
+                break;
+            }
+        }
+        let sequential = !w.parts.is_empty();
+        w.parts.clear();
+        w.dirty.clear();
+        // Staging applies and records these clears again.
+        if let Some(trace) = &mut w.trace {
+            trace.events.clear();
+        }
+        Ok(sequential)
+    }
+
+    /// The workbook as `edits` leave it, for planning later edits of the same batch. Values are
+    /// not checked against data validation, since a later sort can still move them, and results
+    /// are only evaluated where a sort or filter needs them. Locks and object limits apply.
+    pub fn staged_view(
+        &self,
+        edits: &[XlsxEdit],
+        defer: bool,
+        opts: EditOptions,
+    ) -> Result<Self, XlsxError> {
+        let mut w = WorkingParts::new(&self.package);
+        w.keys.defer = defer;
+        let (lowered, origin) =
+            lower(edits).unwrap_or_else(|| (edits.to_vec(), (1..=edits.len()).collect()));
+        if !lowered.is_empty() {
+            self.check_signature(opts)?;
+            let staged = self.stage(&mut w, &lowered, opts, true);
+            restore_indices(&mut w, staged.map_err(Keyed::from), &origin)?;
+        }
+        let mut patch = self.part_patch(&w.parts)?;
+        if opts.strip_signatures && self.info.digitally_signed {
+            patch.strip_signatures();
+        }
+        self.reload(&patch)
+    }
+
     /// [`Self::execute`] on a new overlay `w`, which may trace.
     #[allow(clippy::too_many_arguments)]
     fn execute_in<'d>(
@@ -714,54 +916,56 @@ impl XlsxWorkbook {
         opts: EditOptions,
         inverse: bool,
     ) -> Result<Executed<'d>, Keyed> {
+        if let Some((lowered, origin)) = lower(edits) {
+            let supplied = supplied.filter(|d| !inverse || **d != CalcDiff::default());
+            let result = self.execute_in(w, &lowered, supplied, defer, clear_defer, opts, inverse);
+            let mut executed = restore_indices(w, result, &origin)?;
+            for alert in &mut executed.1.outcome.validation_alerts {
+                alert.index = origin[alert.index - 1];
+            }
+            return Ok(executed);
+        }
         if !edits.is_empty() || (clear_defer && self.full_calc_on_load) {
             self.check_signature(opts)?;
         }
-        let mut sequential = edits
-            .iter()
-            .any(|e| !matches!(e, XlsxEdit::Set { .. } | XlsxEdit::Clear { .. }));
-        if !sequential {
-            let traced = w.trace.is_some();
-            for (i, e) in edits.iter().enumerate() {
-                clear_links(w, self, e, opts.force_unprotect)
-                    .map_err(|err| self.cell_edit_error(traced, i, e, err))?;
-                if !w.parts.is_empty() {
-                    break;
-                }
-            }
-            sequential = !w.parts.is_empty();
-            w.parts.clear();
-            w.dirty.clear();
-            // Staging applies and records these clears again.
-            if let Some(trace) = &mut w.trace {
-                trace.events.clear();
-            }
-        }
+        let sequential = self.sequential(w, edits, opts)?;
+        let deferred = supplied.map_or(defer || cfg!(not(feature = "calc")), |d| d.deferred);
         #[cfg(not(feature = "calc"))]
         let supplied = supplied.filter(|d| !inverse || **d != CalcDiff::default());
         let mut targets;
         let mut axis_cleared = false;
         let mut staged_live = None;
         let (mut batch, diff) = if sequential {
+            w.keys.defer = deferred || cfg!(not(feature = "calc"));
             let (live, staged, changes) = self.stage(w, edits, opts, inverse || edits.len() > 1)?;
             targets = changes;
             let live = &*staged_live.insert(live);
             let policy = batch_calc_policy(edits, live);
             let (diff, trusted) = match supplied.filter(|d| !inverse || **d != CalcDiff::default())
             {
+                Some(d) if cells_only(edits) => {
+                    // The caller evaluated against `self`, before staging split any spill.
+                    let verified = self.verified_spills(self, live, w, edits, d, opts, true)?;
+                    let mut trusted = verified.unwrap_or_default();
+                    for s in &self.info.sheets {
+                        let stored = self.array_ranges(s.sheet_id).into_iter();
+                        trusted.extend(stored.filter(|a| a.2).map(|a| (s.sheet_id, a.0, a.1)));
+                    }
+                    (self.rejoin(live, d)?, Some(trusted))
+                }
                 Some(d) => (
                     Cow::Borrowed(d),
-                    self.verified_spills(live, w, edits, d, opts, true)?,
+                    self.verified_spills(live, live, w, edits, d, opts, true)?,
                 ),
                 None => {
                     #[cfg(feature = "calc")]
                     let d = if defer {
-                        self.deferred(live, edits, policy, None)
+                        self.deferred(live, edits, policy)
                     } else {
                         crate::calc::evaluate_working(self, live, w, edits, policy, false)?.0
                     };
                     #[cfg(not(feature = "calc"))]
-                    let d = self.deferred(live, edits, policy, None);
+                    let d = self.deferred(live, edits, policy);
                     let trusted = Some(spill_ranges(&d));
                     (Cow::Owned(d), trusted)
                 }
@@ -778,19 +982,33 @@ impl XlsxWorkbook {
             batch.outcome.edited = staged.edited;
             batch.outcome.objects = staged.objects;
             batch.outcome.recalculated.extend(staged.recalculated);
-            batch.outcome.calc_chain_removed |= staged.calc_chain_removed;
+            (batch.outcome.recalculated).append(&mut w.keys.recalculated);
+            batch.outcome.calc_chain_removed |=
+                staged.calc_chain_removed || w.keys.calc_chain_removed;
+            // A full evaluation has refilled every result that a sort or filter key made stale.
+            let mut stale = std::mem::take(&mut w.keys.cleared);
+            if policy == CalcPolicy::Full && supplied.is_none() {
+                stale.clear();
+            }
+            for u in diff.updates.iter().filter(|u| u.value.is_some()) {
+                stale.remove(&(u.sheet_id, u.coord));
+            }
+            if !stale.is_empty() {
+                self.request_recalc(w)?;
+                batch.outcome.deferred_recalc = true;
+            }
             (batch, diff)
         } else {
-            let plan = self.plan(edits, opts, inverse)?;
+            let plan = self.plan(edits, opts, inverse, deferred)?;
             targets = Targets::default();
             targets.cells(&plan, 0);
             let (diff, trusted) = match supplied {
                 Some(d) => (
                     Cow::Borrowed(d),
-                    self.verified_spills(self, w, edits, d, opts, false)?,
+                    self.verified_spills(self, self, w, edits, d, opts, false)?,
                 ),
                 None => {
-                    let d = self.calculate(edits, &plan, defer, w.trace.is_some())?;
+                    let d = self.calculate(edits, &plan, defer, w.trace.is_some(), opts)?;
                     let trusted = Some(spill_ranges(&d));
                     (Cow::Owned(d), trusted)
                 }
@@ -850,10 +1068,105 @@ impl XlsxWorkbook {
         Ok((patch, batch, diff))
     }
 
+    /// Makes Excel recalculate the workbook when it opens it.
+    fn request_recalc(&self, w: &mut WorkingParts) -> Result<(), XlsxError> {
+        let xml = w.xml(&self.workbook_part)?;
+        let updated = calc_on_load(&xml, true)?;
+        if xml != updated {
+            w.put(&self.workbook_part, updated);
+        }
+        Ok(())
+    }
+
+    /// Writes key results into the overlay and keeps what they changed for the outcome.
+    #[cfg(feature = "calc")]
+    pub(crate) fn write_results(
+        &self,
+        w: &mut WorkingParts,
+        diff: &CalcDiff,
+        opts: EditOptions,
+    ) -> Result<(), XlsxError> {
+        let spills = spill_ranges(diff);
+        let out = self
+            .write_plan(w, Plan::new(), diff, opts, false, true, Some(&spills))?
+            .outcome;
+        w.keys.recalculated.extend(out.recalculated);
+        w.keys.calc_chain_removed |= out.calc_chain_removed;
+        Ok(())
+    }
+
+    /// The same staged workbook again, sharing its parsed sheets.
+    #[cfg(feature = "calc")]
+    pub(crate) fn share(&self, w: &WorkingParts) -> Result<Self, XlsxError> {
+        reader::reload_working(self, w, &BTreeSet::new(), false)
+    }
+
+    /// Staging ends a spill as soon as an edit writes into it, but a diff evaluated against
+    /// `self` leaves out what stays the same. Adds that back: the followers inside the final
+    /// range of each anchor, and the anchor itself when no written value is left in its spill.
+    fn rejoin<'d>(&self, live: &Self, diff: &'d CalcDiff) -> Result<Cow<'d, CalcDiff>, XlsxError> {
+        if diff.deferred {
+            return Ok(Cow::Borrowed(diff));
+        }
+        let mut out = diff.clone();
+        for s in &self.info.sheets {
+            let id = s.sheet_id;
+            let was = &self.parsed[&s.part_path];
+            let now = &live.parsed[&live.sheet(id)?.part_path];
+            let written = |c| now.cell(c).is_some_and(deps::filled);
+            let given: BTreeSet<_> = (diff.updates.iter().map(|u| (u.sheet_id, u.coord)))
+                .chain(diff.cleared_spills.iter().copied())
+                .collect();
+            for (anchor, old, dynamic) in self.array_ranges(id) {
+                let kind = |d: &ParsedSheet| d.cell(anchor).and_then(|c| c.formula_kind);
+                if !dynamic || old.is_single() || kind(was) == kind(now) {
+                    continue;
+                }
+                // Staging already emptied these; clearing one again would need its lock.
+                out.cleared_spills
+                    .retain(|&(i, c)| i != id || !contains(old, c) || written(c));
+                let followers = || was.cells_in(old).filter(|c| c.coord != anchor);
+                let own = |u: &&CalcCellUpdate| (u.sheet_id, u.coord) == (id, anchor);
+                let mut restore = |c: &RawCell| -> Result<(), XlsxError> {
+                    let is_anchor = c.coord == anchor;
+                    let value = reader::cell_value(self, &s.part_path, c)?;
+                    out.updates.push(CalcCellUpdate {
+                        owner_anchor: (!is_anchor).then_some(anchor),
+                        array_range: is_anchor.then_some(old),
+                        dynamic_array: true,
+                        ..cache(id, c.coord, Some(value))
+                    });
+                    Ok(())
+                };
+                let range = match diff.updates.iter().find(own) {
+                    Some(u) => u.array_range.filter(|_| u.dynamic_array),
+                    None => {
+                        let kept = matches!(kind(now), Some(FormulaKind::DynamicArray { .. }))
+                            && !given.contains(&(id, anchor))
+                            && !followers().any(|c| written(c.coord));
+                        if let Some(c) = was.cell(anchor).filter(|_| kept) {
+                            restore(c)?;
+                        }
+                        kept.then_some(old)
+                    }
+                };
+                for c in followers().filter(|c| deps::filled(c)) {
+                    let inside = range.is_some_and(|r| contains(r, c.coord));
+                    if inside && !written(c.coord) && !given.contains(&(id, c.coord)) {
+                        restore(c)?;
+                    }
+                }
+            }
+        }
+        Ok(Cow::Owned(out))
+    }
+
     /// Spill ranges a supplied diff may use to claim locked cells, from an independent
-    /// evaluation; `None` when it claims nothing beyond the stored arrays.
+    /// evaluation; `None` when it claims nothing beyond the arrays `stored` has.
+    #[allow(clippy::too_many_arguments)]
     fn verified_spills(
         &self,
+        stored: &Self,
         live: &Self,
         w: &WorkingParts,
         edits: &[XlsxEdit],
@@ -861,7 +1174,7 @@ impl XlsxWorkbook {
         opts: EditOptions,
         sequential: bool,
     ) -> Result<Option<Vec<Spill>>, Keyed> {
-        if opts.force_unprotect || !live.claims_spill(diff) {
+        if opts.force_unprotect || !stored.claims_spill(diff) {
             return Ok(None);
         }
         #[cfg(feature = "calc")]
@@ -876,7 +1189,7 @@ impl XlsxWorkbook {
         };
         #[cfg(not(feature = "calc"))]
         let engine = {
-            let _ = (w, edits, sequential);
+            let _ = (live, w, edits, sequential);
             CalcDiff::default()
         };
         Ok(Some(spill_ranges(&engine)))
@@ -930,26 +1243,35 @@ impl XlsxWorkbook {
             added_parts: vec![],
         };
         let mut targets = Targets::default();
-        let reapply = edits
-            .iter()
-            .any(|e| matches!(e, Filter(FilterEdit::Reapply { .. })));
+        let reads_keys = |e: &XlsxEdit| matches!(e, Filter(_) | Sort(_) | Table(_));
+        let filters = edits.iter().any(reads_keys);
+        if filters {
+            w.keys.base = Some(reader::reload_working(self, w, &BTreeSet::new(), false)?);
+        }
         let mut i = 0;
         while i < edits.len() {
             let live = current.as_ref().unwrap_or(self);
             let e = &edits[i];
             // Independent cell edits share one plan and one reload.
-            let run = if reapply {
-                1
-            } else {
-                live.cell_run(&edits[i..])
-            };
+            let run = live.cell_run(&edits[i..]);
             let mut failed = i;
             let step = (|| {
                 w.dirty.clear();
                 w.edit = i + 1;
+                if filters && cells_only(&edits[i..i + run]) {
+                    // Rows are hidden by the values from before the batch changes them.
+                    for (id, _) in edits[i..i + run].iter().filter_map(|e| target(e).ok()) {
+                        let filtered = live
+                            .sheet(id)
+                            .is_ok_and(|s| !live.parsed[&s.part_path].view.auto_filters.is_empty());
+                        if filtered {
+                            sort_filter::snapshot(w, live, id, &mut reasons)?;
+                        }
+                    }
+                }
                 if run > 1 {
                     let batch = &edits[i..i + run];
-                    let plan = live.plan(batch, opts, indexed).map_err(|mut err| {
+                    let plan = live.plan(batch, opts, indexed, true).map_err(|mut err| {
                         if let XlsxError::BatchError { index, .. } = &mut err {
                             *index += i;
                         }
@@ -973,21 +1295,13 @@ impl XlsxWorkbook {
                     return Ok(next);
                 }
                 live.check_objects(w, e, opts)?;
+                if reads_keys(e) {
+                    w.keys.written = targets.written(edits);
+                }
+                let mut sorted = None;
                 match e {
-                    Set { sheet_id, .. } | Clear { sheet_id, .. } => {
-                        let plan = live.plan(std::slice::from_ref(e), opts, false)?;
-                        if reapply
-                            && !live.parsed[&live.sheet(*sheet_id)?.part_path]
-                                .view
-                                .auto_filters
-                                .is_empty()
-                        {
-                            if let std::collections::btree_map::Entry::Vacant(v) =
-                                reasons.entry(*sheet_id)
-                            {
-                                v.insert(sort_filter::infer_working(w, live, *sheet_id)?);
-                            }
-                        }
+                    Set { .. } | Clear { .. } => {
+                        let plan = live.plan(std::slice::from_ref(e), opts, false, true)?;
                         targets.cells(&plan, i);
                         let out = live
                             .write_plan(w, plan, &CalcDiff::default(), opts, false, false, None)?
@@ -1042,12 +1356,7 @@ impl XlsxWorkbook {
                             Sort(s) => s.sheet_id,
                             _ => unreachable!(),
                         };
-                        let r = match reasons.entry(id) {
-                            std::collections::btree_map::Entry::Vacant(v) => {
-                                v.insert(sort_filter::infer_working(w, live, id)?)
-                            }
-                            std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
-                        };
+                        let r = sort_filter::snapshot(w, live, id, &mut reasons)?;
                         match e {
                             Filter(f) => sort_filter::apply_filter_edit(w, live, f, r, opts)?,
                             Sort(s) => {
@@ -1057,11 +1366,31 @@ impl XlsxWorkbook {
                                     index,
                                     sheet_id: id,
                                     range,
-                                    row_map,
+                                    row_map: row_map.clone(),
                                 });
+                                sorted = Some((range, row_map));
                             }
                             _ => unreachable!(),
                         }
+                    }
+                    Table(t) => {
+                        let staged = tables::release_filter(w, live, t, &mut reasons, opts)?;
+                        let live = staged.as_ref().unwrap_or(live);
+                        let (cells, change) = tables::apply_table_edit(w, live, t)?;
+                        outcome.objects.push(change);
+                        let live = reader::reload_working(live, w, &w.dirty, w.sst_items_changed)?;
+                        let plan = live.plan(&cells, opts, false, false)?;
+                        for (&id, writes) in &plan {
+                            let writes = writes.iter().filter(|(_, w)| w.replace);
+                            targets
+                                .inputs
+                                .extend(writes.map(|(&c, _)| ((id, c), i + 1)));
+                        }
+                        let out = live
+                            .write_plan(w, plan, &CalcDiff::default(), opts, false, false, None)?
+                            .outcome;
+                        outcome.calc_chain_removed |= out.calc_chain_removed;
+                        outcome.edited.extend(out.edited);
                     }
                     RawSet(op) => {
                         crate::raw::raw_set(w, live, i, op, opts)?;
@@ -1077,7 +1406,7 @@ impl XlsxWorkbook {
                 }
                 let mut next = reader::reload_working(live, w, &w.dirty, w.sst_items_changed)?;
                 next.manual_rows.clone_from(&live.manual_rows);
-                targets.structural(live, &next, e, i + 1)?;
+                targets.structural(live, &next, e, i + 1, sorted.as_ref())?;
                 Ok::<_, XlsxError>(next)
             })();
             let (at, failed) = (failed, &edits[failed]);
@@ -1106,13 +1435,16 @@ impl XlsxWorkbook {
             w.sst_items_changed = false;
             i += run;
         }
+        w.keys.written = targets.written(edits);
         Ok((current.unwrap(), outcome, targets))
     }
 
     /// How many leading edits are `Set` or `Clear` on disjoint ranges that touch no array
     /// formula, so that one plan gives the same result as applying them in turn.
     fn cell_run(&self, edits: &[XlsxEdit]) -> usize {
-        let mut seen: Vec<(u32, CellRange)> = vec![];
+        let mut count = 0;
+        let mut cells: BTreeSet<(u32, CellCoord)> = BTreeSet::new();
+        let mut areas: Vec<(u32, CellRange)> = vec![];
         let mut arrays = BTreeMap::<u32, Vec<CellRange>>::new();
         let overlap = |a: CellRange, b: CellRange| {
             a.start.row <= b.end.row
@@ -1131,13 +1463,19 @@ impl XlsxWorkbook {
             if self.sheet(id).is_err()
                 || !r.is_valid()
                 || arrays.iter().any(|&a| overlap(a, r))
-                || seen.iter().any(|&(s, a)| s == id && overlap(a, r))
+                || areas.iter().any(|&(s, a)| s == id && overlap(a, r))
+                || (cells.range((id, r.start)..=(id, r.end))).any(|&(_, c)| contains(r, c))
             {
                 break;
             }
-            seen.push((id, r));
+            if r.is_single() {
+                cells.insert((id, r.start));
+            } else {
+                areas.push((id, r));
+            }
+            count += 1;
         }
-        seen.len().max(1)
+        count.max(1)
     }
 
     fn check_objects(
@@ -1167,7 +1505,13 @@ impl XlsxWorkbook {
             )
             | Sparkline(
                 SparklineEdit::Upsert { sheet_id, .. } | SparklineEdit::Delete { sheet_id, .. },
-            ) => (*sheet_id, |p| p.objects),
+            )
+            | Table(TableEdit::Add { sheet_id, .. }) => (*sheet_id, |p| p.objects),
+            Table(
+                TableEdit::Update { name, .. }
+                | TableEdit::Resize { name, .. }
+                | TableEdit::Delete { name },
+            ) => (tables::find(self, name)?.sheet_id, |p| p.objects),
             ConditionalFormat(
                 RuleEdit::Upsert { sheet_id, .. }
                 | RuleEdit::Delete { sheet_id, .. }
@@ -1418,6 +1762,7 @@ impl XlsxWorkbook {
         edits: &[XlsxEdit],
         opts: EditOptions,
         indexed: bool,
+        detach: bool,
     ) -> Result<Plan, XlsxError> {
         if !edits.is_empty() {
             self.check_signature(opts)?;
@@ -1500,17 +1845,18 @@ impl XlsxWorkbook {
             result.map_err(|err| self.edit_error(indexed, i, id, range, err))?;
         }
         for (&id, writes) in &mut plan {
+            let data = &self.parsed[&self.sheet(id)?.part_path];
             for (anchor, range, dynamic) in self.array_ranges(id) {
                 if dynamic && writes.get(&anchor).is_some_and(|a| a.replace) {
-                    for cell in &self.parsed[&self.sheet(id)?.part_path].cells {
-                        if contains(range, cell.coord) {
-                            let w = writes.entry(cell.coord).or_default();
-                            if !w.replace {
-                                w.replace = true;
-                                w.value = Some(CellValue::Empty);
-                            }
-                        }
-                    }
+                    empty_followers(writes, data, anchor, range);
+                } else if dynamic && detach && overwritten(writes, anchor, range) {
+                    // The spill ends here, or reopening the file would take the new content for
+                    // one of its results. The formula stays and spills again when evaluated.
+                    empty_followers(writes, data, anchor, range);
+                    let w = writes.entry(anchor).or_default();
+                    w.array = Some(CellRange::single(anchor));
+                    w.dynamic = true;
+                    w.value = Some(CellValue::Empty);
                 }
             }
             let sheet = self.sheet(id)?;
@@ -1581,7 +1927,7 @@ impl XlsxWorkbook {
         diff: &CalcDiff,
         opts: EditOptions,
         trusted: Option<&[Spill]>,
-    ) -> Result<(), Keyed> {
+    ) -> Result<bool, Keyed> {
         let mut at = None;
         self.merge_updates(plan, diff, opts, trusted, &mut at)
             .map_err(|error| match at {
@@ -1590,7 +1936,8 @@ impl XlsxWorkbook {
             })
     }
 
-    /// `at` is the formula cell of the update being merged.
+    /// `at` is the formula cell of the update being merged. Returns whether a spill lost its
+    /// result without the diff giving a new one.
     fn merge_updates(
         &self,
         plan: &mut Plan,
@@ -1598,7 +1945,7 @@ impl XlsxWorkbook {
         opts: EditOptions,
         trusted: Option<&[Spill]>,
         at: &mut Option<(u32, CellCoord)>,
-    ) -> Result<(), XlsxError> {
+    ) -> Result<bool, XlsxError> {
         let trusted = trusted.unwrap_or_default();
         // The stored arrays of each protected sheet the diff writes.
         let protected: BTreeSet<u32> = (diff.updates.iter().map(|u| u.sheet_id))
@@ -1670,7 +2017,10 @@ impl XlsxWorkbook {
                         *a == u.coord && contains(*e, r.start) && contains(*e, r.end)
                     })
                 });
-                if owner.is_none() && grown && !trusted.contains(&(u.sheet_id, u.coord, r)) {
+                let known = (trusted.iter()).any(|&(id, a, t)| {
+                    (id, a) == (u.sheet_id, u.coord) && contains(t, r.start) && contains(t, r.end)
+                });
+                if owner.is_none() && grown && !known {
                     for part in beside(r, u.coord) {
                         self.check_target(u.sheet_id, part, opts, ClearKind::Contents)?;
                     }
@@ -1707,6 +2057,46 @@ impl XlsxWorkbook {
             w.value = Some(u.value.clone().unwrap_or(CellValue::Empty));
         }
         *at = None;
+        let mut detached = false;
+        let given: BTreeSet<_> = (diff.updates.iter().map(|u| (u.sheet_id, u.coord)))
+            .chain(diff.cleared_spills.iter().copied())
+            .collect();
+        for (&id, writes) in plan.iter_mut().filter(|_| !diff.deferred) {
+            let data = &self.parsed[&self.sheet(id)?.part_path];
+            for (anchor, old, dynamic) in self.array_ranges(id) {
+                let own = writes.get(&anchor);
+                if !dynamic || old.is_single() || own.is_some_and(|w| w.restore.is_some()) {
+                    continue;
+                }
+                let range = match own {
+                    Some(w) if w.replace || w.array.is_some() => w.array,
+                    _ if overwritten(writes, anchor, old) => {
+                        empty_followers(writes, data, anchor, old);
+                        let w = writes.entry(anchor).or_default();
+                        w.array = Some(CellRange::single(anchor));
+                        w.dynamic = true;
+                        detached |= w.value.is_none();
+                        w.value.get_or_insert(CellValue::Empty);
+                        continue;
+                    }
+                    _ => Some(old),
+                };
+                // A follower that keeps its value is not in the diff: it must stay in the file.
+                let Some(range) = range else { continue };
+                for (&c, w) in writes.range_mut(old.start..=old.end) {
+                    if c != anchor
+                        && contains(old, c)
+                        && contains(range, c)
+                        && !given.contains(&(id, c))
+                        && w.replace
+                        && !w.fills()
+                    {
+                        w.replace = false;
+                        w.value = None;
+                    }
+                }
+            }
+        }
         for (&id, writes) in plan.iter_mut() {
             let cells = &self.parsed[&self.sheet(id)?.part_path].cells;
             // The reader has already validated each master and translated its followers.
@@ -1728,7 +2118,7 @@ impl XlsxWorkbook {
                 }
             }
         }
-        Ok(())
+        Ok(detached)
     }
 
     fn calculate(
@@ -1737,6 +2127,7 @@ impl XlsxWorkbook {
         plan: &Plan,
         defer: bool,
         indexed: bool,
+        opts: EditOptions,
     ) -> Result<CalcDiff, Keyed> {
         if !edits.iter().any(changes_contents) {
             return Ok(CalcDiff::default());
@@ -1746,155 +2137,46 @@ impl XlsxWorkbook {
             return crate::calc::evaluate_cells(self, edits, indexed);
         }
         let _ = (defer, indexed);
-        let mut diff = self.deferred(self, edits, batch_calc_policy(edits, self), Some(plan));
+        // What depends on the edit is decided on the cells as the edit leaves them.
+        let mut w = WorkingParts::new(&self.package);
+        let pending = self.plan(edits, opts, false, true)?;
+        self.write_plan(
+            &mut w,
+            pending,
+            &CalcDiff::default(),
+            opts,
+            false,
+            false,
+            None,
+        )?;
+        let live = reader::reload_working(self, &w, &w.dirty, w.sst_items_changed)?;
+        let mut diff = self.deferred(&live, edits, batch_calc_policy(edits, self));
         keep_replaced(&mut diff, plan);
         Ok(diff)
     }
 
-    fn deferred(
-        &self,
-        live: &Self,
-        edits: &[XlsxEdit],
-        policy: CalcPolicy,
-        plan: Option<&Plan>,
-    ) -> CalcDiff {
+    /// Clears every result the batch may change instead of evaluating it.
+    fn deferred(&self, live: &Self, edits: &[XlsxEdit], policy: CalcPolicy) -> CalcDiff {
         if policy == CalcPolicy::None {
             return CalcDiff::default();
         }
-        let mut dirty = BTreeSet::new();
-        let mut formulas = Vec::new();
-        let mut arrays = Vec::new();
-        let tables: BTreeMap<_, _> = (live.info.sheets.iter())
-            .flat_map(|s| {
-                let names = &live.parsed[&s.part_path].table_names;
-                names
-                    .iter()
-                    .map(|(n, r)| (n.to_lowercase(), (s.name.clone(), *r)))
-            })
-            .collect();
-        let visibility = edits.iter().any(|e| {
+        let graph = deps::Graph::new(live);
+        let mut dirty = graph.changes(self);
+        let hides = |e: &XlsxEdit| {
             matches!(
                 e,
                 XlsxEdit::Filter(_)
                     | XlsxEdit::Rows(AxisEdit::SetHidden { .. } | AxisEdit::SetCollapsed { .. })
             )
-        });
-        for s in &live.info.sheets {
-            let id = s.sheet_id;
-            let mut old = BTreeMap::new();
-            if let Some(plan) = plan {
-                if let Some(writes) = plan.get(&id) {
-                    dirty.extend(
-                        writes
-                            .iter()
-                            .filter(|(_, w)| w.replace)
-                            .map(|(&c, _)| (id, c)),
-                    );
-                }
-            } else if let Ok(o) = self.sheet(id) {
-                for c in &self.parsed[&o.part_path].cells {
-                    old.insert(c.coord, c);
-                }
-            }
-            let d = &live.parsed[&s.part_path];
-            for c in &d.cells {
-                let key = (id, c.coord);
-                if plan.is_none()
-                    && old.remove(&c.coord).is_none_or(|a| {
-                        a.formula != c.formula
-                            || a.v != c.v
-                            || a.inline != c.inline
-                            || a.t != c.t
-                            // the item behind an index can change as well
-                            || crate::raw::shared_text(self, a) != crate::raw::shared_text(live, c)
-                    })
-                {
-                    dirty.insert(key);
-                }
-                if let Some(f) = &c.formula {
-                    if visibility && visibility_formula(f) {
-                        dirty.insert(key);
-                    }
-                    // Stored followers of a resized array or spill would keep stale values.
-                    if let Some(
-                        FormulaKind::ArrayCse { ref_range: Some(r) }
-                        | FormulaKind::DynamicArray {
-                            ref_range: Some(r), ..
-                        },
-                    ) = c.formula_kind
-                    {
-                        let followers: Vec<_> = (d.cells_in(r))
-                            .filter(|f| f.coord != c.coord)
-                            .map(|f| (id, f.coord))
-                            .collect();
-                        arrays.push((key, followers));
-                    }
-                    let mut refs = vec![];
-                    let mut collect = |formula: &str| {
-                        crate::coords::references_with_tables(
-                            formula,
-                            &s.name,
-                            &tables,
-                            |name, r| {
-                                if let Some(a) = live
-                                    .info
-                                    .sheets
-                                    .iter()
-                                    .find(|a| crate::coords::same(&a.name, name))
-                                {
-                                    refs.push((a.sheet_id, r))
-                                }
-                            },
-                        )
-                    };
-                    collect(f);
-                    for n in &live.defined_names {
-                        if f.to_lowercase().contains(&n.name.to_lowercase()) {
-                            collect(&n.formula);
-                            if !self.defined_names.contains(n) {
-                                dirty.insert(key);
-                            }
-                        }
-                    }
-                    formulas.push((key, refs));
-                }
-            }
-            dirty.extend(old.keys().map(|&at| (s.sheet_id, at)));
+        };
+        if edits.iter().any(hides) {
+            dirty.extend(graph.visibility());
         }
-        loop {
-            let before = dirty.len();
-            for (key, refs) in &formulas {
-                if refs.iter().any(|&(id, r)| {
-                    dirty
-                        .range((id, r.start)..=(id, r.end))
-                        .any(|&(_, c)| contains(r, c))
-                }) {
-                    dirty.insert(*key);
-                }
-            }
-            for (key, followers) in &arrays {
-                if dirty.contains(key) {
-                    dirty.extend(followers);
-                }
-            }
-            if dirty.len() == before {
-                break;
-            }
-        }
-        let followers = (arrays.into_iter())
-            .filter(|(k, _)| dirty.contains(k))
-            .flat_map(|(_, f)| f);
-        let mut stale: BTreeSet<_> = (formulas.into_iter())
-            .map(|(k, _)| k)
-            .filter(|k| dirty.contains(k))
-            .collect();
-        stale.extend(followers);
+        graph.spread(&mut dirty, &graph.freed(self), &BTreeSet::new());
+        let stale = graph.caches(&dirty).into_iter();
         CalcDiff {
             deferred: true,
-            updates: stale
-                .into_iter()
-                .map(|(id, c)| cache(id, c, None))
-                .collect(),
+            updates: stale.map(|(id, c)| cache(id, c, None)).collect(),
             ..Default::default()
         }
     }
@@ -2238,7 +2520,7 @@ impl XlsxWorkbook {
         }
         // Recalculation may also touch protected sheets that the user didn't select.
         let targets: BTreeSet<_> = plan.keys().copied().collect();
-        self.merge_diff(&mut plan, diff, opts, trusted)?;
+        let detached = self.merge_diff(&mut plan, diff, opts, trusted)?;
         let changed = structural
             || plan
                 .values()
@@ -2256,7 +2538,7 @@ impl XlsxWorkbook {
                 edited: Vec::new(),
                 recalculated: Vec::new(),
                 calc_chain_removed: chain,
-                deferred_recalc: changed && diff.deferred,
+                deferred_recalc: changed && (diff.deferred || detached),
                 validation_alerts: Vec::new(),
                 added_parts: Vec::new(),
             },
@@ -2264,11 +2546,7 @@ impl XlsxWorkbook {
             inverse_calc_diff: CalcDiff::default(),
         };
         if batch.outcome.deferred_recalc {
-            let xml = w.xml(&self.workbook_part)?;
-            let updated = calc_on_load(&xml, true)?;
-            if xml != updated {
-                w.put(&self.workbook_part, updated);
-            }
+            self.request_recalc(w)?;
         }
         let mut edited = Vec::new();
         let mut string_delta = 0;
@@ -2496,7 +2774,7 @@ impl XlsxWorkbook {
             value: value.clone(),
         };
         let opts = EditOptions::default();
-        let plan = self.plan(&[edit], opts, false)?;
+        let plan = self.plan(&[edit], opts, false, false)?;
         if matches!(value, EditValue::Formula(_)) {
             return Err(XlsxError::UncomputableFormula {
                 sheet: sheet.into(),
@@ -2616,7 +2894,7 @@ fn keep_replaced(diff: &mut CalcDiff, plan: &Plan) {
     });
 }
 
-fn cache(sheet_id: u32, coord: CellCoord, value: Option<CellValue>) -> CalcCellUpdate {
+pub(crate) fn cache(sheet_id: u32, coord: CellCoord, value: Option<CellValue>) -> CalcCellUpdate {
     CalcCellUpdate {
         sheet_id,
         coord,

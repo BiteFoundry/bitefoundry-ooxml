@@ -85,8 +85,8 @@ pub(crate) struct ParsedSheet {
     pub(crate) sparklines: OnceLock<Vec<(SparklineGroupInfo, crate::charts::SparklineAxes)>>,
     pub(crate) hyperlinks: OnceLock<Vec<HyperlinkInfo>>,
     pub(crate) table_paths: Vec<String>,
-    /// Each table's `name` and `displayName` with its `ref`.
-    pub(crate) table_names: Vec<(String, CellRange)>,
+    /// The tables with a `ref`, in relationship order.
+    pub(crate) tables: Vec<TableInfo>,
     pub(crate) rels_path: String,
     pub(crate) comment_paths: Vec<String>,
 }

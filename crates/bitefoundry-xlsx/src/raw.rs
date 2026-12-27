@@ -151,6 +151,11 @@ pub(crate) fn changed_cells(
             continue;
         };
         let after = &new.parsed[&s.part_path];
+        if std::sync::Arc::ptr_eq(before, after)
+            && std::sync::Arc::ptr_eq(&old.shared_strings, &new.shared_strings)
+        {
+            continue;
+        }
         for (a, a_book, b, b_book) in [(before, old, after, new), (after, new, before, old)] {
             for c in &a.cells {
                 if b.cell(c.coord).map(|d| stored(b_book, d)) != Some(stored(a_book, c)) {

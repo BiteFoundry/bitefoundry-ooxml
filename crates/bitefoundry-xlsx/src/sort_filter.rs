@@ -1,4 +1,5 @@
 use crate::coords::{contains, range_text, transform_formula_at, TransformKind};
+use crate::deps::refresh_keys;
 use crate::reader::{self, attr, flag, number, rel_kind, walk, ParsedSheet, RawCell};
 use crate::struct_edit::{insert_worksheet_child_ordered, WorkingParts};
 use crate::styles::StylesTable;
@@ -412,20 +413,20 @@ pub(crate) fn read_tables(
             }
             let part = resolve_rel_target(sheet, &rel.target)?;
             let mut filter = FilterReader::default();
-            let mut names = vec![];
+            let mut table = None;
             walk(&part, &package.xml(&part)?, |path, node| {
                 if let Some(e) = node.tag {
-                    if path == "/table" {
-                        let range = attr(&part, e, "ref")?.as_deref().and_then(CellRange::parse);
-                        for name in [attr(&part, e, "name")?, attr(&part, e, "displayName")?] {
-                            names.extend(name.zip(range));
-                        }
-                    }
+                    crate::tables::read(&part, path, e, &mut table)?;
                     filter.read(&part, path, e)?;
                 }
                 Ok(())
             })?;
-            data.table_names.extend(names);
+            data.tables.extend(table.map(|t| TableInfo {
+                sheet_id: data.view.sheet_id,
+                sheet: data.view.name.clone(),
+                rel_id: rel.id.clone(),
+                ..t
+            }));
             filter.finish(&mut data.view, FilterOwner::Table { rel_id: rel.id });
             data.table_paths.push(part);
         }
@@ -695,11 +696,20 @@ pub(crate) fn evaluate_filter_hidden_rows(
 pub fn infer_hidden_reasons(wb: &XlsxWorkbook, sheet_id: u32) -> Result<HiddenRowReasons> {
     infer_working(&WorkingParts::new(&wb.package), wb, sheet_id)
 }
-pub(crate) fn infer_working(
+/// Why the rows of a sheet are hidden, found once before the batch first changes them.
+pub(crate) fn snapshot<'r>(
     w: &WorkingParts,
     wb: &XlsxWorkbook,
-    sheet_id: u32,
-) -> Result<HiddenRowReasons> {
+    id: u32,
+    reasons: &'r mut BTreeMap<u32, HiddenRowReasons>,
+) -> Result<&'r mut HiddenRowReasons> {
+    use std::collections::btree_map::Entry;
+    Ok(match reasons.entry(id) {
+        Entry::Vacant(v) => v.insert(infer_working(w, wb, id)?),
+        Entry::Occupied(o) => o.into_mut(),
+    })
+}
+fn infer_working(w: &WorkingParts, wb: &XlsxWorkbook, sheet_id: u32) -> Result<HiddenRowReasons> {
     let part = &sheet(wb, sheet_id)?.part_path;
     let d = &wb.parsed[part];
     let view = &d.view;
@@ -920,6 +930,7 @@ struct Table {
     path: String,
     xml: String,
     range: CellRange,
+    header: u32,
     totals: u32,
 }
 
@@ -957,13 +968,15 @@ impl<'a> Target<'a> {
                         let ns = elements(&xml)?;
                         let range = ref_range(&ns[0], &xml)
                             .ok_or_else(|| unsupported(format!("missing table ref in {path}")))?;
-                        let totals = xml::attr(ns[0].open(&xml), "totalsRowCount")
-                            .and_then(|s| s.parse().ok())
-                            .unwrap_or(0);
+                        let count =
+                            |key| xml::attr(ns[0].open(&xml), key).and_then(|s| s.parse().ok());
+                        let header = count("headerRowCount").unwrap_or(1);
+                        let totals = count("totalsRowCount").unwrap_or(0);
                         tables.push(Table {
                             path,
                             xml,
                             range,
+                            header,
                             totals,
                             owner: FilterOwner::Table { rel_id: rel.id },
                         })
@@ -1054,6 +1067,19 @@ impl<'a> Target<'a> {
         Ok(())
     }
 
+    /// The AutoFilters of `d`, whose range may or may not include the totals of its table.
+    fn filters(&self, d: &ParsedSheet) -> Vec<AutoFilterMeta> {
+        let mut filters = d.view.auto_filters.clone();
+        // Some producers already omit the totals band from autoFilter@ref.
+        for f in &mut filters {
+            if let Some(t) = self.tables.iter().find(|t| t.owner == f.owner) {
+                let end = t.range.end.row.saturating_sub(t.totals);
+                f.totals_row_count = f.range.end.row.saturating_sub(end);
+            }
+        }
+        filters
+    }
+
     fn filtered(
         &self,
         wb: &XlsxWorkbook,
@@ -1068,15 +1094,62 @@ impl<'a> Target<'a> {
             None,
             true,
         )?;
-        let mut filters = d.view.auto_filters.clone();
-        // Some producers already omit the totals band from autoFilter@ref.
-        for f in &mut filters {
-            if let Some(t) = self.tables.iter().find(|t| t.owner == f.owner) {
-                let end = t.range.end.row.saturating_sub(t.totals);
-                f.totals_row_count = f.range.end.row.saturating_sub(end);
+        evaluate_filter_hidden_rows(&self.filters(d), &cells, &d.view.hidden_rows, stored)
+    }
+
+    fn flush(&self, w: &mut WorkingParts) -> Result {
+        for t in &self.tables {
+            if w.xml(&t.path)? != t.xml {
+                w.put(&t.path, t.xml.as_str());
             }
         }
-        evaluate_filter_hidden_rows(&filters, &cells, &d.view.hidden_rows, stored)
+        if w.xml(&self.info.part_path)? != self.xml {
+            w.put(&self.info.part_path, self.xml.as_str());
+        }
+        Ok(())
+    }
+
+    /// [`Self::save`] once every result the filters read is current.
+    fn save_current(
+        self,
+        w: &mut WorkingParts,
+        wb: &XlsxWorkbook,
+        reasons: &mut HiddenRowReasons,
+        opts: EditOptions,
+    ) -> Result {
+        let id = self.info.sheet_id;
+        let mut keys = vec![];
+        for f in self.filters(&self.view()?) {
+            let range = CellRange {
+                start: CellCoord {
+                    row: f.range.start.row.saturating_add(f.header_row_count),
+                    ..f.range.start
+                },
+                end: CellCoord {
+                    row: f.range.end.row.saturating_sub(f.totals_row_count),
+                    ..f.range.end
+                },
+            };
+            let kept =
+                |c: &FilterColumnMeta| matches!(c.rule, FilterColumnRule::Unsupported { .. });
+            // Rows a stored rule hides stay as they are when it cannot be evaluated.
+            if range.start.row <= range.end.row && !f.columns.iter().any(kept) {
+                keys.extend(key_columns(
+                    id,
+                    range,
+                    f.columns.iter().map(|c| c.col_offset),
+                ));
+            }
+        }
+        if keys.is_empty() || wb.info.sheets.iter().all(|s| s.formula_count == 0) {
+            return self.save(w, wb, reasons, opts);
+        }
+        self.flush(w)?;
+        let staged = reader::reload_working(wb, w, &w.dirty, w.sst_items_changed)?;
+        match refresh_keys(w, &staged, keys, opts)? {
+            Some(wb) => Target::load(w, &wb, id)?.save(w, &wb, reasons, opts),
+            None => self.save(w, wb, reasons, opts),
+        }
     }
 
     fn save(
@@ -1110,17 +1183,24 @@ impl<'a> Target<'a> {
         if !changes.is_empty() || !missing.is_empty() {
             self.xml = add_rows(&self.xml, &d.rows, d.sheet_data_span, missing, changes)?;
         }
-        for t in self.tables {
-            if w.xml(&t.path)? != t.xml {
-                w.put(&t.path, t.xml);
-            }
-        }
-        if w.xml(&self.info.part_path)? != self.xml {
-            w.put(&self.info.part_path, self.xml);
-        }
+        self.flush(w)?;
         reasons.filter = filter;
         Ok(())
     }
+}
+
+/// The cells of the given columns of `range`.
+fn key_columns(
+    id: u32,
+    range: CellRange,
+    offsets: impl Iterator<Item = u32>,
+) -> impl Iterator<Item = (u32, CellRange)> {
+    offsets.filter_map(move |offset| {
+        let col = range.start.col.saturating_add(offset);
+        let mut r = range;
+        (r.start.col, r.end.col) = (col, col);
+        (col <= range.end.col).then_some((id, r))
+    })
 }
 
 fn open(x: &str) -> &str {
@@ -1223,7 +1303,7 @@ pub(crate) fn apply_filter_edit(
         }
     }
     t.edit_owner(&selected, |x| filter_xml(x, edit))?;
-    t.save(w, wb, reasons, opts)
+    t.save_current(w, wb, reasons, opts)
 }
 
 pub(crate) fn intersects(a: CellRange, b: CellRange) -> bool {
@@ -1655,15 +1735,20 @@ pub(crate) fn apply_sort_edit(
     if e.owner != FilterOwner::Worksheet && e.owner != owner {
         return Err(unsupported("sort outside table"));
     }
+    let mut header = u32::from(e.has_header);
     if let Some(table) = t.tables.iter().find(|a| a.owner == owner) {
         r.end.row = r
             .end
             .row
             .min(table.range.end.row.saturating_sub(table.totals));
+        let first = table.range.start.row.saturating_add(table.header);
+        if r.start.row < first {
+            (r.start.row, header) = (first, 0);
+        }
     }
-    r.start.row += u32::from(e.has_header);
+    r.start.row += header;
     check_range(r)?;
-    let d = t.parse()?;
+    let mut d = t.parse()?;
     validate_sort(&t, &d, r, opts.force_unprotect)?;
     let styles = t.styles.as_ref().unwrap_or(&wb.styles);
     if !opts.force_unprotect && d.protection.protected {
@@ -1681,6 +1766,14 @@ pub(crate) fn apply_sort_edit(
             return Err(locked(r.start));
         }
     }
+    let keys = key_columns(e.sheet_id, r, e.keys.iter().map(|k| k.col_offset));
+    let current = refresh_keys(w, wb, keys.collect(), opts)?;
+    let wb = current.as_ref().unwrap_or(wb);
+    if current.is_some() {
+        t = Target::load(w, wb, e.sheet_id)?;
+        d = t.parse()?;
+    }
+    let styles = t.styles.as_ref().unwrap_or(&wb.styles);
     let mut cells = values(wb, styles, &t.info.part_path, &d, Some(e), false)?;
     if !e.case_sensitive {
         for (v, _) in cells.values_mut() {
@@ -1719,7 +1812,6 @@ pub(crate) fn apply_sort_edit(
     let TransformKind::SortRows { row_map, .. } = &kind else {
         unreachable!()
     };
-    let mut linked = vec![];
     if !row_map.is_empty() {
         t.xml = moved_cells(&t.xml, &d, &kind)?;
         t.xml = moved_refs(&t.xml, "worksheet", r, row_map)?;
@@ -1727,15 +1819,20 @@ pub(crate) fn apply_sort_edit(
             let x = w.xml(path)?;
             let updated = moved_refs(&x, kind, r, row_map)?;
             if updated != x {
-                linked.push((path.clone(), updated))
+                w.put(path, updated)
             }
         }
+        w.keys.written = (std::mem::take(&mut w.keys.written).into_iter())
+            .map(|(id, mut c)| {
+                if id == e.sheet_id && contains(r, c) {
+                    c.row = row_map.get(&c.row).copied().unwrap_or(c.row);
+                }
+                (id, c)
+            })
+            .collect();
     }
     t.edit_owner(&owner, |x| sort_state(x, e, r))?;
-    t.save(w, wb, reasons, opts)?;
-    for (path, x) in linked {
-        w.put(&path, x)
-    }
+    t.save_current(w, wb, reasons, opts)?;
     let TransformKind::SortRows { row_map, .. } = kind else {
         unreachable!()
     };

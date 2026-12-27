@@ -542,15 +542,7 @@ pub(crate) fn formula_with_tables(
     kind: &TransformKind,
     tables: &BTreeMap<String, String>,
 ) -> String {
-    walk_formula(
-        s,
-        origin_sheet,
-        all_sheets,
-        kind,
-        tables,
-        &BTreeMap::new(),
-        |_, _| {},
-    )
+    walk_formula(s, origin_sheet, all_sheets, kind, tables, |_, _| {})
 }
 
 #[cfg_attr(feature = "calc", allow(dead_code))] // Shared with chart cache synchronization.
@@ -559,30 +551,7 @@ pub(crate) fn references(s: &str, sheet: &str, visit: impl FnMut(&str, CellRange
         row_delta: 0,
         col_delta: 0,
     };
-    walk_formula(
-        s,
-        sheet,
-        &[],
-        &identity,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        visit,
-    );
-}
-
-/// [`references`] that also visits a structured reference as its table's whole range.
-/// `tables` maps lowercase table names to their sheet and range.
-pub(crate) fn references_with_tables(
-    s: &str,
-    sheet: &str,
-    tables: &BTreeMap<String, (String, CellRange)>,
-    visit: impl FnMut(&str, CellRange),
-) {
-    let identity = CopyOffset {
-        row_delta: 0,
-        col_delta: 0,
-    };
-    walk_formula(s, sheet, &[], &identity, &BTreeMap::new(), tables, visit);
+    walk_formula(s, sheet, &[], &identity, &BTreeMap::new(), visit);
 }
 
 fn walk_formula(
@@ -591,7 +560,6 @@ fn walk_formula(
     all_sheets: &[String],
     kind: &TransformKind,
     tables: &BTreeMap<String, String>,
-    ranges: &BTreeMap<String, (String, CellRange)>,
     mut visit: impl FnMut(&str, CellRange),
 ) -> String {
     let mut out = String::with_capacity(s.len());
@@ -617,12 +585,6 @@ fn walk_formula(
                         s = &s[table.len()..];
                         continue;
                     }
-                    if let Some((sheet, range)) = ranges.get(&table.to_lowercase()) {
-                        visit(sheet, *range);
-                        out += table;
-                        s = &s[table.len()..];
-                        continue;
-                    }
                 }
                 if let Some((n, t)) = reference(s, origin_sheet, all_sheets, kind, &mut visit) {
                     out += &t;
@@ -639,6 +601,144 @@ fn walk_formula(
         };
         out += token;
         s = &s[token.len()..];
+    }
+    out
+}
+
+/// One part of a formula, as [`scan`] splits it.
+pub(crate) enum Token<'a> {
+    /// A cell, range or `#` spill reference. `sheet` is `First:Last` for a 3D reference.
+    Area {
+        sheet: String,
+        range: CellRange,
+        spill: bool,
+    },
+    /// A structured reference: `spec` keeps its brackets; `name` is empty inside the table.
+    Table { name: &'a str, spec: &'a str },
+    /// A defined name or a bare table name, with its sheet when qualified.
+    Name {
+        sheet: Option<String>,
+        name: &'a str,
+    },
+    /// A function name with its opening parenthesis.
+    Call(&'a str),
+    /// A literal, an operator, an array constant or an external reference.
+    Text(&'a str),
+}
+
+/// Visits every token of a formula and returns it with the tokens `visit` replaced.
+pub(crate) fn scan(
+    mut s: &str,
+    origin: &str,
+    mut visit: impl FnMut(Token) -> Option<String>,
+) -> String {
+    let identity = CopyOffset {
+        row_delta: 0,
+        col_delta: 0,
+    };
+    let mut out = String::with_capacity(s.len());
+    while let Some(c) = s.chars().next() {
+        let w = word(s);
+        let (len, token) = if c == '"' {
+            let t = quoted(s, c);
+            (t.len(), Token::Text(t))
+        } else if c == '{' {
+            let mut end = s.len();
+            let mut at = 1;
+            while let Some(n) = s[at..].chars().next() {
+                if n == '"' {
+                    at += quoted(&s[at..], n).len();
+                    continue;
+                }
+                at += n.len_utf8();
+                if n == '}' {
+                    end = at;
+                    break;
+                }
+            }
+            (end, Token::Text(&s[..end]))
+        } else if c == '#' {
+            let tail = s[1..]
+                .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '/' | '_'))
+                .map_or(s.len(), |i| i + 1);
+            // `#` alone is the spill operator after a name.
+            let end = match s[tail..].starts_with(['!', '?']) && tail > 1 {
+                true => tail + 1,
+                false if s[1..tail].eq_ignore_ascii_case("N/A") => tail,
+                false if s[1..tail].eq_ignore_ascii_case("GETTING_DATA") => tail,
+                false => 1,
+            };
+            (end, Token::Text(&s[..end]))
+        } else if c == '[' {
+            let block = quoted(s, c);
+            match qualifier(&s[block.len()..]) {
+                Some((_, body)) => {
+                    let tail = &body[word(body).len()..];
+                    let rest = tail.strip_prefix(':').map_or(tail, |r| &r[word(r).len()..]);
+                    let len = s.len() - rest.len();
+                    (len, Token::Text(&s[..len]))
+                }
+                None => (
+                    block.len(),
+                    Token::Table {
+                        name: "",
+                        spec: block,
+                    },
+                ),
+            }
+        } else if !w.is_empty() && s[w.len()..].starts_with('[') {
+            let spec = quoted(&s[w.len()..], '[');
+            (w.len() + spec.len(), Token::Table { name: w, spec })
+        } else if c == '\'' || !w.is_empty() {
+            let mut area = None;
+            let found = reference(s, origin, &[], &identity, &mut |sheet: &str, r| {
+                area = Some((sheet.to_owned(), r))
+            });
+            match (found, area) {
+                (Some((n, _)), Some((sheet, range))) => (
+                    n,
+                    Token::Area {
+                        sheet,
+                        range,
+                        spill: s[..n].ends_with('#'),
+                    },
+                ),
+                (Some((n, _)), None) => (n, Token::Text(&s[..n])),
+                _ => match qualifier(s) {
+                    Some((sheet, body)) if !word(body).is_empty() => {
+                        let name = word(body);
+                        let len = s.len() - body.len() + name.len();
+                        let sheet = sheet.trim_matches('\'').replace("''", "'");
+                        if sheet.contains('[') {
+                            (len, Token::Text(&s[..len]))
+                        } else {
+                            let sheet = Some(sheet);
+                            (len, Token::Name { sheet, name })
+                        }
+                    }
+                    _ if c == '\'' => {
+                        let t = quoted(s, c);
+                        (t.len(), Token::Text(t))
+                    }
+                    _ if s[w.len()..].starts_with('(') => (w.len() + 1, Token::Call(w)),
+                    _ if c.is_ascii_digit() || c == '.' => (w.len(), Token::Text(w)),
+                    _ => (
+                        w.len(),
+                        Token::Name {
+                            sheet: None,
+                            name: w,
+                        },
+                    ),
+                },
+            }
+        } else {
+            (c.len_utf8(), Token::Text(&s[..c.len_utf8()]))
+        };
+        match visit(token) {
+            Some(new) => out += &new,
+            None => out += &s[..len],
+        }
+        s = &s[len..];
     }
     out
 }

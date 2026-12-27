@@ -1,0 +1,530 @@
+//! Sorts and filters that read formula results.
+use super::*;
+
+const POSITIVE: &str = r#"<dataValidations count="1"><dataValidation type="whole" operator="greaterThan" sqref="REF"><formula1>0</formula1></dataValidation></dataValidations>"#;
+
+#[test]
+fn a_sort_moves_the_input_to_where_it_is_validated() {
+    for defer in [false, true] {
+        let bytes = book(
+            &[Sheet {
+                tail: &POSITIVE.replace("REF", "A2:A3"),
+                ..Sheet::default()
+            }],
+            "",
+        );
+        let edits = [
+            range("A1", "1;-1;2", false),
+            sort_on(1, "A1:A3", 0, false, false),
+        ];
+        assert_eq!(
+            all_shown(&open(&save(&bytes, &edits, defer)), "A1 A2 A3"),
+            "-1 1 2"
+        );
+        // planning the sort sees the input, though it is not valid where it was typed
+        let wb = open(&bytes);
+        assert!(wb
+            .requires_sequential_stage(&edits, EditOptions::default())
+            .unwrap());
+        assert!(!wb
+            .requires_sequential_stage(&edits[..1], EditOptions::default())
+            .unwrap());
+        let view = wb
+            .staged_view(&edits[..1], defer, EditOptions::default())
+            .unwrap();
+        assert_eq!(all_shown(&view, "A1 A2 A3"), "1 -1 2");
+
+        let bytes = book(
+            &[Sheet {
+                tail: &POSITIVE.replace("REF", "A1:A2"),
+                ..Sheet::default()
+            }],
+            "",
+        );
+        for (descending, cell) in [(true, "A2"), (false, "A1")] {
+            let edits = [
+                range("A1", "1;-1", false),
+                sort_on(1, "A1:A2", 0, descending, false),
+            ];
+            let (index, at, _) = refused(&bytes, &edits, defer);
+            assert_eq!((index, at.as_str()), (0, cell));
+        }
+    }
+}
+
+#[test]
+fn dependents_follow_a_sort_that_reads_formulas() {
+    // C1 = A2 * 10
+    let bytes = book(
+        &[Sheet {
+            cells: &[("C1", "=A2*10|0")],
+            ..Sheet::default()
+        }],
+        "",
+    );
+    let edits = [
+        range("A1", "Price;2;1", false),
+        sort_on(1, "A1:A3", 0, false, true),
+    ];
+    let wb = open(&save(&bytes, &edits, !CALC));
+    assert_eq!(all_shown(&wb, "A1 A2 A3"), "Price 1 2");
+    assert_eq!(shown(&wb, "C1"), if CALC { "10" } else { "" });
+
+    // rows keep the reason they are hidden, and a finished calculation leaves nothing pending
+    let filtered = r#"<autoFilter ref="A1:B3"><filterColumn colId="1"><filters><filter val="12"/></filters></filterColumn></autoFilter>"#;
+    let cells = [
+        ("A1", "'n"),
+        ("B1", "'r"),
+        ("A2", "1"),
+        ("A3", "2"),
+        ("B2", "=A2*10+ROW()|12"),
+        ("B3", "=A3*10+ROW()|23"),
+        ("A5", "9"),
+    ];
+    let bytes = book(
+        &[Sheet {
+            cells: &cells,
+            tail: filtered,
+            hidden: &[3, 5],
+            ..Sheet::default()
+        }],
+        "",
+    );
+    let edits = [
+        range("A2", "2;1", false),
+        sort_on(1, "A1:B3", 0, false, true),
+    ];
+    if CALC {
+        let wb = open(&save(&bytes, &edits, false));
+        assert_eq!(all_shown(&wb, "A2 A3 B2 B3"), "1 2 12 23");
+        assert_eq!(
+            (hidden(&wb, 1), wb.full_calc_on_load()),
+            (vec![3, 5], false)
+        );
+    }
+    assert_eq!(refused(&bytes, &edits, true).0, 1);
+}
+
+#[test]
+fn a_missing_result_is_computed_or_refused() {
+    let cells = [
+        ("A1", "'n"),
+        ("B1", "'r"),
+        ("A2", "2"),
+        ("A3", "1"),
+        ("B2", "=A2*10"),
+        ("B3", "=A3*10"),
+    ];
+    let bytes = book(
+        &[Sheet {
+            cells: &cells,
+            tail: r#"<autoFilter ref="A1:B3"/>"#,
+            ..Sheet::default()
+        }],
+        "",
+    );
+    let (index, _, message) = refused(&bytes, &[filter(1, 1, "20")], true);
+    assert_eq!(index, 0);
+    assert!(
+        message.contains("Sheet1!B2") && !message.contains("A2*10"),
+        "{message}"
+    );
+    if CALC {
+        let wb = open(&save(&bytes, &[filter(1, 1, "20")], false));
+        assert_eq!((shown(&wb, "B2").as_str(), hidden(&wb, 1)), ("20", vec![3]));
+    }
+}
+
+#[test]
+fn every_kind_of_spilling_formula_feeds_the_filter() {
+    let filter_12 = filter(1, 1, "12");
+    let base = [
+        ("A1", "'a"),
+        ("B1", "'b"),
+        ("B4", "15"),
+        ("D2", "11"),
+        ("E2", "12"),
+        ("D3", "13"),
+        ("E3", "14"),
+    ];
+    let tail = r#"<autoFilter ref="A1:B4"/>"#;
+    for f in [
+        "SEQUENCE(2,2,11)",
+        "SEQUENCE(2,2,D2)",
+        "D2:E3",
+        "D2:E3+0",
+        "{11,12;13,14}",
+    ] {
+        // stored by an older deferred save without its array range
+        let stored = format!("={f}");
+        let mut cells = base.to_vec();
+        cells.push(("A2", &stored));
+        let reopened = book(
+            &[Sheet {
+                cells: &cells,
+                tail,
+                ..Sheet::default()
+            }],
+            "",
+        );
+        let fresh = book(
+            &[Sheet {
+                cells: &base,
+                tail,
+                ..Sheet::default()
+            }],
+            "",
+        );
+        assert_eq!(
+            refused(&reopened, std::slice::from_ref(&filter_12), true).0,
+            0,
+            "{f}"
+        );
+        let batch = [fx("A2", f), filter_12.clone()];
+        assert_eq!(refused(&fresh, &batch, true).0, 1, "{f}");
+        if CALC {
+            for bytes in [
+                save(&reopened, std::slice::from_ref(&filter_12), false),
+                save(&fresh, &batch, false),
+            ] {
+                let wb = open(&bytes);
+                assert_eq!(all_shown(&wb, "A2 B2 A3 B3"), "11 12 13 14", "{f}");
+                assert_eq!(hidden(&wb, 1), [3, 4], "{f}");
+            }
+        }
+    }
+}
+
+#[test]
+fn arrays_that_grow_past_their_stored_range() {
+    let grow = [
+        ("A1", "'a"),
+        ("B1", "'b"),
+        ("C1", "'c"),
+        ("D2", "2"),
+        ("C3", "15"),
+        ("A2", "{A2:B2}=SEQUENCE(1,$D$2,11)|11"),
+        ("B2", "12"),
+    ];
+    let bytes = book(
+        &[Sheet {
+            cells: &grow,
+            ..Sheet::default()
+        }],
+        "",
+    );
+    let sort = sort_on(1, "C1:C3", 0, false, true);
+    let deferred = save(&bytes, &[num("D2", 3.)], true);
+    assert_eq!(refused(&bytes, &[num("D2", 3.), sort.clone()], true).0, 1);
+    assert_eq!(refused(&deferred, std::slice::from_ref(&sort), true).0, 0);
+    if CALC {
+        for out in [
+            save(&bytes, &[num("D2", 3.), sort.clone()], false),
+            save(&deferred, &[sort], false),
+        ] {
+            assert_eq!(all_shown(&open(&out), "C2 C3"), "13 15");
+        }
+    }
+
+    let tail = r#"<autoFilter ref="A1:C4"/>"#;
+    let cells = [
+        ("A1", "'a"),
+        ("B1", "'b"),
+        ("C1", "'c"),
+        ("D2", "1"),
+        ("B4", "15"),
+        ("A2", "{A2:A3}=SEQUENCE(2,D2,11)|11"),
+        ("A3", "12"),
+    ];
+    let bytes = book(
+        &[Sheet {
+            cells: &cells,
+            tail,
+            ..Sheet::default()
+        }],
+        "",
+    );
+    let edits = [num("D2", 2.), filter(1, 1, "12")];
+    assert_eq!(refused(&bytes, &edits, true).0, 1);
+    if CALC {
+        assert_eq!(hidden(&open(&save(&bytes, &edits, false)), 1), [3, 4]);
+    }
+
+    // whether the array reaches column C depends on another formula
+    let cells = [
+        ("A1", "'a"),
+        ("B1", "'b"),
+        ("C1", "'c"),
+        ("D2", "=E2+1"),
+        ("E2", "1"),
+        ("C4", "15"),
+        ("A2", "=SEQUENCE(2,D2,11)"),
+    ];
+    let bytes = book(
+        &[Sheet {
+            cells: &cells,
+            tail,
+            ..Sheet::default()
+        }],
+        "",
+    );
+    let by_c = |values: &str| {
+        XlsxEdit::Filter(FilterEdit::SetColumn {
+            sheet_id: 1,
+            owner: FilterOwner::Worksheet,
+            col_offset: 2,
+            rule: FilterColumnRule::Values {
+                values: vec![values.into()],
+                include_blank: true,
+            },
+        })
+    };
+    assert_eq!(refused(&bytes, &[by_c("13")], true).0, 0);
+    if CALC {
+        assert_eq!(hidden(&open(&save(&bytes, &[by_c("13")], false)), 1), [4]);
+        let wider = [num("E2", 2.), by_c("13")];
+        assert_eq!(hidden(&open(&save(&bytes, &wider, false)), 1), [3, 4]);
+    }
+}
+
+#[test]
+fn keys_that_read_a_new_spill_on_another_sheet() {
+    let names = "<definedName name=\"Price\">Sheet1!$C$2</definedName>";
+    for f in ["Sheet1!$C$2+1", "Price+1"] {
+        let key = format!("={f}|1");
+        let second = [("B1", "'k"), ("B2", key.as_str()), ("B3", "10")];
+        let sheets = |first: &[(&str, &str)]| {
+            let tail = r#"<autoFilter ref="A1:C3"/>"#;
+            let sheet2 = Sheet {
+                cells: &second,
+                tail: r#"<autoFilter ref="B1:B3"/>"#,
+                ..Sheet::default()
+            };
+            book(
+                &[
+                    Sheet {
+                        cells: first,
+                        tail,
+                        ..Sheet::default()
+                    },
+                    sheet2,
+                ],
+                names,
+            )
+        };
+        let head = [("A1", "'a"), ("B1", "'b"), ("C1", "'c"), ("C3", "15")];
+        let stored = [
+            ("A2", "{A2:B2}=SEQUENCE(1,$D$2,11)|11"),
+            ("B2", "12"),
+            ("D2", "2"),
+        ];
+        let fresh = sheets(&[&head[..], &stored].concat());
+        // an older deferred save left the previous result of B2 behind
+        let old = sheets(&[&head[..], &[("A2", "=SEQUENCE(1,$D$2,11)"), ("D2", "3")]].concat());
+        let (sort, by_14) = (sort_on(2, "B1:B3", 0, false, true), filter(2, 0, "14"));
+        for key in [&sort, &by_14] {
+            assert_eq!(refused(&old, std::slice::from_ref(key), true).0, 0, "{f}");
+            assert_eq!(
+                refused(&fresh, &[num("D2", 3.), key.clone()], true).0,
+                1,
+                "{f}"
+            );
+        }
+        let first = filter(1, 2, "13");
+        assert_eq!(refused(&old, std::slice::from_ref(&first), true).0, 0);
+        if !CALC {
+            continue;
+        }
+        for (bytes, set) in [(&old, None), (&fresh, Some(num("D2", 3.)))] {
+            let edits =
+                |key: &XlsxEdit| [set.clone().as_slice(), std::slice::from_ref(key)].concat();
+            let wb = open(&save(bytes, &edits(&sort), false));
+            assert_eq!(all_shown(&wb, "Sheet2!B2 Sheet2!B3"), "10 14", "{f}");
+            let wb = open(&save(bytes, &edits(&by_14), false));
+            assert_eq!(
+                (shown(&wb, "Sheet2!B2").as_str(), hidden(&wb, 2)),
+                ("14", vec![3]),
+                "{f}"
+            );
+        }
+        // in two requests, the first one only computes what its own filter reads
+        let one = save(&old, &[first], false);
+        let wb = open(&one);
+        assert_eq!(
+            (all_shown(&wb, "A2 B2 C2"), hidden(&wb, 1)),
+            ("11 12 13".into(), vec![3])
+        );
+        assert_eq!(
+            (shown(&wb, "Sheet2!B2").as_str(), wb.full_calc_on_load()),
+            ("", true)
+        );
+        assert_eq!(refused(&one, std::slice::from_ref(&by_14), true).0, 0);
+        let wb = open(&save(&one, &[by_14], false));
+        assert_eq!(
+            (shown(&wb, "Sheet2!B2").as_str(), hidden(&wb, 2)),
+            ("14", vec![3])
+        );
+    }
+}
+
+const SALES: &str = r#"<table name="Sales" displayName="Sales" ref="A1:B3" totalsRowShown="0"><autoFilter ref="A1:B3"><filterColumn colId="0"><filters><filter val="KR"/></filters></filterColumn></autoFilter><tableColumns count="2"><tableColumn id="1" name="Region"/><tableColumn id="2" name="Rev"/></tableColumns></table>"#;
+
+/// Two tables: the first filters by a formula that cannot be computed, the second by `e2`.
+fn two_tables(e2: &str, wanted: &str, a2: &str, b2: &str) -> Vec<u8> {
+    let second = format!(
+        r#"<table name="Other" displayName="Other" ref="D1:E4" totalsRowCount="1"><autoFilter ref="D1:E3"><filterColumn colId="1"><filters><filter val="{wanted}"/></filters></filterColumn></autoFilter><tableColumns count="2"><tableColumn id="1" name="k"/><tableColumn id="2" name="v" totalsRowFunction="sum"/></tableColumns></table>"#
+    );
+    let cells = [
+        ("A1", "'Region"),
+        ("B1", "'Rev"),
+        ("A2", a2),
+        ("B2", b2),
+        ("B3", "6"),
+        ("D1", "'k"),
+        ("E1", "'v"),
+        ("D2", "2"),
+        ("E2", e2),
+        ("E3", "30"),
+        ("E4", "=SUBTOTAL(109,E2:E3)|0"),
+    ];
+    book(
+        &[Sheet {
+            cells: &cells,
+            tables: &[SALES, &second],
+            hidden: &[3],
+            ..Sheet::default()
+        }],
+        "",
+    )
+}
+
+#[test]
+fn a_removed_criterion_is_not_evaluated() {
+    const REGION: &str = "=IF(D2=1,\"KR\",SHEETS(B2))";
+    let sales = || table_owner("rId1");
+    let first = [
+        FilterEdit::ClearAllColumns {
+            sheet_id: 1,
+            owner: sales(),
+        },
+        FilterEdit::Toggle {
+            sheet_id: 1,
+            owner: sales(),
+            range: area("A1:B3"),
+        },
+    ];
+    for (e2, value) in [("=D2*10", "20"), ("=SUM(Sales[Rev])", "10")] {
+        let bytes = two_tables(e2, value, REGION, "4");
+        for edit in first.clone().map(XlsxEdit::Filter) {
+            // the filter of the other table still reads E2
+            assert_eq!(refused(&bytes, std::slice::from_ref(&edit), true).0, 0);
+            if CALC {
+                let wb = open(&save(&bytes, &[edit], false));
+                assert_eq!(all_shown(&wb, "A2 E2 E4"), format!(" {value} {value}"));
+                assert_eq!(formula(&wb, "A2"), REGION[1..]);
+                assert_eq!(hidden(&wb, 1), [3]);
+            }
+        }
+    }
+    let reapply = [XlsxEdit::Filter(FilterEdit::Reapply {
+        sheet_id: 1,
+        owner: table_owner("rId2"),
+    })];
+    let toggle = [XlsxEdit::Filter(first[0].clone())];
+    // only the column a reference names counts
+    let bytes = two_tables("=SUM(Sales[Rev])|10", "10", REGION, "4");
+    let wb = open(&save(&bytes, &toggle, true));
+    assert_eq!(
+        (all_shown(&wb, "A2 E2"), hidden(&wb, 1)),
+        (" 10".into(), vec![3])
+    );
+    let stale = two_tables("=SUM(Sales[Rev])|10", "10", "'KR", "=D2*2");
+    assert_eq!(refused(&stale, &reapply, true).0, 0);
+}
+
+#[test]
+fn keys_the_engine_cannot_compute_are_refused_in_every_mode() {
+    let key = |cached: &str| {
+        let f = format!("=SUM(Sheet1:Sheet3!A2){cached}");
+        let one = [
+            ("A1", "'a"),
+            ("B1", "'b"),
+            ("A2", "1"),
+            ("B2", f.as_str()),
+            ("B3", "9"),
+        ];
+        let other = Sheet {
+            cells: &[("A2", "2")],
+            ..Sheet::default()
+        };
+        let last = Sheet {
+            cells: &[("A2", "3")],
+            ..Sheet::default()
+        };
+        book(
+            &[
+                Sheet {
+                    cells: &one,
+                    tail: r#"<autoFilter ref="A1:B3"/>"#,
+                    ..Sheet::default()
+                },
+                other,
+                last,
+            ],
+            "",
+        )
+    };
+    for defer in modes() {
+        assert_eq!(refused(&key(""), &[filter(1, 1, "24")], defer).0, 0);
+        let edits = [set_on(2, "A2", EditValue::Number(20.)), filter(1, 1, "24")];
+        assert_eq!(refused(&key("|6"), &edits, defer).0, 1);
+        assert_eq!(
+            hidden(&open(&save(&key("|6"), &[filter(1, 1, "6")], defer)), 1),
+            [3]
+        );
+    }
+}
+
+#[test]
+fn rows_hidden_by_hand_stay_hidden_when_the_filter_changes() {
+    let tail = r#"<autoFilter ref="A1:A4"><filterColumn colId="0"><filters><filter val="1"/></filters></filterColumn></autoFilter>"#;
+    let cells = [("A1", "'n"), ("A2", "1"), ("A3", "2"), ("A4", "1")];
+    let bytes = book(
+        &[Sheet {
+            cells: &cells,
+            tail,
+            hidden: &[3, 4],
+            ..Sheet::default()
+        }],
+        "",
+    );
+    if CALC {
+        let edits = [range("A2", "=1+1;=1+0;=1+0", true), filter(1, 0, "1")];
+        assert_eq!(hidden(&open(&save(&bytes, &edits, false)), 1), [2, 4]);
+    }
+    let edits = [range("A2", "2;1;1", false), filter(1, 0, "1")];
+    assert_eq!(hidden(&open(&save(&bytes, &edits, true)), 1), [2, 4]);
+}
+
+#[test]
+fn inline_text_results_count_as_current() {
+    let cells = [
+        ("A1", "'a"),
+        ("B1", "'b"),
+        ("B3", "'US"),
+        ("A2", "{A2:B2}=IF(SEQUENCE(1,2)>0,\"KR\",\"US\")|~KR"),
+        ("B2", "'KR"),
+    ];
+    let bytes = book(
+        &[Sheet {
+            cells: &cells,
+            tail: r#"<autoFilter ref="A1:B3"/>"#,
+            ..Sheet::default()
+        }],
+        "",
+    );
+    for defer in modes() {
+        let wb = open(&save(&bytes, &[filter(1, 1, "KR")], defer));
+        assert_eq!((shown(&wb, "B2").as_str(), hidden(&wb, 1)), ("KR", vec![3]));
+    }
+}
