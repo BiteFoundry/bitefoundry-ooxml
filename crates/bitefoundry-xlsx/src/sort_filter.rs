@@ -1312,8 +1312,8 @@ pub(crate) fn apply_filter_edit(
     t.save_current(w, wb, reasons, opts)
 }
 
-/// Shows the rows that only the filter of `table` hides and that resizing the table to `range`
-/// takes out of its data. Returns whether that changed the overlay.
+/// Shows the rows that only the filter of `table` hid and that resizing it to `range` took out
+/// of its data. `table` is as before the resize, `wb` as after it.
 pub(crate) fn show_released(
     w: &mut WorkingParts,
     wb: &XlsxWorkbook,
@@ -1321,7 +1321,7 @@ pub(crate) fn show_released(
     range: CellRange,
     reasons: &mut HiddenRowReasons,
     opts: EditOptions,
-) -> Result<bool> {
+) -> Result {
     let mut t = Target::load(w, wb, table.sheet_id)?;
     let mut d = t.view()?;
     let rows = |r: CellRange| {
@@ -1331,21 +1331,34 @@ pub(crate) fn show_released(
     let own = |f: &AutoFilterMeta| matches!(&f.owner, FilterOwner::Table { rel_id } if *rel_id == table.rel_id);
     let (own, others): (Vec<_>, Vec<_>) = t.filters(&d).into_iter().partition(own);
     if own.iter().all(|f| f.columns.is_empty()) {
-        return Ok(false);
+        return Ok(());
     }
     let left: BTreeSet<u32> = (reasons.filter.iter().copied())
         .filter(|r| old.contains(r) && !new.contains(r))
         .filter(|r| !reasons.manual.contains(r) && !reasons.outline.contains(r))
         .collect();
-    let (Some(&first), Some(&last)) = (left.first(), left.last()) else {
-        return Ok(false);
-    };
-    // The other filters decide on these rows, so what they read there has to be current.
-    let mut keys = t.keys(&others);
-    keys.retain_mut(|(_, r)| {
-        (r.start.row, r.end.row) = (r.start.row.max(first), r.end.row.min(last));
-        r.start.row <= r.end.row
-    });
+    if left.is_empty() {
+        return Ok(());
+    }
+    // The other filters decide on these rows and no others, so what they read there has to be
+    // current.
+    let mut runs: Vec<(u32, u32)> = vec![];
+    for &row in &left {
+        match runs.last_mut() {
+            Some((_, end)) if *end + 1 == row => *end = row,
+            _ => runs.push((row, row)),
+        }
+    }
+    let mut keys = vec![];
+    for (id, key) in t.keys(&others) {
+        for &(first, last) in &runs {
+            let mut r = key;
+            (r.start.row, r.end.row) = (key.start.row.max(first), key.end.row.min(last));
+            if r.start.row <= r.end.row {
+                keys.push((id, r));
+            }
+        }
+    }
     let current = refresh_keys(w, wb, keys, opts)?;
     let wb = current.as_ref().unwrap_or(wb);
     if current.is_some() {
@@ -1357,7 +1370,7 @@ pub(crate) fn show_released(
     let kept = evaluate_filter_hidden_rows(&others, &cells, &d.view.hidden_rows, None)?;
     let shown: BTreeSet<u32> = left.difference(&kept).copied().collect();
     if shown.is_empty() {
-        return Ok(current.is_some());
+        return Ok(());
     }
     if !opts.force_unprotect && d.protection.protected && d.protection.auto_filter {
         return Err(XlsxError::ProtectedSheet {
@@ -1374,7 +1387,7 @@ pub(crate) fn show_released(
     t.xml = splice(&t.xml, changes.collect());
     t.flush(w)?;
     reasons.filter.retain(|r| !shown.contains(r));
-    Ok(true)
+    Ok(())
 }
 
 pub(crate) fn intersects(a: CellRange, b: CellRange) -> bool {

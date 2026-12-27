@@ -1418,19 +1418,27 @@ impl XlsxWorkbook {
                         let live = staged.as_ref().unwrap_or(live);
                         let (cells, change) = tables::apply_table_edit(w, live, t, opts)?;
                         outcome.objects.push(change);
-                        let live = reader::reload_working(live, w, &w.dirty, w.sst_items_changed)?;
-                        let plan = live.plan(&cells, opts, false, false)?;
+                        let next = reader::reload_working(live, w, &w.dirty, w.sst_items_changed)?;
+                        let plan = next.plan(&cells, opts, false, false)?;
                         for (&id, writes) in &plan {
                             let writes = writes.iter().filter(|(_, w)| w.replace);
                             targets
                                 .inputs
                                 .extend(writes.map(|(&c, _)| ((id, c), i + 1)));
                         }
-                        let out = live
+                        let out = next
                             .write_plan(w, plan, &CalcDiff::default(), opts, false, false, None)?
                             .outcome;
                         outcome.calc_chain_removed |= out.calc_chain_removed;
                         outcome.edited.extend(out.edited);
+                        if let TableEdit::Resize { name, range } = t {
+                            // The other filters decide on the rows as the resize leaves them.
+                            let next =
+                                reader::reload_working(&next, w, &w.dirty, w.sst_items_changed)?;
+                            let old = tables::find(live, name)?;
+                            let r = sort_filter::snapshot(w, live, old.sheet_id, &mut reasons)?;
+                            sort_filter::show_released(w, &next, old, *range, r, opts)?;
+                        }
                     }
                     RawSet(op) => {
                         crate::raw::raw_set(w, live, op_index, op, opts)?;

@@ -1146,3 +1146,128 @@ fn shrinking_a_table_reads_current_results_for_the_filters_that_stay() {
         assert!(hidden(&open(&save(&bytes, &edits, defer)), 1).is_empty());
     }
 }
+
+/// Tables `One` and `Two` with one column each, both filtered by `KR`.
+fn filtered_pair(
+    one: &str,
+    two: &str,
+    hidden: &[u32],
+    cells: &[(&str, &str)],
+    names: &str,
+) -> Vec<u8> {
+    let xml = |name: &str, r: &str| {
+        format!(
+            r#"<table name="{name}" displayName="{name}" ref="{r}" totalsRowShown="0"><autoFilter ref="{r}"><filterColumn colId="0"><filters><filter val="KR"/></filters></filterColumn></autoFilter><tableColumns count="1"><tableColumn id="1" name="Region"/></tableColumns></table>"#
+        )
+    };
+    let sheet = Sheet {
+        cells,
+        hidden,
+        tables: &[&xml("One", one), &xml("Two", two)],
+        ..Sheet::default()
+    };
+    super::book(&[sheet], names)
+}
+
+/// The workbook after `edits`, saved to bytes and changed in memory.
+fn both(bytes: &[u8], edits: &[XlsxEdit], defer: bool) -> [XlsxWorkbook; 2] {
+    let (mut live, opts) = (open(bytes), EditOptions::default());
+    match defer {
+        true => live.apply_in_memory_deferred(edits, opts).map(drop),
+        false => live
+            .apply_in_memory(edits, &CalcDiff::default(), opts)
+            .map(drop),
+    }
+    .unwrap();
+    assert_valid(&live.to_zip_bytes().unwrap());
+    [open(&save(bytes, edits, defer)), live]
+}
+
+#[test]
+fn the_filters_that_stay_see_the_resized_table() {
+    let book = |d3: &str| {
+        let cells = [
+            ("A1", "'Region"),
+            ("A2", "'KR"),
+            ("A3", "'US"),
+            ("D1", "'Region"),
+            ("D2", "'KR"),
+            ("D3", d3),
+        ];
+        let names = r#"<definedName name="Height">ROWS(One[Region])</definedName>"#;
+        filtered_pair("A1:A3", "D1:D3", &[3], &cells, names)
+    };
+    let edits = [resize("One", "A1:A2")];
+    for (d3, value, left) in [
+        (r#"=IF(ROWS(One[Region])=1,"US","KR")|'KR"#, "US", &[3][..]),
+        (r#"=IF(ROWS(One[Region])=1,"KR","US")|'US"#, "KR", &[]),
+    ] {
+        let bytes = book(d3);
+        if CALC {
+            for wb in both(&bytes, &edits, false) {
+                assert_eq!(
+                    (shown(&wb, "D3").as_str(), hidden(&wb, 1)),
+                    (value, left.to_vec())
+                );
+                assert_eq!(table(&wb, "One").range, area("A1:A2"));
+                assert!(!wb.full_calc_on_load());
+            }
+        }
+        // nothing may be evaluated, and the stored result is of the larger table
+        let (index, _, message) = refused(&bytes, &edits, true);
+        assert_eq!(index, 0);
+        assert!(message.contains("D3"), "{message}");
+        #[cfg(not(feature = "calc"))]
+        refused(&bytes, &edits, false);
+    }
+    // nor when only a name leads to the table
+    let (_, _, message) = refused(&book(r#"=IF(Height=1,"US","KR")|'KR"#), &edits, true);
+    assert!(message.contains("D3"), "{message}");
+    // the size of the table does not change these
+    for d3 in [
+        r#"=IF(D2="None","US","KR")|'KR"#,
+        r#"=IF(ROWS(One[#Headers])=1,"KR","US")|'KR"#,
+    ] {
+        for defer in modes() {
+            for wb in both(&book(d3), &edits, defer) {
+                assert_eq!((shown(&wb, "D3").as_str(), hidden(&wb, 1)), ("KR", vec![]));
+            }
+        }
+    }
+}
+
+#[test]
+fn only_the_rows_a_resize_leaves_have_to_be_current() {
+    let book = |d3| {
+        [
+            ("A1", "'Region"),
+            ("A2", "'KR"),
+            ("A3", "'US"),
+            ("A4", "'KR"),
+            ("A5", "'US"),
+            ("D2", "'KR"),
+            ("D3", d3),
+            ("D4", "=D2"),
+        ]
+    };
+    // row 4 stays visible, so its missing result decides nothing
+    let edits = [resize("One", "A1:A2")];
+    let bytes = filtered_pair("A1:A5", "D3:D4", &[3, 5], &book("'Region"), "");
+    for defer in [false, true] {
+        for wb in both(&bytes, &edits, defer) {
+            assert_eq!(hidden(&wb, 1), []);
+            assert_eq!(shown(&wb, "D4"), if CALC && !defer { "KR" } else { "" });
+            assert_eq!(table(&wb, "One").range, area("A1:A2"));
+        }
+    }
+    // but a missing result in either released row does
+    let cells = [&book("'US")[..], &[("D1", "'Region"), ("D5", "=D2")]].concat();
+    let bytes = filtered_pair("A1:A5", "D1:D5", &[3, 5], &cells, "");
+    if CALC {
+        for wb in both(&bytes, &edits, false) {
+            assert_eq!((shown(&wb, "D5").as_str(), hidden(&wb, 1)), ("KR", vec![3]));
+        }
+    }
+    let (_, _, message) = refused(&bytes, &edits, true);
+    assert!(message.contains("D5"), "{message}");
+}

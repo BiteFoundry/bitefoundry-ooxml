@@ -533,20 +533,31 @@ impl<'a> Graph<'a> {
         };
         let before = tables(old);
         let changed = tables(self.wb).into_iter().filter(|t| !before.contains(t));
-        renamed.extend(changed.map(|t| t.0));
+        let resized: BTreeSet<String> = changed.map(|t| t.0).collect();
+        if !resized.is_empty() {
+            // A formula can also reach a table through a name, or without naming it.
+            let old = Graph::new(old);
+            let moved = (self.formulas.iter()).filter(|(k, r)| old.formulas.get(k) != Some(r));
+            dirty.extend(moved.map(|(k, _)| *k));
+        }
         let hidden = self.wb.info.sheets.iter().any(|s| {
             old.parsed.get(&s.part_path).is_some_and(|o| {
                 o.view.hidden_rows != self.wb.parsed[&s.part_path].view.hidden_rows
             })
         });
-        if !renamed.is_empty() || hidden {
+        if !renamed.is_empty() || !resized.is_empty() || hidden {
             for &key in self.formulas.keys() {
                 let f = self
                     .cell(key)
                     .and_then(|c| c.formula.as_deref())
                     .unwrap_or_default();
                 let lower = f.to_lowercase();
-                if hidden && visibility_formula(f) || renamed.iter().any(|n| lower.contains(n)) {
+                let holds = |names: &BTreeSet<String>| names.iter().any(|n| lower.contains(n));
+                // The areas of a formula leave out what `INDIRECT` reads.
+                if hidden && visibility_formula(f)
+                    || holds(&renamed)
+                    || lower.contains("indirect(") && holds(&resized)
+                {
                     dirty.insert(key);
                 }
             }
