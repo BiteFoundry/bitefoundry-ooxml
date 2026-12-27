@@ -580,6 +580,14 @@ fn sheets_signatures_and_macros_are_respected() {
         r#"<Override PartName="/xl/vbaProject.bin" ContentType="application/octet-stream"/>"#;
     let hide = raw(types, "/ct:Types", RawAction::Append, Some(hide));
     refused(&macros, &[hide], "macros");
+    // the same type may come from an Override instead
+    let project = |ty: &str| {
+        let new = format!(r#"<Override PartName="/xl/vbaProject.bin" ContentType="{ty}"/>"#);
+        let default = "//ct:Default[@Extension='bin']";
+        raw(types, default, RawAction::Replace, Some(&new))
+    };
+    apply(&macros, &[project("application/vnd.ms-office.vbaProject")]).unwrap();
+    refused(&macros, &[project("application/octet-stream")], "macros");
 }
 
 #[test]
@@ -641,6 +649,22 @@ fn validate_reports_workbook_faults() {
         x.replace("worksheets/sheet2.xml", "worksheets/gone.xml")
     });
     assert_eq!(codes(&gone), ["missing_target_part", "missing_sheet_part"]);
+    // the namespace of legacy drawings is not that of a worksheet or a workbook
+    let sheet = |ns: &str| {
+        codes(&with(&bytes, SHEET, |_| {
+            format!(r#"<worksheet xmlns="{ns}"/>"#)
+        }))
+    };
+    const SML: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    const LEGACY: &str = "urn:schemas-microsoft-com:office:excel";
+    assert_eq!(sheet(SML), [""; 0]);
+    assert_eq!(
+        sheet("http://purl.oclc.org/ooxml/spreadsheetml/main"),
+        [""; 0]
+    );
+    assert_eq!(sheet(LEGACY), ["missing_sheet_part"]);
+    let legacy = with(&bytes, BOOK, |x| x.replace(SML, LEGACY));
+    assert_eq!(codes(&legacy), ["wrong_main_part"]);
 }
 
 const CHARTSHEET: &str =
@@ -687,6 +711,32 @@ fn a_chart_sheet_is_not_detached() {
     ] {
         refused(&bytes, &[edit], "would detach a sheet");
     }
+    // two sheets cannot trade their parts, by the ids or by the relationships
+    let swap = |part: &str, xpath: &str, a: &str, b: &str| {
+        let xml = open(bytes.clone()).raw_xml(part, Some(xpath), None, None);
+        let xml = xml.unwrap().xml;
+        assert!(xml.contains(a) && xml.contains(b), "{xml}");
+        let new = xml.replace(a, "\0").replace(b, a).replace('\0', b);
+        raw(part, xpath, RawAction::Replace, Some(&new))
+    };
+    let chart_id = open(bytes.clone())
+        .raw_xml(BOOK_RELS, Some(rel), None, None)
+        .unwrap()
+        .xml;
+    let chart_id = chart_id.split("Id=\"").nth(1).unwrap();
+    let chart_id = chart_id.split('"').next().unwrap();
+    let ids = [&id, chart_id].map(|id| format!("\"{id}\""));
+    for edit in [
+        swap(BOOK, "//sheets", &ids[0], &ids[1]),
+        swap(BOOK_RELS, "/rel:Relationships", &ids[0], &ids[1]),
+    ] {
+        refused(&bytes, &[edit], "would detach a sheet");
+    }
+    // nor can a sheet take the part of one the batch adds
+    let [add, append, _] = &edits;
+    let take = take_id(BOOK, "//sheet[1]", 0);
+    let batch = [add.clone(), append.clone(), take];
+    refused(&book("", ""), &batch, "would detach a sheet");
     apply(
         &bytes,
         &[attr(BOOK, "//sheet[@sheetId='7']", "name", "Other")],

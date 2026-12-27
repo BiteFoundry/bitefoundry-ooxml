@@ -18,7 +18,7 @@ pub(crate) fn raw_set(
     op: &RawSet,
     strip_macros: bool,
 ) -> Result<()> {
-    let change = w.added.raw_set(&*w, index, op)?;
+    let change = w.added.raw_set(&*w, w.part_names(), index, op)?;
     if change.drops_macros && !strip_macros {
         return Err(PptxError::MacroLossRequiresConsent);
     }

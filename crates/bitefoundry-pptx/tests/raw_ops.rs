@@ -377,6 +377,21 @@ fn validate_reports_deck_faults() {
         codes(&main(list.clone(), &list.repeat(2))),
         ["duplicate_slide_id"]
     );
+    // the namespace of legacy drawings is not that of a slide or a presentation
+    let slide = |ns: &str| {
+        codes(&with(&deck, SLIDE, |_| {
+            format!(r#"<p:sld xmlns:p="{ns}"/>"#)
+        }))
+    };
+    const PML: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+    const LEGACY: &str = "urn:schemas-microsoft-com:office:powerpoint";
+    assert_eq!(slide(PML), [""; 0]);
+    assert_eq!(
+        slide("http://purl.oclc.org/ooxml/presentationml/main"),
+        [""; 0]
+    );
+    assert_eq!(slide(LEGACY), ["missing_slide_part"]);
+    assert_eq!(codes(&main(PML.into(), LEGACY)), ["wrong_main_part"]);
 }
 
 #[test]

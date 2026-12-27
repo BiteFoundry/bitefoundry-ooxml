@@ -135,10 +135,20 @@ fn attr(xpath: &str, name: &str, value: &str) -> RawSet {
     }
 }
 
+/// `op` as edit `index` of a batch that added `parts` to `p`.
+fn run(
+    parts: &AddedParts,
+    p: &OpcPackage,
+    index: usize,
+    op: &RawSet,
+) -> Result<RawChange, OpcError> {
+    parts.raw_set(p, p.entry_names().iter().cloned(), index, op)
+}
+
 /// The part after `op`.
 fn set(xml: &str, op: RawSet) -> Result<String, OpcError> {
     let p = package(&[("a.xml", xml)]);
-    let change = AddedParts::default().raw_set(&p, 0, &op)?;
+    let change = run(&AddedParts::default(), &p, 0, &op)?;
     assert_eq!(change.part, "a.xml");
     assert!(!change.drops_macros);
     Ok(String::from_utf8(change.bytes).unwrap())
@@ -451,14 +461,14 @@ fn a_relationship_id_is_taken_only_while_it_leads_to_the_added_part() {
     parts.record(0, part);
     let mut take = attr("//w:p[1]", "r:embed", "");
     (take.attr_value, take.attr_value_from_op, take.part_path) = (None, Some(0), DOC.into());
-    let xml = String::from_utf8(parts.raw_set(&p, 1, &take).unwrap().bytes).unwrap();
+    let xml = String::from_utf8(run(&parts, &p, 1, &take).unwrap().bytes).unwrap();
     assert!(
         xml.contains(&format!(r#"xmlns:r="{REL}" r:embed="rId1""#)),
         "{xml}"
     );
 
     let fails = |parts: &AddedParts, p: &OpcPackage, op: &RawSet, said: &str| {
-        let e = parts.raw_set(p, 7, op).unwrap_err().to_string();
+        let e = run(parts, p, 7, op).unwrap_err().to_string();
         assert!(e.contains("edit 7") && e.contains(said), "{e}");
     };
     let from = |n| RawSet {
@@ -501,9 +511,10 @@ fn the_main_part_stays_and_a_dropped_macro_project_is_reported() {
     let root = rels(rel("rId1", "officeDocument", "word/document.xml"));
     let main = rels(rel("rId1", "vbaProject", "vbaProject.bin") + &rel("rId2", "x", "y.xml"));
     let p = package(&[("_rels/.rels", &root), (RELS, &main)]);
-    let run = |part: &str, id: &str, op: RawSet| {
+    let change = |part: &str, id: &str, op: RawSet| {
         let xpath = format!("//rel:Relationship[@Id='{id}']");
-        AddedParts::default().raw_set(
+        run(
+            &AddedParts::default(),
             &p,
             0,
             &RawSet {
@@ -513,21 +524,21 @@ fn the_main_part_stays_and_a_dropped_macro_project_is_reported() {
             },
         )
     };
-    assert!(run("_rels/.rels", "rId1", op("", RawAction::Remove, None)).is_err());
-    assert!(run("_rels/.rels", "rId1", attr("", "Target", "word/other.xml")).is_err());
-    assert!(run(
+    assert!(change("_rels/.rels", "rId1", op("", RawAction::Remove, None)).is_err());
+    assert!(change("_rels/.rels", "rId1", attr("", "Target", "word/other.xml")).is_err());
+    assert!(change(
         "_rels/.rels",
         "rId1",
         attr("", "Target", "/word/document.xml")
     )
     .is_ok());
     assert!(
-        run(RELS, "rId1", op("", RawAction::Remove, None))
+        change(RELS, "rId1", op("", RawAction::Remove, None))
             .unwrap()
             .drops_macros
     );
     assert!(
-        !run(RELS, "rId2", op("", RawAction::Remove, None))
+        !change(RELS, "rId2", op("", RawAction::Remove, None))
             .unwrap()
             .drops_macros
     );
@@ -549,11 +560,12 @@ fn a_macro_part_keeps_the_content_type_in_effect() {
             types.replace("</Types>", &format!("{extra}</Types>")),
         );
         patch.add("xl/vbaProject.bin", "x");
+        patch.add("xl/workbook.xml", "<x/>");
         let op = RawSet {
             part_path: TYPES.into(),
             ..op(xpath, action, fragment)
         };
-        let change = AddedParts::default().raw_set(&save(&p, &patch), 0, &op);
+        let change = run(&AddedParts::default(), &save(&p, &patch), 0, &op);
         change.unwrap().drops_macros
     };
     let project = "/xl/vbaProject.bin";
@@ -573,6 +585,11 @@ fn a_macro_part_keeps_the_content_type_in_effect() {
     assert!(drops(&same, "//ct:Override", RawAction::Remove, None));
     let bin = "//ct:Default[@Extension='bin']";
     assert!(drops(&default, bin, RawAction::Remove, None));
+    let replace = |new: &str| drops(&default, bin, RawAction::Replace, Some(new));
+    assert!(!replace(&same));
+    assert!(replace(&named(project, "application/octet-stream")));
+    // the Default gave the type of a part the Override does not name
+    assert!(replace(&named("/xl/other.bin", VBA)));
     assert!(!add(&default, &named("/word/document.xml", "a/b")));
     let main = "application/vnd.ms-excel.sheet.macroEnabled.main+xml";
     assert!(drops(
@@ -611,7 +628,7 @@ fn applying_a_patch_that_removes_an_added_part_forgets_its_id() {
         attr_value_from_op: Some(0),
         ..attr("//w:p[1]", "r:embed", "")
     };
-    parts.raw_set(&p, 1, &take).unwrap();
+    run(&parts, &p, 1, &take).unwrap();
 
     let mut gone = PackagePatch::default();
     gone.remove("word/media/i.png");
@@ -619,13 +636,13 @@ fn applying_a_patch_that_removes_an_added_part_forgets_its_id() {
     let mut refused = gone.clone();
     refused.remove("word/none.png");
     assert!(parts.apply_patch(&p, &refused).is_err());
-    parts.raw_set(&p, 1, &take).unwrap();
+    run(&parts, &p, 1, &take).unwrap();
     // the relationship stays, so that the part made anew has the same name and id
     let p = parts.apply_patch(&p, &gone).unwrap();
     let mut again = PackagePatch::default();
     again.add("word/media/i.png", "y");
     let p = parts.apply_patch(&p, &again).unwrap();
-    let e = parts.raw_set(&p, 3, &take).unwrap_err().to_string();
+    let e = run(&parts, &p, 3, &take).unwrap_err().to_string();
     assert!(e.contains("deleted"), "{e}");
     assert_eq!(parts.live(&p).unwrap(), []);
 }
