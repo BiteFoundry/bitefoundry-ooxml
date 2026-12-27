@@ -1306,6 +1306,55 @@ pub(crate) fn apply_filter_edit(
     t.save_current(w, wb, reasons, opts)
 }
 
+/// Shows the rows that only the filter of `table` hides and that resizing the table to `range`
+/// takes out of its data. Returns whether there were any.
+pub(crate) fn show_released(
+    w: &mut WorkingParts,
+    wb: &XlsxWorkbook,
+    table: &TableInfo,
+    range: CellRange,
+    reasons: &mut HiddenRowReasons,
+    opts: EditOptions,
+) -> Result<bool> {
+    let mut t = Target::load(w, wb, table.sheet_id)?;
+    let d = t.view()?;
+    let rows = |r: CellRange| {
+        r.start.row.saturating_add(table.header_rows)..=r.end.row.saturating_sub(table.totals_rows)
+    };
+    let (old, new) = (rows(table.range), rows(range));
+    let own = |f: &AutoFilterMeta| matches!(&f.owner, FilterOwner::Table { rel_id } if *rel_id == table.rel_id);
+    let (own, others): (Vec<_>, Vec<_>) = t.filters(&d).into_iter().partition(own);
+    if own.iter().all(|f| f.columns.is_empty()) {
+        return Ok(false);
+    }
+    let styles = t.styles.as_ref().unwrap_or(&wb.styles);
+    let cells = values(wb, styles, &t.info.part_path, &d, None, true)?;
+    let mut kept = evaluate_filter_hidden_rows(&others, &cells, &d.view.hidden_rows, None)?;
+    kept.extend(reasons.manual.iter().chain(&reasons.outline));
+    let shown: BTreeSet<u32> = (reasons.filter.difference(&kept).copied())
+        .filter(|r| old.contains(r) && !new.contains(r))
+        .collect();
+    if shown.is_empty() {
+        return Ok(false);
+    }
+    if !opts.force_unprotect && d.protection.protected && d.protection.auto_filter {
+        return Err(XlsxError::ProtectedSheet {
+            sheet: t.info.name.clone(),
+            coord: None,
+        });
+    }
+    let spans = shown.iter().filter_map(|r| d.rows.get(r));
+    let changes = spans.map(|span| {
+        let tag = open(&t.xml[span.clone()]);
+        let end = span.start + tag.len();
+        (span.start..end, attribute(tag, "hidden", None))
+    });
+    t.xml = splice(&t.xml, changes.collect());
+    t.flush(w)?;
+    reasons.filter.retain(|r| !shown.contains(r));
+    Ok(true)
+}
+
 pub(crate) fn intersects(a: CellRange, b: CellRange) -> bool {
     a.start.col <= b.end.col
         && b.start.col <= a.end.col
@@ -1813,6 +1862,10 @@ pub(crate) fn apply_sort_edit(
         unreachable!()
     };
     if !row_map.is_empty() {
+        if current.is_some() {
+            // An array can have grown into the range when its result was computed.
+            validate_sort(&t, &d, r, opts.force_unprotect)?;
+        }
         t.xml = moved_cells(&t.xml, &d, &kind)?;
         t.xml = moved_refs(&t.xml, "worksheet", r, row_map)?;
         for (kind, path) in &t.linked {

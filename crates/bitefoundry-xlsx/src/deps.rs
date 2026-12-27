@@ -18,7 +18,7 @@ pub(crate) fn filled(c: &RawCell) -> bool {
 }
 
 /// A formula whose result was never stored. An `inlineStr` result counts as stored.
-fn uncached(c: &RawCell) -> bool {
+pub(crate) fn uncached(c: &RawCell) -> bool {
     c.formula.is_some() && c.v.is_none() && c.inline.is_none()
 }
 
@@ -202,8 +202,8 @@ fn reduces(name: &str, arg: usize, area: Option<CellRange>) -> bool {
     }
 }
 
-/// Names already followed, by scope.
-type Seen = BTreeSet<(Option<u32>, String)>;
+/// A name in lowercase and the sheet it is used on, which decides what it stands for.
+type NameUse = (u32, String);
 
 struct Anchor {
     at: Key,
@@ -275,7 +275,7 @@ impl<'a> Graph<'a> {
                     Some(FormulaKind::DataTable { .. }) => continue,
                     _ => (None, false),
                 };
-                if dynamic || graph.spills(f, s, c.coord, &mut BTreeSet::new()) {
+                if dynamic || graph.spills(f, s, c.coord, &mut BTreeMap::new()) {
                     let stored = stored.unwrap_or(CellRange::single(c.coord));
                     if !stored.is_single() {
                         graph.arrays.push((key, stored, true));
@@ -308,13 +308,12 @@ impl<'a> Graph<'a> {
     }
 
     /// The definition `name` has when used on `s`, its own first and then the workbook's, with the
-    /// sheet its references start from. `None` for a name that is unknown or was `seen` before.
+    /// sheet its references start from.
     fn name<'s>(
         &self,
         s: &'s SheetInfo,
         sheet: Option<&str>,
         name: &str,
-        seen: &mut Seen,
     ) -> Option<(&'s SheetInfo, &'a DefinedNameInfo)>
     where
         'a: 's,
@@ -322,8 +321,7 @@ impl<'a> Graph<'a> {
         let s = sheet.and_then(|n| self.span(n).first()).unwrap_or(s);
         let keys = [Some(s.sheet_id), None].map(|id| (id, name.to_lowercase()));
         let key = keys.into_iter().find(|k| self.names.contains_key(k))?;
-        let n = self.names[&key];
-        seen.insert(key).then_some((s, n))
+        Some((s, self.names[&key]))
     }
 
     /// The table a structured reference names; an empty name is the table around `at`.
@@ -347,7 +345,7 @@ impl<'a> Graph<'a> {
         f: &str,
         s: &SheetInfo,
         at: CellCoord,
-        seen: &mut Seen,
+        seen: &mut BTreeSet<NameUse>,
         out: &mut Vec<Area>,
     ) -> bool {
         let mut spans = false;
@@ -363,8 +361,10 @@ impl<'a> Graph<'a> {
                     }
                 }
                 Token::Name { sheet, name } => {
-                    if let Some((s, n)) = self.name(s, sheet.as_deref(), name, seen) {
-                        spans |= self.collect(&n.formula, s, at, seen, out);
+                    if let Some((s, n)) = self.name(s, sheet.as_deref(), name) {
+                        if seen.insert((s.sheet_id, name.to_lowercase())) {
+                            spans |= self.collect(&n.formula, s, at, seen, out);
+                        }
                     } else if let Some(t) = self.tables.get(&name.to_lowercase()) {
                         out.push((t.sheet_id, self.structured(t, "", s.sheet_id, at)));
                     }
@@ -377,8 +377,15 @@ impl<'a> Graph<'a> {
     }
 
     /// Whether `f` can give more than one cell: a dynamic array function, a multi-cell range,
-    /// an array constant or a spill reference that no enclosing function reduces.
-    fn spills(&self, f: &str, s: &SheetInfo, at: CellCoord, seen: &mut Seen) -> bool {
+    /// an array constant or a spill reference that no enclosing function reduces. `names` keeps
+    /// the answer for each name; one that is still being followed leads back to itself.
+    fn spills(
+        &self,
+        f: &str,
+        s: &SheetInfo,
+        at: CellCoord,
+        names: &mut BTreeMap<NameUse, bool>,
+    ) -> bool {
         let mut calls: Vec<(String, usize)> = vec![];
         let mut single = false;
         let mut found = false;
@@ -399,8 +406,16 @@ impl<'a> Graph<'a> {
                     }
                 }
                 Token::Name { sheet, name } => {
-                    many = match self.name(s, sheet.as_deref(), name, seen) {
-                        Some((s, n)) => self.spills(&n.formula, s, at, seen),
+                    many = match self.name(s, sheet.as_deref(), name) {
+                        Some((s, n)) => {
+                            let key = (s.sheet_id, name.to_lowercase());
+                            names.get(&key).copied().unwrap_or_else(|| {
+                                names.insert(key.clone(), false);
+                                let many = self.spills(&n.formula, s, at, names);
+                                names.insert(key, many);
+                                many
+                            })
+                        }
                         None => self.tables.contains_key(&name.to_lowercase()),
                     }
                 }
@@ -685,6 +700,47 @@ impl<'a> Graph<'a> {
         };
         self.formulas.keys().filter(reads).copied().collect()
     }
+
+    /// Formulas without a result in the totals rows of the tables on the sheets where `edits`
+    /// hide or show rows, and what depends on them, except for references across sheets.
+    #[cfg(feature = "calc")]
+    pub(crate) fn missing_totals(&self, edits: &[XlsxEdit]) -> BTreeSet<Key> {
+        let mut out = BTreeSet::new();
+        for e in edits {
+            let (XlsxEdit::Filter(
+                FilterEdit::Toggle { sheet_id: id, .. }
+                | FilterEdit::SetColumn { sheet_id: id, .. }
+                | FilterEdit::ClearAllColumns { sheet_id: id, .. }
+                | FilterEdit::Reapply { sheet_id: id, .. },
+            )
+            | XlsxEdit::Rows(
+                AxisEdit::SetHidden { sheet_id: id, .. }
+                | AxisEdit::SetCollapsed { sheet_id: id, .. },
+            )) = e
+            else {
+                continue;
+            };
+            let Some(d) = self.sheet(*id) else { continue };
+            for t in d.tables.iter().filter(|t| t.totals_rows > 0) {
+                let first = (t.range.end.row + 1).saturating_sub(t.totals_rows);
+                let cells = d.cells_in(t.range).filter(|c| c.coord.row >= first);
+                out.extend(cells.filter(|c| uncached(c)).map(|c| (*id, c.coord)));
+            }
+        }
+        self.spread(&mut out, &[], &BTreeSet::new());
+        out.retain(|k| self.span_read_by(&BTreeSet::from([*k])).is_none());
+        out
+    }
+
+    /// A formula with a reference across sheets that evaluating `targets` would evaluate too.
+    fn span_read_by(&self, targets: &BTreeSet<Key>) -> Option<Key> {
+        if self.spans.is_empty() {
+            return None;
+        }
+        let areas = targets.iter().map(|k| (k.0, CellRange::single(k.1)));
+        let read = self.reads(areas.collect(), targets).formulas;
+        read.into_iter().find(|k| self.spans.contains(k))
+    }
 }
 
 /// Brings the results a sort or filter is about to read from `keys` up to date. Returns the
@@ -709,26 +765,29 @@ pub(crate) fn refresh_keys(
     let mut dirty = roots.clone();
     graph.spread(&mut dirty, &freed, &none);
     let reads = graph.reads(keys, &dirty);
-    let spans = |k: &&Key| graph.spans.contains(k);
+    if reads.unresolved.is_empty() {
+        return Ok(None);
+    }
+    // Results derived from a missing one are out of date as well.
+    dirty.extend(&reads.unresolved);
+    graph.spread(&mut dirty, &freed, &none);
+    let targets: BTreeSet<_> = reads.formulas.intersection(&dirty).copied().collect();
     let (blocked, detail) = if w.keys.defer || cfg!(not(feature = "calc")) {
         let detail = "the sort or filter reads it before it is recalculated; \
                       recalculate the workbook or run the edit without deferring";
-        (reads.unresolved.first(), detail)
+        (reads.unresolved.first().copied(), detail)
     } else {
         let detail =
             "the sort or filter reads a reference across sheets, which only Excel computes";
-        (reads.unresolved.iter().find(spans), detail)
+        (graph.span_read_by(&targets), detail)
     };
-    if let Some(&(id, at)) = blocked {
+    if let Some((id, at)) = blocked {
         let s = wb.info.sheets.iter().find(|s| s.sheet_id == id);
         return Err(XlsxError::UncomputableFormula {
             sheet: s.map_or_else(|| id.to_string(), |s| s.name.clone()),
             coord: at.to_a1(),
             detail: detail.into(),
         });
-    }
-    if reads.unresolved.is_empty() {
-        return Ok(None);
     }
     #[cfg(not(feature = "calc"))]
     {
@@ -737,10 +796,6 @@ pub(crate) fn refresh_keys(
     }
     #[cfg(feature = "calc")]
     {
-        // Results derived from a missing one are out of date as well.
-        dirty.extend(&reads.unresolved);
-        graph.spread(&mut dirty, &freed, &none);
-        let targets: BTreeSet<_> = reads.formulas.intersection(&dirty).copied().collect();
         let mut diff = crate::calc::evaluate_scoped(wb, w, &graph, targets.clone())?;
         let updated: BTreeSet<Key> = (diff.updates.iter().map(|u| (u.sheet_id, u.coord)))
             .chain(diff.cleared_spills.iter().copied())

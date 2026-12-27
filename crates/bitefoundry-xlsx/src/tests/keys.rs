@@ -528,3 +528,238 @@ fn inline_text_results_count_as_current() {
         assert_eq!((shown(&wb, "B2").as_str(), hidden(&wb, 1)), ("KR", vec![3]));
     }
 }
+
+#[test]
+fn an_array_that_grew_into_the_sorted_rows_is_not_torn_apart() {
+    let cells = [
+        ("A2", "{A2:B2}=SEQUENCE(1,$D$2,11)|11"),
+        ("B2", "12"),
+        ("D2", "2"),
+        ("C3", "10"),
+    ];
+    let bytes = book(
+        &[Sheet {
+            cells: &cells,
+            ..Sheet::default()
+        }],
+        "",
+    );
+    let edits = |descending| [num("D2", 3.), sort_on(1, "C2:C3", 0, descending, false)];
+    for defer in modes() {
+        let (index, _, message) = refused(&bytes, &edits(false), defer);
+        assert_eq!(index, 1);
+        assert!(defer || message.contains("array"), "{message}");
+    }
+    if CALC {
+        // rows that are in order already stay where they are
+        let wb = open(&save(&bytes, &edits(true), false));
+        assert_eq!(all_shown(&wb, "A2 B2 C2 C3"), "11 12 13 10");
+    }
+}
+
+#[test]
+fn a_missing_result_that_reads_a_reference_across_sheets_is_refused() {
+    let one = |b2: &'static str| {
+        let cells = [
+            ("A1", "'a"),
+            ("B1", "'b"),
+            ("F2", "=SUM(Sheet1:Sheet3!A2)|6"),
+            ("A2", "1"),
+            ("B2", b2),
+            ("B3", "=4+5"),
+        ];
+        let sheet = |cells| Sheet {
+            cells,
+            ..Sheet::default()
+        };
+        let first = Sheet {
+            tail: r#"<autoFilter ref="A1:B3"/>"#,
+            ..sheet(&cells)
+        };
+        book(
+            &[first, sheet(&[("A2", "2")]), sheet(&[("A2", "3")])],
+            "<definedName name=\"Total\">Sheet1!$F$2</definedName>",
+        )
+    };
+    let by_7 = [filter(1, 1, "7")];
+    for b2 in ["=F2+1", "=Total+1"] {
+        for defer in modes() {
+            assert_eq!(refused(&one(b2), &by_7, defer).0, 0, "{b2}");
+        }
+    }
+    if CALC {
+        // a stored result is not evaluated, whatever it reads
+        let wb = open(&save(&one("=F2+1|7"), &by_7, false));
+        assert_eq!(
+            (all_shown(&wb, "F2 B2 B3"), hidden(&wb, 1)),
+            ("6 7 9".into(), vec![3])
+        );
+    }
+}
+
+#[test]
+fn a_name_used_twice_spills_wherever_it_is_not_reduced() {
+    let names = "<definedName name=\"Price\">Sheet1!$D$2:$E$3</definedName>\
+        <definedName name=\"Both\">SUM(Price)+Price</definedName>\
+        <definedName name=\"Loop\">Loop+Price</definedName>";
+    for f in [
+        "=SUM(Price)+Price",
+        "=Price+SUM(Price)",
+        "=SUM(Both)*0+Both",
+    ] {
+        let cells = [
+            ("A1", "'a"),
+            ("B1", "'b"),
+            ("B4", "99"),
+            ("A2", f),
+            ("D2", "11"),
+            ("E2", "12"),
+            ("D3", "13"),
+            ("E3", "14"),
+            ("H9", "=SUM(Loop)|0"),
+        ];
+        let bytes = book(
+            &[Sheet {
+                cells: &cells,
+                tail: r#"<autoFilter ref="A1:B4"/>"#,
+                ..Sheet::default()
+            }],
+            names,
+        );
+        let edits = [filter(1, 1, "62")];
+        assert_eq!(refused(&bytes, &edits, true).0, 0, "{f}");
+        // the engine does not follow a name inside a name
+        if CALC && !f.contains("Both") {
+            let wb = open(&save(&bytes, &edits, false));
+            assert_eq!(all_shown(&wb, "A2 B2 A3 B3"), "61 62 63 64", "{f}");
+            assert_eq!(hidden(&wb, 1), [3, 4], "{f}");
+        }
+    }
+}
+
+#[cfg(feature = "calc")]
+#[test]
+fn a_stale_result_that_is_overwritten_needs_no_recalculation() {
+    let cells = [("A1", "'a"), ("A2", "=1+1"), ("A3", "5"), ("B2", "=A2*2|9")];
+    let bytes = book(
+        &[Sheet {
+            cells: &cells,
+            tail: r#"<autoFilter ref="A1:A3"/>"#,
+            ..Sheet::default()
+        }],
+        "",
+    );
+    let (none, opts) = (CalcDiff::default(), EditOptions::default());
+    for (last, value) in [
+        (num("B2", 99.), "99"),
+        (clear("B2", ClearKind::Contents), ""),
+    ] {
+        let edits = [filter(1, 0, "2"), last];
+        let mut live = open(&bytes);
+        live.apply_in_memory(&edits, &none, opts).unwrap();
+        let given = open(&bytes).apply_edits_with_diff(&edits, &none, opts);
+        for wb in [
+            open(&save(&bytes, &edits, false)),
+            live,
+            open(&given.unwrap().0),
+        ] {
+            assert_eq!(all_shown(&wb, "A2 B2"), format!("2 {value}"));
+            assert_eq!((hidden(&wb, 1), wb.full_calc_on_load()), (vec![3], false));
+        }
+    }
+    // a new formula has no result until something evaluates it
+    let edits = [filter(1, 0, "2"), fx("B2", "A2*3")];
+    let given = open(&bytes).apply_edits_with_diff(&edits, &none, opts);
+    assert!(open(&given.unwrap().0).full_calc_on_load());
+    let wb = open(&save(&bytes, &edits, false));
+    assert_eq!(
+        (shown(&wb, "B2").as_str(), wb.full_calc_on_load()),
+        ("6", false)
+    );
+}
+
+#[test]
+fn only_calls_make_a_formula_depend_on_hidden_rows() {
+    let depends = crate::patch::visibility_formula;
+    for f in [
+        "SUBTOTAL(109,A2:A4)",
+        "1+subtotal(9,A1)",
+        "_xlfn.AGGREGATE(9,5,A2:A4)",
+        "IF(A1=\"x\",AGGREGATE(9,5,A2),0)",
+    ] {
+        assert!(depends(f), "{f}");
+    }
+    for f in [
+        "IF(D2=1,\"Subtotal\",\"AGGREGATE(1)\")",
+        "'Subtotal'!A1",
+        "Sales[Subtotal]",
+        "SUM(A1)",
+    ] {
+        assert!(!depends(f), "{f}");
+    }
+    let tail = r#"<autoFilter ref="A1:B3"><filterColumn colId="0"><filters><filter val="KR"/></filters></filterColumn></autoFilter>"#;
+    let cells = [
+        ("A1", "'a"),
+        ("A2", "=IF(D2=1,\"Subtotal\",SHEETS(B2))|'KR"),
+        ("A3", "'US"),
+        ("G1", "=\"Subtotal\"&SHEETS(B2)|'kept"),
+    ];
+    let bytes = book(
+        &[Sheet {
+            cells: &cells,
+            tail,
+            hidden: &[3],
+            ..Sheet::default()
+        }],
+        "",
+    );
+    let release = [XlsxEdit::Filter(FilterEdit::ClearAllColumns {
+        sheet_id: 1,
+        owner: FilterOwner::Worksheet,
+    })];
+    for defer in modes() {
+        let wb = open(&save(&bytes, &release, defer));
+        assert_eq!(all_shown(&wb, "A2 G1"), "KR kept");
+        assert_eq!((hidden(&wb, 1), wb.full_calc_on_load()), (vec![], false));
+    }
+}
+
+#[test]
+fn a_filter_fills_in_the_missing_totals_of_its_sheet() {
+    let table = r#"<table name="Sales" displayName="Sales" ref="A1:B4" totalsRowCount="1"><autoFilter ref="A1:B3"/><tableColumns count="2"><tableColumn id="1" name="Region"/><tableColumn id="2" name="Rev" totalsRowFunction="custom"><totalsRowFormula>SUM(B2:B3)</totalsRowFormula></tableColumn></tableColumns></table>"#;
+    let book = |total: &str| {
+        let cells = [
+            ("A1", "'Region"),
+            ("B1", "'Rev"),
+            ("A2", "'KR"),
+            ("B2", "10"),
+            ("A3", "'US"),
+            ("B3", "20"),
+            ("B4", total),
+            ("D1", "=B4*2|7"),
+            ("E1", "=1+1"),
+        ];
+        let first = Sheet {
+            cells: &cells,
+            tables: &[table],
+            ..Sheet::default()
+        };
+        super::book(&[first, Sheet::default()], "")
+    };
+    let edits = [filter_by(1, table_owner("rId1"), 0, "KR")];
+    let wb = open(&save(&book("=SUM(B2:B3)"), &edits, !CALC));
+    // what has nothing to do with the table stays as it was
+    let values = if CALC { "30 60 " } else { " 7 " };
+    assert_eq!(
+        (all_shown(&wb, "B4 D1 E1"), hidden(&wb, 1)),
+        (values.into(), vec![3])
+    );
+    if CALC {
+        // Excel alone can fill these in, which does not stop the filter
+        for f in ["=SUM(Sheet1:Sheet2!B2)", "=CUBEVALUE(B2)"] {
+            let wb = open(&save(&book(f), &edits, false));
+            let left = (all_shown(&wb, "B4 D1"), hidden(&wb, 1));
+            assert_eq!(left, (" 7".into(), vec![3]), "{f}");
+        }
+    }
+}

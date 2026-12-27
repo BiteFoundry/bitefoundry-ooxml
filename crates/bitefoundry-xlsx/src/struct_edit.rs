@@ -210,6 +210,8 @@ pub(crate) struct WorkingParts<'a> {
     pub(crate) trace: Option<EditTrace>,
     /// 1-based index of the edit being applied, for `trace`.
     pub(crate) edit: usize,
+    /// 1-based index in the caller's batch of each staged edit; empty when they are the same.
+    pub(crate) origin: Vec<usize>,
     /// What the batch's [`XlsxEdit::AddPart`]s created and no edit deleted since.
     pub(crate) added: opc::AddedParts,
     pub(crate) keys: KeyState,
@@ -242,6 +244,7 @@ impl<'a> WorkingParts<'a> {
             sst_items_changed: false,
             trace: None,
             edit: 0,
+            origin: vec![],
             added: Default::default(),
             keys: KeyState::default(),
         }
@@ -1142,11 +1145,20 @@ pub(crate) fn remove_table_part(
 ) -> Result {
     let xml = w.xml(owner)?;
     let nodes = elements(&xml)?;
+    let mut listed = None;
+    reader::walk(owner, &xml, |path, n| {
+        if let Some(e) = n.tag.filter(|_| path == "/worksheet/tableParts/tablePart") {
+            if reader::relationship_id(owner, e, n.resolver).is_ok_and(|id| id == rid) {
+                listed = Some(n.span.start);
+            }
+        }
+        Ok(())
+    })?;
     if let Some(parent) = find(&nodes, "tableParts") {
         let items: Vec<_> = parent.children(&nodes, "tablePart").collect();
         let mut changes = vec![];
         for n in &items {
-            if attr(n.open(&xml), "r:id") == Some(rid) {
+            if listed == Some(n.start) {
                 changes.push((n.start..n.end, String::new()))
             }
         }

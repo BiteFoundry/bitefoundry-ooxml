@@ -468,7 +468,8 @@ impl XlsxWorkbook {
         }
         let next = request.offset.saturating_add(matches.len());
         Ok(QueryResult {
-            next_offset: (next < total).then_some(next),
+            // An empty page leads nowhere: its next offset would be its own.
+            next_offset: (next < total && !matches.is_empty()).then_some(next),
             matches,
             total,
             offset: request.offset,
