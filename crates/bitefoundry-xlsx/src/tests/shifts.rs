@@ -1068,3 +1068,65 @@ fn a_filter_shifted_away_after_other_edits_shows_its_rows() {
         }
     }
 }
+
+#[test]
+fn a_filtered_row_hidden_again_by_hand_stays_hidden() {
+    use ShiftDirection::*;
+    let cells = [
+        ("A1", "'a"),
+        ("A2", "1"),
+        ("A3", "2"),
+        ("A4", "1"),
+        ("A6", "33"),
+    ];
+    let tail = r#"<autoFilter ref="A1:A3"><filterColumn colId="0"><filters><filter val="1"/></filters></filterColumn></autoFilter>"#;
+    // the filter hides row 3, and row 4 is hidden by hand
+    let filtered = Sheet {
+        hidden: &[3, 4],
+        ..sheet(&cells, tail)
+    };
+    let bytes = book(&[filtered, sheet(&[("A1", "1"), ("A2", "2")], "")], "");
+    let hide = |hidden| {
+        XlsxEdit::Rows(AxisEdit::SetHidden {
+            sheet_id: 1,
+            start: 3,
+            end: 3,
+            hidden,
+        })
+    };
+    let there = || XlsxEdit::ShiftCells {
+        sheet_id: 2,
+        address: area("A1"),
+        direction: Down,
+    };
+    let up = || shift("A1:A3", Up);
+    for between in [shift("D1", Down), there()] {
+        for first in [vec![], vec![num("J9", 1.)], vec![there()]] {
+            for (by_hand, rows) in [
+                (vec![hide(false), hide(true)], vec![3, 4]),
+                (vec![hide(true)], vec![3, 4]),
+                (vec![hide(false)], vec![4]),
+                (vec![], vec![4]),
+            ] {
+                let mut edits = first.clone();
+                edits.extend(by_hand);
+                edits.extend([num("A3", 1.), between.clone(), up()]);
+                for defer in modes() {
+                    let mut live = open(&bytes);
+                    let opts = EditOptions::default();
+                    match defer {
+                        true => live.apply_in_memory_deferred(&edits, opts).map(drop),
+                        false => live
+                            .apply_in_memory(&edits, &CalcDiff::default(), opts)
+                            .map(drop),
+                    }
+                    .unwrap();
+                    for wb in [open(&save(&bytes, &edits, defer)), live] {
+                        assert_eq!(hidden(&wb, 1), rows, "{edits:?}");
+                        assert_eq!(shown(&wb, "A3"), "33");
+                    }
+                }
+            }
+        }
+    }
+}

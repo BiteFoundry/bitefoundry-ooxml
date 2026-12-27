@@ -233,6 +233,35 @@ struct Refs {
     /// Whether it calls `INDIRECT` or `OFFSET` with arguments that are not literal, so that its
     /// cells show only once it is evaluated.
     computed: bool,
+    /// The sheets `INDIRECT` names in text, in lowercase. `None` when evaluation decides.
+    titles: BTreeSet<Option<String>>,
+}
+
+/// The text of an argument that is one string literal.
+fn literal_text(arg: &str) -> Option<String> {
+    let text = arg.strip_prefix('"')?.strip_suffix('"')?;
+    // A quote that is not doubled ends the literal, as in `"A"&"1"`.
+    let single = text.matches('"').count() == 2 * text.matches("\"\"").count();
+    single.then(|| text.replace("\"\"", "\""))
+}
+
+/// The sheets `INDIRECT` finds in its first argument, as in [`Refs::titles`].
+fn titles(arg: &str) -> BTreeSet<Option<String>> {
+    let Some(text) = literal_text(arg) else {
+        return BTreeSet::from([None]);
+    };
+    let mut out = BTreeSet::new();
+    scan(&text, "", |token| {
+        if let Token::Area { sheet, .. }
+        | Token::Name {
+            sheet: Some(sheet), ..
+        } = token
+        {
+            out.insert(Some(sheet.to_lowercase()));
+        }
+        None
+    });
+    out
 }
 
 /// A call or parenthesis whose end [`Graph::collect`] has not reached.
@@ -258,6 +287,8 @@ pub(crate) struct Graph<'a> {
     pub(crate) spans: BTreeMap<Key, Vec<(u32, u32)>>,
     /// Formulas with [`Refs::computed`] references. Any of them may read a result across sheets.
     pub(crate) computed: BTreeSet<Key>,
+    /// The [`Refs::titles`] of each formula that has some.
+    titles: BTreeMap<Key, BTreeSet<Option<String>>>,
     /// Stored multi-cell arrays; `true` for dynamic ones.
     pub(crate) arrays: Vec<(Key, CellRange, bool)>,
 }
@@ -281,6 +312,7 @@ impl<'a> Graph<'a> {
             anchors: vec![],
             spans: BTreeMap::new(),
             computed: BTreeSet::new(),
+            titles: BTreeMap::new(),
             arrays: vec![],
         };
         for n in &wb.defined_names {
@@ -306,6 +338,9 @@ impl<'a> Graph<'a> {
                 }
                 if refs.computed {
                     graph.computed.insert(key);
+                }
+                if !refs.titles.is_empty() {
+                    graph.titles.insert(key, refs.titles);
                 }
                 graph.formulas.insert(key, refs.areas);
                 let (stored, dynamic) = match c.formula_kind {
@@ -390,6 +425,8 @@ impl<'a> Graph<'a> {
         seen: &mut BTreeSet<NameUse>,
         out: &mut Refs,
     ) {
+        // `seen` keeps the names already left behind, so it only tells at the start.
+        let named = !seen.is_empty();
         let mut calls: Vec<Call> = vec![];
         let (mut ranged, mut resolved) = (false, false);
         scan(f, &s.name, |token| {
@@ -403,7 +440,7 @@ impl<'a> Graph<'a> {
                 } => {
                     // A spill has no fixed size, and a name moves relative references.
                     let [a, b] = [1, 2].map(|n| CellCoord { row: n, col: n });
-                    if !own.ends_with('#') && (seen.is_empty() || shift_formula(own, a, b) == own) {
+                    if !own.ends_with('#') && (!named || shift_formula(own, a, b) == own) {
                         text = "&";
                     }
                     let sheets = self.span(&sheet);
@@ -445,11 +482,14 @@ impl<'a> Graph<'a> {
                     let call = calls.pop();
                     let call = call.filter(|c| matches!(&*c.name, "INDIRECT" | "OFFSET"));
                     if let Some(call) = call {
+                        if call.name == "INDIRECT" {
+                            out.titles.extend(titles(&call.args[0].0));
+                        }
                         if let Some(area) = self.literal(&call, s) {
                             // `OFFSET` does not read the cells it starts from.
                             before = call.areas;
                             out.areas.truncate(before);
-                            out.areas.push(area);
+                            out.areas.extend(area);
                             (text, resolved) = ("&", true);
                         } else {
                             out.computed = true;
@@ -467,7 +507,9 @@ impl<'a> Graph<'a> {
                     text = t.trim();
                 }
             }
-            if let Some((arg, area)) = calls.last_mut().and_then(|c| c.args.last_mut()) {
+            // Spaces around a reference change nothing.
+            let call = calls.last_mut().filter(|_| !text.is_empty());
+            if let Some((arg, area)) = call.and_then(|c| c.args.last_mut()) {
                 *arg += text;
                 *area = match out.areas[before..] {
                     [one] => Some(one),
@@ -481,12 +523,12 @@ impl<'a> Graph<'a> {
     }
 
     /// The cells of `INDIRECT` with a literal A1 address, or of `OFFSET` with literal distances
-    /// and sizes. `None` when only evaluating the call shows them.
-    fn literal(&self, call: &Call, s: &SheetInfo) -> Option<Area> {
+    /// and sizes. `None` when only evaluating the call shows them, and no cells when the sheet
+    /// does not exist.
+    fn literal(&self, call: &Call, s: &SheetInfo) -> Option<Option<Area>> {
         let arg = |i: usize| call.args.get(i).map(|a| a.0.as_str());
         if call.name == "INDIRECT" {
-            let text = arg(0)?.strip_prefix('"')?.strip_suffix('"')?;
-            let text = text.replace("\"\"", "\"");
+            let text = literal_text(arg(0)?)?;
             let mut found = None;
             scan(&text, &s.name, |token| {
                 if let Token::Area {
@@ -501,10 +543,11 @@ impl<'a> Graph<'a> {
                 None
             });
             let (sheet, range) = found.filter(|_| matches!(arg(1), None | Some("1")))?;
-            let [sheet] = self.span(&sheet) else {
-                return None;
+            let sheet = match self.span(&sheet) {
+                _ if sheet.contains(':') => return None,
+                sheets => sheets.first(),
             };
-            return Some((sheet.sheet_id, range));
+            return Some(sheet.map(|s| (s.sheet_id, range)));
         }
         let (id, base) = call.args[0].1.filter(|_| arg(0) == Some("&"))?;
         let line = |start: u32, end: u32, by: usize, max: u32| {
@@ -523,7 +566,8 @@ impl<'a> Graph<'a> {
         let rows = line(base.start.row, base.end.row, 1, CellCoord::MAX_ROW)?;
         let cols = line(base.start.col, base.end.col, 2, CellCoord::MAX_COL)?;
         let at = |row, col| CellCoord { row, col };
-        Some((id, CellRange::new(at(rows.0, cols.0), at(rows.1, cols.1))))
+        let range = CellRange::new(at(rows.0, cols.0), at(rows.1, cols.1));
+        Some(Some((id, range)))
     }
 
     /// Whether `f` can give more than one cell: a dynamic array function, a multi-cell range,
@@ -714,11 +758,18 @@ impl<'a> Graph<'a> {
             })
         });
         // `INDIRECT` names a sheet in text, which no edit rewrites.
-        let titles = |wb: &XlsxWorkbook| -> BTreeSet<String> {
-            (wb.info.sheets.iter().map(|s| s.name.to_lowercase())).collect()
+        let sheets = |wb: &XlsxWorkbook| -> BTreeSet<(Option<String>, String)> {
+            let sheets = wb.info.sheets.iter();
+            (sheets.map(|s| (Some(s.name.to_lowercase()), s.part_path.clone()))).collect()
         };
-        let titled = &titles(old) ^ &titles(self.wb);
-        if !renamed.is_empty() || !resized.is_empty() || !titled.is_empty() || hidden {
+        let moved = &sheets(old) ^ &sheets(self.wb);
+        let mut titled: BTreeSet<Option<String>> = moved.into_iter().map(|s| s.0).collect();
+        if !titled.is_empty() {
+            titled.insert(None);
+        }
+        let named = self.titles.iter().filter(|(_, t)| !t.is_disjoint(&titled));
+        dirty.extend(named.map(|(k, _)| *k));
+        if !renamed.is_empty() || !resized.is_empty() || hidden {
             for &key in self.formulas.keys() {
                 let f = self
                     .cell(key)
@@ -729,7 +780,7 @@ impl<'a> Graph<'a> {
                 // The areas of a formula leave out what `INDIRECT` reads.
                 if hidden && visibility_formula(f)
                     || holds(&renamed)
-                    || lower.contains("indirect(") && (holds(&resized) || holds(&titled))
+                    || lower.contains("indirect(") && holds(&resized)
                 {
                     dirty.insert(key);
                 }
