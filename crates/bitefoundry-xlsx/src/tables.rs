@@ -83,8 +83,8 @@ fn sheet(wb: &XlsxWorkbook, id: u32) -> Result<(&SheetInfo, &ParsedSheet)> {
     Ok((s, &wb.parsed[&s.part_path]))
 }
 
-/// Clears the filter of a table that is about to lose it, which shows its rows again. A table
-/// that shrinks only shows the rows it leaves behind.
+/// Clears the filter of a table that is about to lose it, which shows its rows again. The rows a
+/// resize leaves behind are shown after it, by [`sort_filter::show_released`].
 pub(crate) fn release_filter(
     w: &mut WorkingParts,
     wb: &XlsxWorkbook,
@@ -100,13 +100,10 @@ pub(crate) fn release_filter(
             ..
         } if *has_header == Some(false) || *auto_filter == Some(false) => name,
         TableEdit::Delete { name } => name,
-        TableEdit::Resize { name, range } => {
-            let t = find(wb, name)?;
-            let reasons = sort_filter::snapshot(w, wb, t.sheet_id, reasons)?;
-            if !sort_filter::show_released(w, wb, t, *range, reasons, opts)? {
-                return Ok(None);
-            }
-            return reader::reload_working(wb, w, &w.dirty, w.sst_items_changed).map(Some);
+        TableEdit::Resize { name, .. } => {
+            // Why its rows are hidden shows only before the resize.
+            sort_filter::snapshot(w, wb, find(wb, name)?.sheet_id, reasons)?;
+            return Ok(None);
         }
         _ => return Ok(None),
     };
