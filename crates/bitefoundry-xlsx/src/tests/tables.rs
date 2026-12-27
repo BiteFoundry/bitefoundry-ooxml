@@ -1445,6 +1445,167 @@ fn a_formula_text_does_not_change_what_names_evaluate_to() {
 
 #[cfg(feature = "calc")]
 #[test]
+fn a_formula_text_keeps_table_references() {
+    let names = r#"<definedName name="Height">ROWS(One[Region])</definedName>"#;
+    let text = r#"=IF(AND(Height=1,ROWS(One[Region])=1),"KR","US")"#;
+    let reads =
+        r#"=IF(AND(Height=1,EXACT(FORMULATEXT(F1),"=Height+ROWS(One[Region])")),"KR","US")"#;
+    let edits = [resize("One", "A1:A2")];
+    // cells, and what they show after the edit
+    type Cells<'a> = &'a [(&'a str, &'a str, &'a str)];
+    let cases: &[(&str, Cells)] = &[
+        (
+            text,
+            &[
+                ("F1", "=FORMULATEXT(D3)", text),
+                ("F2", r#"=FORMULATEXT(INDIRECT("D3"))"#, text),
+            ],
+        ),
+        (reads, &[("F1", "=Height+ROWS(One[Region])|4", "2")]),
+        // filled down, next to the same cells written without the table
+        (
+            text,
+            &[
+                ("E1", "=ROWS(One[Region])+G1|2", "1"),
+                ("E2", "=ROWS(One[Region])+G2|2", "1"),
+                ("E3", "=ROWS($A$2)+G3|1", "1"),
+                ("F1", "=FORMULATEXT(E1)", "=ROWS(One[Region])+G1"),
+                ("F2", "=FORMULATEXT(E2)", "=ROWS(One[Region])+G2"),
+                ("F3", "=FORMULATEXT(E3)", "=ROWS($A$2)+G3"),
+                ("H1", r#"="[x"&"]"|'[x]"#, "[x]"),
+                ("H2", "=FORMULATEXT(H1)", r#"="[x"&"]""#),
+            ],
+        ),
+    ];
+    for (d3, case) in cases {
+        let own = format!("{d3}|'US");
+        let mut cells = vec![
+            ("A1", "'Region"),
+            ("A2", "'KR"),
+            ("A3", "'US"),
+            ("D1", "'Region"),
+            ("D2", "'KR"),
+            ("D3", &own),
+        ];
+        cells.extend(case.iter().map(|(at, f, _)| (*at, *f)));
+        let bytes = filtered_pair("A1:A3", "D1:D3", &[3], &cells, names);
+        for wb in both(&bytes, &edits, false) {
+            let again = open(&wb.to_zip_bytes().unwrap());
+            for wb in [wb, again] {
+                assert_eq!((shown(&wb, "D3").as_str(), hidden(&wb, 1)), ("KR", vec![]));
+                assert_eq!(formula(&wb, "D3"), d3[1..]);
+                assert!(!wb.full_calc_on_load());
+                for (at, f, value) in *case {
+                    assert_eq!(shown(&wb, at), *value, "{at}: {f}");
+                    assert_eq!(formula(&wb, at), f.split('|').next().unwrap()[1..]);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "calc")]
+#[test]
+fn a_formula_text_is_the_formula_that_is_saved() {
+    let shared = r#"<f t="shared" ref="C2:C3" si="0">SUM(One[Region])+D2</f>"#;
+    let bytes = filtered_pair(
+        "A1:A3",
+        "J1:J3",
+        &[],
+        &[
+            ("A1", "'Region"),
+            ("A2", "1"),
+            ("A3", "2"),
+            ("C2", "=SUM(One[Region])+D2|3"),
+            ("C3", "=SUM(One[Region])+D3|3"),
+            ("E2", "=FORMULATEXT(C2)"),
+            ("E3", "=FORMULATEXT(C3)"),
+            ("F1", "=SUM(_xlfn._xlws.SORT(One[Region]))|3"),
+            ("F2", "=FORMULATEXT(F1)"),
+            ("G1", "{G1:G2}=One[Region]*2|2"),
+            ("G2", "4"),
+            ("G3", "=FORMULATEXT(G1)"),
+            ("H2", "=FORMULATEXT(H1)"),
+            ("I1", "=SUBTOTAL(9,One[Region])|3"),
+            ("I2", "=SUBTOTAL(9,I1:I1,A2:A3)|3"),
+            ("I3", "=FORMULATEXT(I1)"),
+            ("J1", "'Region"),
+        ],
+        "",
+    );
+    let xml = part(&bytes, "xl/worksheets/sheet1.xml")
+        .replace("<f>SUM(One[Region])+D2</f>", shared)
+        .replace("<f>SUM(One[Region])+D3</f>", r#"<f t="shared" si="0"/>"#);
+    let source = OpcPackage::from_bytes(bytes, OpcConfig::default()).unwrap();
+    let mut patch = bitefoundry_opc::PackagePatch::default();
+    patch.replace("xl/worksheets/sheet1.xml", xml);
+    let bytes = source.save_patched_to_bytes(&patch).unwrap();
+    let new = fx("H1", "ROWS(One[Region])");
+    let check = |wb: &XlsxWorkbook| {
+        assert_eq!(all_shown(wb, "C2 C3 G1 G2 I1 I2"), "7 7 2 8 5 5");
+        for (at, of) in [
+            ("E2", "C2"),
+            ("E3", "C3"),
+            ("G3", "G1"),
+            ("H2", "H1"),
+            ("I3", "I1"),
+        ] {
+            assert_eq!(shown(wb, at), format!("={}", formula(wb, of)), "{at}");
+        }
+        assert_eq!(formula(wb, "C3"), "SUM(One[Region])+D3");
+        assert_eq!(shown(wb, "F2"), "=SUM(SORT(One[Region]))");
+    };
+    // on its own, and in a batch that changes a table
+    for more in [vec![], vec![resize("Two", "J1:J4")]] {
+        let edits = [
+            vec![num("A3", 4.), num("D2", 2.), num("D3", 2.), new.clone()],
+            more,
+        ]
+        .concat();
+        let wb = open(&save(&bytes, &edits, false));
+        assert_eq!(all_shown(&wb, "C2 C3"), "7 7");
+        check(&wb);
+        let rules = [
+            r#"AND(C2=7,FORMULATEXT(C2)="=SUM(One[Region])+D2")"#,
+            r#"FORMULATEXT(I$1)="=SUBTOTAL(9,One[Region])""#,
+            "SUBTOTAL(9,I$1:I$1,A$2:A$3)=5",
+        ];
+        let rules = rules.map(|f| (area("C2:C3"), f.to_string()));
+        let hits = crate::calc::eval_boolean_formulas_isolated(&wb, 1, &[], &rules);
+        let hits: Vec<_> = hits.unwrap().into_values().collect();
+        assert_eq!(hits, [true, false, true, true, true, true]);
+    }
+    // the filter reads the text that a new formula is saved with
+    let d3 = r#"=IF(EXACT(FORMULATEXT(F1),"=ROWS(One[Region])"),"KR","US")|'US"#;
+    let cells = [
+        ("A1", "'Region"),
+        ("A2", "'KR"),
+        ("A3", "'US"),
+        ("D1", "'Region"),
+        ("D2", "'KR"),
+        ("D3", d3),
+    ];
+    let filtered = filtered_pair("A1:A3", "D1:D3", &[3], &cells, "");
+    let edits = [fx("F1", "ROWS(One[Region])"), resize("One", "A1:A2")];
+    for wb in both(&filtered, &edits, false) {
+        assert_eq!(formula(&wb, "F1"), "ROWS($A$2)");
+        assert_eq!((shown(&wb, "D3").as_str(), hidden(&wb, 1)), ("US", vec![3]));
+    }
+    // a rejected batch leaves the live model as it was
+    let wb = open(&bytes);
+    let mut live = crate::calc::CalcSession::open(&wb).unwrap();
+    let edits = [num("C2", 1.), fx("H1", "ROWS(One[None])")];
+    assert!(live.apply_edits_and_evaluate(&wb, &edits).is_err());
+    let diff = live
+        .apply_edits_and_evaluate(&wb, &[num("D2", 9.)])
+        .unwrap();
+    let text = diff.updates.iter().find(|u| u.coord == area("E2").start);
+    let text = text.and_then(|u| u.value.clone());
+    assert_eq!(text, Some(CellValue::Text("=SUM(One[Region])+D2".into())));
+}
+
+#[cfg(feature = "calc")]
+#[test]
 fn a_formula_text_is_of_the_right_sheet() {
     let sheet = |cells| Sheet {
         cells,
