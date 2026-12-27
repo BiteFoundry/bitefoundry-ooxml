@@ -1305,7 +1305,8 @@ impl XlsxWorkbook {
             added_parts: vec![],
         };
         let mut targets = Targets::default();
-        let reads_keys = |e: &XlsxEdit| matches!(e, Filter(_) | Sort(_) | Table(_));
+        let reads_keys =
+            |e: &XlsxEdit| matches!(e, Filter(_) | Sort(_) | Table(_) | ShiftCells { .. });
         let filters = edits.iter().any(reads_keys);
         if filters {
             w.keys.base = Some(reader::reload_working(self, w, &BTreeSet::new(), false)?);
@@ -1472,6 +1473,17 @@ impl XlsxWorkbook {
                     _ => {
                         if let Name(NameEdit::Set { name, .. }) = e {
                             tables::check_unused(w, live, name, None)?;
+                        }
+                        if let ShiftCells {
+                            sheet_id,
+                            address,
+                            direction,
+                        } = e
+                        {
+                            if !direction.inserts() {
+                                let (id, r) = (*sheet_id, *address);
+                                sort_filter::release_filters(w, live, id, r, &mut reasons, opts)?;
+                            }
                         }
                         w.apply(e, i + 1, opts)?;
                         if matches!(
@@ -2140,7 +2152,7 @@ impl XlsxWorkbook {
         let given: BTreeSet<_> = (diff.updates.iter().map(|u| (u.sheet_id, u.coord)))
             .chain(diff.cleared_spills.iter().copied())
             .collect();
-        for (&id, writes) in plan.iter_mut().filter(|_| !unevaluated(diff)) {
+        for (&id, writes) in plan.iter_mut() {
             let data = &self.parsed[&self.sheet(id)?.part_path];
             for (anchor, old, dynamic) in self.array_ranges(id) {
                 let own = writes.get(&anchor);
@@ -2158,6 +2170,8 @@ impl XlsxWorkbook {
                         w.value.get_or_insert(CellValue::Empty);
                         continue;
                     }
+                    // Without results, what an edit empties stays empty.
+                    _ if unevaluated(diff) => continue,
                     _ => Some(old),
                 };
                 // A follower that keeps its value is not in the diff: it must stay in the file.

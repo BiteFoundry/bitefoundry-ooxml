@@ -40,8 +40,9 @@ pub(crate) struct Scope {
     pub(crate) read: BTreeSet<Key>,
 }
 
-/// Formulas the engine has no result for: those with a reference across sheets, and what reads one
-/// without a stored result. All of them keep what is stored until a change reaches them.
+/// Formulas whose engine result is not used: those with a reference across sheets, and what reads
+/// one without a stored result, with a function the engine lacks or without a change in what it
+/// reads. All of them keep what is stored until a change reaches them.
 struct Held<'a> {
     graph: &'a Graph<'a>,
     formulas: BTreeSet<Key>,
@@ -138,8 +139,7 @@ impl CalcSession {
         self.load_cache(wb)?;
         let graph = has_spans(wb).then(|| Graph::new(wb));
         let w = WorkingParts::new(&wb.package);
-        let held = self.hold(graph.as_ref(), None, &w, &BTreeSet::new())?;
-        self.evaluate();
+        let held = self.evaluate_held(graph.as_ref(), None, &w, &BTreeSet::new())?;
         let mut diff = self.diff(wb, &BTreeSet::new(), None, held.as_ref())?;
         // Only Excel can fill in what is still missing.
         diff.deferred |= held.is_some_and(|h| h.formulas.iter().any(|k| !self.known(k)));
@@ -251,9 +251,9 @@ impl CalcSession {
         self.spans = graph.spans.keys().map(|k| (*k, node(k))).collect();
     }
 
-    /// Takes the formulas the engine cannot compute out of the next evaluation. `graph` is of the
+    /// Evaluates the model and finds the formulas to keep out of its results. `graph` is of the
     /// workbook as the edits leave it, `old` the one before them, `formulas` what they wrote.
-    fn hold<'a>(
+    fn evaluate_held<'a>(
         &mut self,
         graph: Option<&'a Graph<'a>>,
         old: Option<&XlsxWorkbook>,
@@ -262,24 +262,59 @@ impl CalcSession {
     ) -> Result<Option<Held<'a>>, XlsxError> {
         let Some(graph) = graph.filter(|g| !g.spans.is_empty()) else {
             self.spans.clear();
+            self.evaluate();
             return Ok(None);
         };
         self.set_spans(graph);
+        self.evaluate();
+        let none = BTreeSet::new();
         let spans = graph.spans.keys().copied();
         let mut held: BTreeSet<Key> = spans.clone().filter(|k| !self.known(k)).collect();
-        graph.spread(&mut held, &[], &BTreeSet::new());
-        held.extend(spans);
-        held.retain(|k| graph.formulas.contains_key(k));
+        graph.spread(&mut held, &[], &none);
+        held.extend(spans.clone());
+        let mut readers = spans.collect();
+        graph.spread(&mut readers, &[], &none);
         let mut out = Held {
             graph,
             moved: BTreeSet::new(),
-            written: normalized(graph.wb, w, &(formulas & &held))?,
+            written: vec![],
             formulas: held,
-            changed: BTreeSet::new(),
-            freed: vec![],
+            changed: old.map(|o| graph.changes(o)).unwrap_or_default(),
+            freed: old.map(|o| graph.freed(o)).unwrap_or_default(),
         };
+        let (mut failed, mut hit) = (BTreeSet::new(), out.changed.clone());
+        for (&id, ws) in (self.index_to_sheet_id.iter()).zip(&self.model.workbook.worksheets) {
+            for (row, col, cell) in ws.sheet_data.cells() {
+                let at = from_position((row, col));
+                let (owner, value) = match &*cell {
+                    Cell::CellFormula { v, .. } | Cell::ArrayFormula { v, .. } => {
+                        (at, excel_value(graph.wb, v))
+                    }
+                    Cell::SpillCell { a, v, .. } => (from_position(*a), spill_value(v)),
+                    _ => continue,
+                };
+                let key = (id, owner);
+                // The graph does not show what a computed reference reads, only its result does.
+                let known = readers.contains(&key) && !graph.computed.contains(&key);
+                match value {
+                    Err(_) if readers.contains(&key) => drop(failed.insert(key)),
+                    Ok(v) if !known && self.cached.get(&(id, at)).map(|c| &c.0) != Some(&v) => {
+                        hit.insert((id, at));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        graph.spread(&mut failed, &[], &none);
+        out.formulas.extend(failed);
+        if old.is_some() {
+            graph.spread(&mut hit, &out.freed, &none);
+            let kept = |k: &Key| !hit.contains(k) && !graph.computed.contains(k) && self.known(k);
+            out.formulas.extend(readers.into_iter().filter(kept));
+        }
+        (out.formulas).retain(|k| graph.formulas.contains_key(k));
+        out.written = normalized(graph.wb, w, &(formulas & &out.formulas))?;
         if let Some(old) = old {
-            (out.changed, out.freed) = (graph.changes(old), graph.freed(old));
             let redefined = graph.redefined(old);
             for &k in (&out.formulas & &out.changed).difference(&redefined) {
                 let info = wb_sheet(graph.wb, k.0);
@@ -293,6 +328,10 @@ impl CalcSession {
                     out.moved.insert(k);
                 }
             }
+            // Any edit may be what a computed reference reads.
+            let computed = &out.formulas & &graph.computed;
+            out.moved.retain(|k| !computed.contains(k));
+            out.changed.extend(computed);
         }
         Ok(Some(out))
     }
@@ -446,8 +485,7 @@ impl CalcSession {
         };
         let graph = live.as_ref().map(Graph::new);
         let w = WorkingParts::new(&wb.package);
-        let held = self.hold(graph.as_ref(), Some(wb), &w, &formulas)?;
-        self.evaluate();
+        let held = self.evaluate_held(graph.as_ref(), Some(wb), &w, &formulas)?;
         self.diff(wb, &formulas, None, held.as_ref())
     }
 
@@ -670,9 +708,8 @@ impl CalcSession {
         let mut hit = held.changed.clone();
         hit.extend(diff.updates.iter().map(|u| (u.sheet_id, u.coord)));
         hit.extend(&diff.cleared_spills);
-        let computed = graph.formulas.keys().copied();
-        let computed = computed.filter(|k| !held.formulas.contains(k)).collect();
-        graph.spread(&mut hit, &held.freed, &computed);
+        // A precedent counts even when its own result stays the same, as in a deferred save.
+        graph.spread(&mut hit, &held.freed, &BTreeSet::new());
         let mut stale = &held.formulas & &hit;
         stale.retain(|k| !held.moved.contains(k) || graph.touched(*k, &hit));
         graph.spread(&mut stale, &[], &BTreeSet::new());
@@ -692,12 +729,16 @@ impl CalcSession {
                 written.insert((u.sheet_id, u.coord));
             }
         }
-        // The file keeps the size a cleared array was stored with.
-        cached.retain(|k, c| !owned(k.0, c.1) || self.cached.contains_key(k));
+        // The file keeps the size a cleared array was stored with, unless an edit ended it.
+        let size = |key: Key| {
+            let stored = graph.arrays.iter().find(|a| a.0 == key);
+            stored.map_or(CellRange::single(key.1), |a| a.1)
+        };
+        cached.retain(|k, c| !owned(k.0, c.1) || contains(size((k.0, c.1.unwrap())), k.1));
         for key in &stale {
-            match self.spills.get(key) {
-                Some(r) => spills.insert(*key, *r),
-                None => spills.remove(key),
+            match self.spills.contains_key(key) {
+                true => spills.insert(*key, size(*key)),
+                false => spills.remove(key),
             };
         }
         for key in graph.caches(&stale) {
@@ -1637,13 +1678,12 @@ pub(crate) fn evaluate_working(
     if policy == CalcPolicy::VisibilityOnly {
         let graph = Graph::new(wb);
         let none = BTreeSet::new();
-        let held = session.hold(Some(&graph), Some(original), w, &none)?;
+        let held = session.evaluate_held(Some(&graph), Some(original), w, &none)?;
         let held = held.as_ref();
         let mut required = graph.visibility();
         graph.spread(&mut required, &[], &none);
         let mut missing = graph.missing_totals(edits);
         missing.retain(|k| !required.contains(k));
-        session.evaluate();
         let (mut diff, targets) = loop {
             let targets: BTreeSet<Key> = required.union(&missing).copied().collect();
             let result = session.scoped(wb, &w.keys.written, &graph, targets.clone(), held);
@@ -1677,8 +1717,7 @@ pub(crate) fn evaluate_working(
     let normalize = written_formulas(original, wb, w, edits);
     session.written.retain(|k, _| !normalize.contains(k));
     let graph = has_spans(wb).then(|| Graph::new(wb));
-    let held = session.hold(graph.as_ref(), Some(original), w, &normalize)?;
-    session.evaluate();
+    let held = session.evaluate_held(graph.as_ref(), Some(original), w, &normalize)?;
     let diff = session.diff(wb, &normalize, None, held.as_ref())?;
     Ok((diff, Some(session)))
 }
@@ -1693,19 +1732,12 @@ pub(crate) fn written_formulas(
     let mut normalize = BTreeSet::new();
     if edits.iter().any(writes_formula) {
         for s in &wb.info.sheets {
-            let old = original.parsed.get(&s.part_path);
-            let existing: BTreeSet<_> = old
-                .into_iter()
-                .flat_map(|d| &d.cells)
-                .filter(|c| c.v.is_none())
-                .map(|c| (c.coord, &c.formula))
-                .collect();
+            let new = !original.parsed.contains_key(&s.part_path);
             for c in &wb.parsed[&s.part_path].cells {
                 if c.calc_formula().is_some()
                     && c.v.is_none()
-                    && !existing.contains(&(c.coord, &c.formula))
                     // Staging also empties results it did not write, whose formulas stay.
-                    && (old.is_none() || w.keys.written.contains(&(s.sheet_id, c.coord)))
+                    && (new || w.keys.written.contains(&(s.sheet_id, c.coord)))
                 {
                     normalize.insert((s.sheet_id, c.coord));
                 }
@@ -1749,7 +1781,12 @@ pub(crate) fn normalized(
         // A name stands for what the engine cannot read or would rewrite: references across sheets
         // and to tables.
         let mut kept = vec![];
-        let name = |i: usize| format!("_kept{i}_");
+        let lower = f.to_lowercase();
+        let mut mark = "_kept".to_owned();
+        while lower.contains(&mark) {
+            mark.push('_');
+        }
+        let name = |i: usize| format!("{mark}{i}_");
         let mut hide = |f: &str, tables: bool| {
             scan(f, &info.name, |token| {
                 kept.push(match token {

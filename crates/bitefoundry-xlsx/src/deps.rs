@@ -224,6 +224,16 @@ pub(crate) fn spans_sheets(f: &str) -> bool {
     found
 }
 
+/// What a formula refers to.
+#[derive(Default)]
+struct Refs {
+    areas: Vec<Area>,
+    /// The first and last sheet of each reference across sheets.
+    spans: Vec<(u32, u32)>,
+    /// Whether it calls `INDIRECT` or `OFFSET`, whose cells show only once it is evaluated.
+    computed: bool,
+}
+
 /// References, arrays and tables of a workbook as staged.
 pub(crate) struct Graph<'a> {
     pub(crate) wb: &'a XlsxWorkbook,
@@ -235,6 +245,8 @@ pub(crate) struct Graph<'a> {
     /// Formulas with a reference across sheets, which the engine cannot compute, and the first
     /// and last sheet of each such reference.
     pub(crate) spans: BTreeMap<Key, Vec<(u32, u32)>>,
+    /// Formulas with [`Refs::computed`] references. Any of them may read a result across sheets.
+    pub(crate) computed: BTreeSet<Key>,
     /// Stored multi-cell arrays; `true` for dynamic ones.
     pub(crate) arrays: Vec<(Key, CellRange, bool)>,
 }
@@ -257,6 +269,7 @@ impl<'a> Graph<'a> {
             formulas: BTreeMap::new(),
             anchors: vec![],
             spans: BTreeMap::new(),
+            computed: BTreeSet::new(),
             arrays: vec![],
         };
         for n in &wb.defined_names {
@@ -275,12 +288,15 @@ impl<'a> Graph<'a> {
             for c in &wb.parsed[&s.part_path].cells {
                 let Some(f) = &c.formula else { continue };
                 let key = (s.sheet_id, c.coord);
-                let (mut refs, mut spans) = (vec![], vec![]);
-                graph.collect(f, s, c.coord, &mut BTreeSet::new(), &mut refs, &mut spans);
-                if !spans.is_empty() {
-                    graph.spans.insert(key, spans);
+                let mut refs = Refs::default();
+                graph.collect(f, s, c.coord, &mut BTreeSet::new(), &mut refs);
+                if !refs.spans.is_empty() {
+                    graph.spans.insert(key, refs.spans);
                 }
-                graph.formulas.insert(key, refs);
+                if refs.computed {
+                    graph.computed.insert(key);
+                }
+                graph.formulas.insert(key, refs.areas);
                 let (stored, dynamic) = match c.formula_kind {
                     Some(FormulaKind::DynamicArray { ref_range, .. }) => (ref_range, true),
                     Some(FormulaKind::ArrayCse { ref_range }) => {
@@ -361,8 +377,7 @@ impl<'a> Graph<'a> {
         s: &SheetInfo,
         at: CellCoord,
         seen: &mut BTreeSet<NameUse>,
-        out: &mut Vec<Area>,
-        spans: &mut Vec<(u32, u32)>,
+        out: &mut Refs,
     ) {
         scan(f, &s.name, |token| {
             match token {
@@ -370,23 +385,29 @@ impl<'a> Graph<'a> {
                     let sheets = self.span(&sheet);
                     if sheet.contains(':') {
                         let end = |s: Option<&SheetInfo>| s.map_or(0, |s| s.sheet_id);
-                        spans.push((end(sheets.first()), end(sheets.last())));
+                        (out.spans).push((end(sheets.first()), end(sheets.last())));
                     }
-                    out.extend(sheets.iter().map(|s| (s.sheet_id, range)))
+                    (out.areas).extend(sheets.iter().map(|s| (s.sheet_id, range)))
                 }
                 Token::Table { name, spec } => {
                     if let Some(t) = self.table(s.sheet_id, at, name) {
-                        out.push((t.sheet_id, self.structured(t, spec, s.sheet_id, at)));
+                        let r = self.structured(t, spec, s.sheet_id, at);
+                        out.areas.push((t.sheet_id, r));
                     }
                 }
                 Token::Name { sheet, name } => {
                     if let Some((s, n)) = self.name(s, sheet.as_deref(), name) {
                         if seen.insert((s.sheet_id, name.to_lowercase())) {
-                            self.collect(&n.formula, s, at, seen, out, spans);
+                            self.collect(&n.formula, s, at, seen, out);
                         }
                     } else if let Some(t) = self.tables.get(&name.to_lowercase()) {
-                        out.push((t.sheet_id, self.structured(t, "", s.sheet_id, at)));
+                        let r = self.structured(t, "", s.sheet_id, at);
+                        out.areas.push((t.sheet_id, r));
                     }
+                }
+                Token::Call(name) => {
+                    let is = |f| name.eq_ignore_ascii_case(f);
+                    out.computed |= is("INDIRECT") || is("OFFSET");
                 }
                 _ => {}
             }
@@ -660,14 +681,16 @@ impl<'a> Graph<'a> {
             let live: Vec<_> = (self.anchors.iter())
                 .filter(|a| dirty.contains(&a.at) && !resolved.contains(&a.at))
                 .collect();
+            let spanned = (self.spans.keys()).any(|k| dirty.contains(k) && !resolved.contains(k));
             for (key, refs) in &self.formulas {
                 if dirty.contains(key) || resolved.contains(key) {
                     continue;
                 }
-                let hit = refs.iter().any(|&(id, r)| {
-                    (dirty.range((id, r.start)..=(id, r.end))).any(|&(_, c)| contains(r, c))
-                        || (live.iter()).any(|a| a.at.0 == id && self.reaches(a, r, dirty))
-                });
+                let hit = spanned && self.computed.contains(key)
+                    || refs.iter().any(|&(id, r)| {
+                        (dirty.range((id, r.start)..=(id, r.end))).any(|&(_, c)| contains(r, c))
+                            || (live.iter()).any(|a| a.at.0 == id && self.reaches(a, r, dirty))
+                    });
                 if hit {
                     dirty.insert(*key);
                 }

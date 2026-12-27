@@ -401,3 +401,258 @@ fn only_typed_formulas_are_rewritten() {
         }
     }
 }
+
+/// One written cell through every way to save: batches in each mode and, with an engine,
+/// single-cell saves.
+fn everywhere(bytes: &[u8], sheet: u32, a1: &str, value: EditValue) -> Vec<XlsxWorkbook> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let edit = [set_on(sheet, a1, value.clone())];
+    let mut out: Vec<_> = (modes().into_iter())
+        .flat_map(|defer| applied(bytes, &edit, defer))
+        .collect();
+    if CALC {
+        let (wb, name) = (open(bytes), format!("Sheet{sheet}"));
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let file = format!("bitefoundry-every-{}-{n}.xlsx", std::process::id());
+        let path = std::env::temp_dir().join(file);
+        wb.set_cell_save(&path, &name, at(a1), value.clone())
+            .unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        for bytes in [wb.set_cell_bytes(&name, at(a1), value).unwrap().0, saved] {
+            assert_valid(&bytes);
+            out.push(open(&bytes));
+        }
+    }
+    out
+}
+
+fn on_three(first: &[(&str, &str)]) -> Vec<u8> {
+    let sheet = |cells| Sheet {
+        cells,
+        ..Sheet::default()
+    };
+    let others = [[("A1", "2")], [("A1", "3")]];
+    book(&[sheet(first), sheet(&others[0]), sheet(&others[1])], "")
+}
+
+#[test]
+fn a_value_written_into_a_spilled_span_survives_later_edits() {
+    let bytes = on_three(&[
+        ("A1", "1"),
+        ("B1", "{B1:B3}=_xlfn.VSTACK(Sheet1:Sheet3!A1)|1"),
+        ("B2", "2"),
+        ("B3", "3"),
+        ("C1", "=SUM(B1:B3)|6"),
+    ]);
+    let written = |wb: &XlsxWorkbook| {
+        assert_eq!(all_shown(wb, "B1 B2 B3 C1"), " 9  ");
+        assert_eq!(arrays(wb), ["B1"]);
+        assert_eq!(formula(wb, "B1"), "_xlfn.VSTACK(Sheet1:Sheet3!A1)");
+        assert!(wb.full_calc_on_load());
+    };
+    let mut saved = everywhere(&bytes, 1, "B2", EditValue::Number(9.));
+    let (dir, wb) = (std::env::temp_dir(), open(&bytes));
+    let path = dir.join(format!("bitefoundry-follower-{}.xlsx", std::process::id()));
+    let edit = [num("B2", 9.)];
+    wb.apply_edits_save(&path, &edit, EditOptions::default())
+        .unwrap();
+    saved.push(open(&std::fs::read(&path).unwrap()));
+    std::fs::remove_file(path).unwrap();
+    for wb in saved {
+        written(&wb);
+        let next = wb.to_zip_bytes().unwrap();
+        for wb in everywhere(&next, 1, "A1", EditValue::Number(11.)) {
+            written(&wb);
+        }
+    }
+    for defer in modes() {
+        for wb in applied(&bytes, &[fx("B2", "4+5")], defer) {
+            assert_eq!(formula(&wb, "B2"), "4+5");
+            assert_eq!(
+                (arrays(&wb), shown(&wb, "B3")),
+                (vec!["B1".into()], "".into())
+            );
+            assert!(wb.full_calc_on_load());
+        }
+        // an emptied follower is no obstacle, so the array keeps its range
+        for wb in applied(&bytes, &[clear("B2", ClearKind::Contents)], defer) {
+            let values = if defer { "1  3 6" } else { "1 2 3 6" };
+            assert_eq!(all_shown(&wb, "B1 B2 B3 C1"), values);
+            assert_eq!(arrays(&wb), ["B1:B3"]);
+        }
+    }
+    #[cfg(feature = "calc")]
+    {
+        let mut wb = open(&bytes);
+        let mut session = crate::calc::CalcSession::open(&wb).unwrap();
+        for edit in [num("B2", 9.), num("A1", 11.), num("D1", 1.)] {
+            let edits = [edit];
+            let diff = session.apply_edits_and_evaluate(&wb, &edits).unwrap();
+            wb.apply_in_memory(&edits, &diff, EditOptions::default())
+                .unwrap();
+            written(&wb);
+            assert_eq!(session.spill_owners()[&(1, at("B1"))], area("B1"));
+        }
+    }
+}
+
+#[test]
+fn computed_references_read_a_cleared_span() {
+    for f in ["INDIRECT(\"B1\")+1", "offset(A1,0,1)+1", "Next"] {
+        let name = "<definedName name=\"Next\">OFFSET(Sheet1!$A$1,0,1)+1</definedName>";
+        let c1 = format!("={f}|7");
+        let first = [
+            ("A1", "1"),
+            ("B1", "=SUM(Sheet1:Sheet3!A1)|6"),
+            ("C1", c1.as_str()),
+            ("D1", "=C1*2|14"),
+            ("E1", "4"),
+            ("F1", "=OFFSET(E1,0,0)*2|8"),
+            ("G1", "=F1+1|9"),
+        ];
+        let sheet = |cells| Sheet {
+            cells,
+            ..Sheet::default()
+        };
+        let others = [[("A1", "2")], [("A1", "3")]];
+        let bytes = book(&[sheet(&first), sheet(&others[0]), sheet(&others[1])], name);
+        for wb in everywhere(&bytes, 2, "A1", EditValue::Number(9.)) {
+            assert_eq!(all_shown(&wb, "B1 C1 D1"), "  ", "{f}");
+            assert!(wb.full_calc_on_load());
+        }
+        if CALC {
+            for wb in applied(&bytes, &[num("E1", 5.)], false) {
+                assert_eq!(all_shown(&wb, "B1 C1 D1 F1 G1"), "6 7 14 10 11", "{f}");
+                assert!(!wb.full_calc_on_load());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_precedent_of_a_spanned_cell_reaches_the_span() {
+    let sheet = |cells| Sheet {
+        cells,
+        ..Sheet::default()
+    };
+    let first = [
+        ("A1", "1"),
+        ("B1", "=SUM(Sheet1:Sheet3!A1)|6"),
+        ("C1", "=B1+1|7"),
+    ];
+    let second = [("A1", "=IF(D1>0,2,0)|2"), ("D1", "1"), ("E1", "1")];
+    let bytes = book(&[sheet(&first), sheet(&second), sheet(&[("A1", "3")])], "");
+    // the result of Sheet2!A1 stays 2, which a deferred save cannot know
+    for wb in everywhere(&bytes, 2, "D1", EditValue::Number(9.)) {
+        assert_eq!(all_shown(&wb, "B1 C1"), " ");
+        assert!(wb.full_calc_on_load());
+    }
+    for wb in everywhere(&bytes, 2, "E1", EditValue::Number(9.)) {
+        assert_eq!(all_shown(&wb, "B1 C1"), "6 7");
+    }
+}
+
+#[test]
+fn a_function_the_engine_lacks_can_read_a_span() {
+    let bytes = on_three(&[
+        ("A1", "1"),
+        ("B1", "=SUM(Sheet1:Sheet3!A1)|6"),
+        ("C1", "=B1+_xlfn.SHEETS(B1)|7"),
+        ("D1", "=IFERROR(C1,0)|7"),
+        ("E1", "=IFERROR(B1+_xlfn.SHEETS(B1),0)|7"),
+        ("F1", "=B1+_xlfn.SHEETS(B1)+G1|8"),
+        ("G1", "1"),
+        ("H1", "=G1+B1|7"),
+    ]);
+    let cells = "B1 C1 D1 E1 F1 H1";
+    let run = |sheet, a1, values: &str, deferred: &str| {
+        let edit = [set_on(sheet, a1, EditValue::Number(3.))];
+        for defer in modes() {
+            for wb in applied(&bytes, &edit, defer) {
+                let values = if defer { deferred } else { values };
+                assert_eq!(all_shown(&wb, cells), values, "{a1} {defer}");
+                assert_eq!(wb.full_calc_on_load(), defer || a1 != "J1");
+                assert_eq!(formula(&wb, "C1"), "B1+_xlfn.SHEETS(B1)");
+            }
+        }
+        if CALC {
+            let name = format!("Sheet{sheet}");
+            let value = EditValue::Number(3.);
+            let out = open(&bytes).set_cell_bytes(&name, at(a1), value).unwrap().0;
+            assert_eq!(all_shown(&open(&out), cells), values, "{a1}");
+        }
+    };
+    run(1, "J1", "6 7 7 7 8 7", "6 7 7 7 8 7");
+    run(2, "A1", "     ", "     ");
+    run(1, "G1", "6 7 7 7  9", "6 7 7 7  ");
+    #[cfg(feature = "calc")]
+    {
+        let mut wb = open(&bytes);
+        let mut session = crate::calc::CalcSession::open(&wb).unwrap();
+        let diff = session.recalculate_all(&wb).unwrap();
+        assert!(!diff.updates.iter().any(|u| u.coord == at("C1")));
+        for (edit, shown) in [
+            (set_on(2, "A1", EditValue::Number(3.)), "     "),
+            (num("J1", 1.), "     "),
+            (fx("K1", "B1+SHEETS(B1)"), "     "),
+        ] {
+            let edits = [edit];
+            let diff = session.apply_edits_and_evaluate(&wb, &edits).unwrap();
+            wb.apply_in_memory(&edits, &diff, EditOptions::default())
+                .unwrap();
+            assert_eq!(all_shown(&wb, cells), shown);
+        }
+        assert_eq!(formula(&wb, "K1"), "B1+_xlfn.SHEETS(B1)");
+        assert!(wb.full_calc_on_load());
+    }
+}
+
+#[cfg(feature = "calc")]
+#[test]
+fn a_formula_typed_again_is_stored_the_way_excel_does() {
+    let cells = [("A1", "=SEQUENCE(3)"), ("D1", "=SEQUENCE(2)")];
+    let bytes = book(
+        &[Sheet {
+            cells: &cells,
+            ..Sheet::default()
+        }],
+        "",
+    );
+    for edit in [fx("A1", "SEQUENCE(3)"), range("A1", "=SEQUENCE(3)", true)] {
+        for defer in modes() {
+            for wb in applied(&bytes, std::slice::from_ref(&edit), defer) {
+                assert_eq!(formula(&wb, "A1"), "_xlfn.SEQUENCE(3)", "{defer}");
+                let sheet = part(&wb.to_zip_bytes().unwrap(), "xl/worksheets/sheet1.xml");
+                let range = if defer { "A1" } else { "A1:A3" };
+                let cell = format!(r#"cm="1"><f t="array" ref="{range}">_xlfn.SEQUENCE(3)</f>"#);
+                assert!(sheet.contains(&cell), "{sheet}");
+                // nobody typed this one
+                assert_eq!(formula(&wb, "D1"), "SEQUENCE(2)");
+            }
+        }
+    }
+}
+
+#[cfg(feature = "calc")]
+#[test]
+fn text_in_a_formula_is_never_taken_for_a_kept_reference() {
+    let bytes = spanned();
+    for (typed, stored) in [
+        (
+            r#"IF(SUM(Sheet1:Sheet3!A1)>0,"_kept0_","")"#,
+            r#"IF(SUM(Sheet1:Sheet3!A1)>0,"_kept0_","")"#,
+        ),
+        (
+            r#"VSTACK(Sheet1:Sheet3!A1,"_KEPT_0_","_kept__1_",Sheet2:Sheet3!A1)"#,
+            r#"_xlfn.VSTACK(Sheet1:Sheet3!A1,"_KEPT_0_","_kept__1_",Sheet2:Sheet3!A1)"#,
+        ),
+    ] {
+        for defer in modes() {
+            for wb in applied(&bytes, &[fx("H1", typed)], defer) {
+                assert_eq!(formula(&wb, "H1"), stored);
+            }
+        }
+    }
+}

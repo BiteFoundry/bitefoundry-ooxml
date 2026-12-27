@@ -1056,6 +1056,9 @@ pub(crate) fn graph(w: &WorkingParts, path: &str, seen: &mut BTreeSet<String>) -
                         | "vmlDrawing"
                         | "chartStyle"
                         | "chartColorStyle"
+                        // The cache of a pivot table belongs to the workbook, and owns its records.
+                        | "pivotTable"
+                        | "pivotCacheRecords"
                 )
             ) {
                 graph(w, &resolve_rel_target(path, &r.target)?, seen)?;
@@ -1080,9 +1083,13 @@ fn shift_parts(w: &mut WorkingParts, tabs: &[Tab], k: &TransformKind) -> Result 
         }
     }
     if matches!(k, AxisInsert { .. } | AxisDelete { .. } | ShiftBlock { .. }) {
-        parts.extend(pivot_parts(w, tabs)?);
+        parts.extend(pivot_sources(w, tabs)?);
     }
     for (path, sheet) in parts {
+        // A cache goes with its last pivot table.
+        if !w.has(&path) {
+            continue;
+        }
         let x = w.xml(&path)?;
         let mut y = x.clone();
         if matches!(
@@ -1146,9 +1153,8 @@ fn shift_parts(w: &mut WorkingParts, tabs: &[Tab], k: &TransformKind) -> Result 
     Ok(())
 }
 
-/// The pivot tables with the sheet each is on, and every pivot cache that reads a range of this
-/// workbook, once, with the sheet of that range.
-fn pivot_parts(w: &WorkingParts, tabs: &[Tab]) -> Result<Vec<(String, String)>> {
+/// Every pivot cache that reads a range of this workbook, once, with the sheet of that range.
+fn pivot_sources(w: &WorkingParts, tabs: &[Tab]) -> Result<Vec<(String, String)>> {
     let mut parts = vec![];
     let mut caches = BTreeSet::new();
     let targets = |w: &WorkingParts, owner: &str, kind: &str| -> Result<Vec<String>> {
@@ -1160,7 +1166,6 @@ fn pivot_parts(w: &WorkingParts, tabs: &[Tab]) -> Result<Vec<(String, String)>> 
     for t in tabs {
         for path in targets(w, &t.path, "pivotTable")? {
             caches.extend(targets(w, &path, "pivotCacheDefinition")?);
-            parts.push((path, t.name.clone()));
         }
     }
     caches.extend(targets(w, BOOK, "pivotCacheDefinition")?);
@@ -1731,6 +1736,10 @@ fn rewrite_tracking(
             if validation {
                 removed.push(validations)
             }
+            // What changed inside goes too.
+            while changes.last().is_some_and(|(r, _)| r.start >= n.start) {
+                changes.pop();
+            }
             changes.push((n.start..n.end, String::new()));
             skip = n.end
         } else if tag != open {
@@ -1968,25 +1977,23 @@ pub(crate) fn remove_tree(w: &mut WorkingParts, owner: &str, path: &str, rid: &s
     }
     // Keep targets referenced by any other owner, including their dependants.
     let mut keep = BTreeSet::new();
-    for rp in w
-        .package
-        .entry_names()
-        .iter()
-        .chain(w.parts.keys())
-        .filter(|p| p.ends_with(".rels") && w.has(p))
-    {
-        let source = rp.trim_end_matches(".rels").replace("/_rels/", "/");
-        let source = source.trim_start_matches("_rels/");
-        if !owned.contains(source) {
-            for r in w.rels(source)? {
-                let target = resolve_rel_target(source, &r.target)?;
+    for source in rel_sources(w) {
+        if !owned.contains(&source) {
+            for r in w.rels(&source)? {
+                let target = resolve_rel_target(&source, &r.target)?;
                 if owned.contains(&target) {
                     graph(w, &target, &mut keep)?
                 }
             }
         }
     }
+    let mut caches = BTreeSet::new();
     for path in owned.difference(&keep) {
+        for r in w.rels(path)? {
+            if reader::rel_kind(&r) == Some("pivotCacheDefinition") {
+                caches.insert(resolve_rel_target(path, &r.target)?);
+            }
+        }
         if let Some(ct) = opc::remove_content_type_override(w.xml(CT)?.as_bytes(), path)? {
             w.put(CT, ct)
         }
@@ -1996,7 +2003,61 @@ pub(crate) fn remove_tree(w: &mut WorkingParts, owner: &str, path: &str, rid: &s
         }
         w.remove(path);
     }
+    for path in caches {
+        remove_unread_cache(w, &path)?;
+    }
     Ok(())
+}
+
+/// The parts that have relationships.
+fn rel_sources(w: &WorkingParts) -> BTreeSet<String> {
+    let parts = w.package.entry_names().iter().chain(w.parts.keys());
+    parts
+        .filter(|p| p.ends_with(".rels") && w.has(p))
+        .map(|p| {
+            let source = p.trim_end_matches(".rels").replace("/_rels/", "/");
+            source.trim_start_matches("_rels/").to_owned()
+        })
+        .collect()
+}
+
+/// Removes a pivot cache and its records from the workbook once no pivot table reads it.
+fn remove_unread_cache(w: &mut WorkingParts, path: &str) -> Result {
+    let mut rid = None;
+    for source in rel_sources(w) {
+        for r in w.rels(&source)? {
+            // Slicers and timelines name their cache by its ID.
+            if r.rel_type.ends_with("/slicerCache") || r.rel_type.ends_with("/timelineCache") {
+                return Ok(());
+            }
+            if resolve_rel_target(&source, &r.target)? == path {
+                if source != BOOK {
+                    return Ok(());
+                }
+                rid = Some(r.id);
+            }
+        }
+    }
+    let Some(rid) = rid else { return Ok(()) };
+    let x = w.xml(BOOK)?;
+    let mut listed = None;
+    reader::walk(BOOK, &x, |path, n| {
+        if let Some(e) = n.tag.filter(|_| path == "/workbook/pivotCaches/pivotCache") {
+            if reader::relationship_id(BOOK, e, n.resolver).is_ok_and(|id| id == rid) {
+                listed = Some(n.span.start);
+            }
+        }
+        Ok(())
+    })?;
+    let ns = elements(&x)?;
+    if let Some(parent) = find(&ns, "pivotCaches") {
+        let items: Vec<_> = parent.children(&ns, "pivotCache").collect();
+        if let Some(own) = items.iter().find(|n| listed == Some(n.start)) {
+            let n = if items.len() == 1 { parent } else { own };
+            w.put(BOOK, splice(&x, vec![(n.start..n.end, String::new())]));
+        }
+    }
+    remove_tree(w, BOOK, path, &rid)
 }
 
 fn tab_color(w: &mut WorkingParts, t: &Tab, color: &Option<StyleColor>) -> Result {
@@ -2641,7 +2702,10 @@ fn place_cells(
     let p = prefix(ns[0].open(x));
     let mut changes = vec![];
     let mut by_row = BTreeMap::<u32, BTreeMap<u32, usize>>::new();
+    // Where the cells of a row end; an `extLst` can follow.
+    let mut ends = BTreeMap::new();
     for c in &d.cells {
+        ends.insert(c.coord.row, c.span.end);
         if cut(c.coord) {
             changes.push((c.span.clone(), String::new()))
         } else {
@@ -2662,7 +2726,7 @@ fn place_cells(
             let pos = by_row
                 .get(&c.row)
                 .and_then(|v| v.range(c.col..).next())
-                .map_or(n.close, |(_, p)| *p);
+                .map_or(ends.get(&c.row).copied().unwrap_or(n.body), |(_, p)| *p);
             changes.push((pos..pos, s.clone()))
         } else {
             *missing.entry(c.row).or_default() += s
@@ -2754,6 +2818,34 @@ fn apply_shift_cells(
     }
     for &area in &areas {
         check_arrays(t, &d, area, false)?;
+    }
+    if insert {
+        // What lies on cells that need not be stored.
+        let links = review::read_links(&t.path, &x)?.into_iter();
+        let mut laid: Vec<_> = links.map(|l| l.info.range).collect();
+        laid.extend(d.cells.iter().filter_map(|c| match c.formula_kind {
+            Some(
+                FormulaKind::ArrayCse { ref_range }
+                | FormulaKind::DynamicArray { ref_range, .. }
+                | FormulaKind::DataTable { ref_range },
+            ) => ref_range,
+            _ => None,
+        }));
+        for kind in ["comments", "threadedComment"] {
+            if let Some(path) = review::related(w, &t.path, kind)? {
+                let y = w.xml(&path)?;
+                let ns = namespaced_elements(&y)?;
+                let notes = ns.iter().filter(|n| {
+                    matches!(local(n), "comment" | "threadedComment" | "ThreadedComment")
+                });
+                laid.extend(notes.filter_map(|n| CellRange::parse(attr(n.open(&y), "ref")?)));
+            }
+        }
+        for m in laid.into_iter().filter(|m| contains(band, m.end)) {
+            if leaves(m.end) && transform_range(m, &k, &t.name) != Some(m) {
+                return Err(XlsxError::InvalidAddress(m.end.to_a1()));
+            }
+        }
     }
     let mut whole: Vec<_> = d
         .view

@@ -1312,6 +1312,38 @@ pub(crate) fn apply_filter_edit(
     t.save_current(w, wb, reasons, opts)
 }
 
+/// Clears the filters inside `r`, which is about to be deleted, to show the rows only they hid.
+pub(crate) fn release_filters(
+    w: &mut WorkingParts,
+    wb: &XlsxWorkbook,
+    id: u32,
+    r: CellRange,
+    reasons: &mut BTreeMap<u32, HiddenRowReasons>,
+    opts: EditOptions,
+) -> Result {
+    let filters = &wb.parsed[&sheet(wb, id)?.part_path].view.auto_filters;
+    let inside = |f: &&AutoFilterMeta| {
+        !f.columns.is_empty() && contains(r, f.range.start) && contains(r, f.range.end)
+    };
+    let mut next = None;
+    for f in filters.iter().filter(inside) {
+        let live = next.as_ref().unwrap_or(wb);
+        let clear = FilterEdit::ClearAllColumns {
+            sheet_id: id,
+            owner: f.owner.clone(),
+        };
+        let reasons = snapshot(w, live, id, reasons)?;
+        apply_filter_edit(w, live, &clear, reasons, opts)?;
+        next = Some(reader::reload_working(
+            live,
+            w,
+            &w.dirty,
+            w.sst_items_changed,
+        )?);
+    }
+    Ok(())
+}
+
 /// Shows the rows that only the filter of `table` hid and that resizing it to `range` took out
 /// of its data. `table` is as before the resize, `wb` as after it.
 pub(crate) fn show_released(
@@ -1735,10 +1767,16 @@ fn edit_refs(
             }
             continue;
         }
-        if let Some(map) = map.filter(|_| kind == "worksheet" && n.name == "dataValidation") {
+        // Extensions can hold elements of any other vocabulary under the same names.
+        let own = n.depth == 2
+            && matches!(n.uri.as_ref(), reader::MAIN | reader::STRICT)
+            && (ns[..i].iter().rfind(|p| p.depth == 1))
+                .is_some_and(|p| p.name == "dataValidations" && p.uri == n.uri);
+        let rule = n.name == "dataValidation" && (own || n.uri == xml::X14);
+        if let Some(map) = map.filter(|_| kind == "worksheet" && rule) {
             let inner = || ns[i + 1..].iter().take_while(|a| a.start < n.close);
             // The `x14` form holds its range in a child.
-            let child = inner().find(|a| a.name == "sqref");
+            let child = inner().find(|a| !own && a.uri == xml::XM && a.name == "sqref");
             let raw = child.map_or(xml::attr(n.open(x), "sqref"), |a| Some(&x[a.body..a.close]));
             let cells: Option<Vec<_>> = raw
                 .map(str::split_whitespace)
@@ -1769,7 +1807,11 @@ fn edit_refs(
                 None => (n.start..n.body, attribute(n.open(x), "sqref", Some(&text))),
             });
             let (from, to) = (crate::rules::origin(&old), crate::rules::origin(&new));
-            for a in inner().filter(|a| matches!(a.name.as_str(), "formula1" | "formula2" | "f")) {
+            let formula = |a: &&Element| match own {
+                true => a.uri == n.uri && matches!(a.name.as_str(), "formula1" | "formula2"),
+                false => a.uri == xml::XM && a.name == "f",
+            };
+            for a in inner().filter(formula) {
                 let body = &x[a.body..a.close];
                 if !body.contains('<') {
                     let f = quick_xml::escape::unescape(body)
