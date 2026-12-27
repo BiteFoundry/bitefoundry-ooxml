@@ -607,7 +607,11 @@ pub(crate) struct RunProps {
     /// `w:ascii` / `w:hAnsi`, then `w:eastAsia`
     pub(crate) fonts: [Option<String>; 2],
     hangul_font: Option<String>,
+    /// `w:ascii` and `w:hAnsi`, each on its own and without their themes
+    faces: [Option<String>; 2],
     pub(crate) size: Option<u16>,
+    /// `<w:szCs>`
+    size_cs: Option<u16>,
     /// 6-digit uppercase hex; `""` is an explicit `auto`
     color: Option<String>,
     /// bold, italic, underline, strike, caps, small caps ([`FLAGS`])
@@ -672,6 +676,18 @@ fn is_cjk(c: char) -> bool {
 }
 
 impl RunProps {
+    /// Reads an `<w:rPr>` without `<w:rPrChange>`.
+    pub(crate) fn read(rpr: &str) -> Result<RunProps, DocxError> {
+        let (mut reader, mut props) = (xml_reader(rpr), RunProps::default());
+        loop {
+            match next(&mut reader, "")?.1 {
+                Event::Start(e) | Event::Empty(e) => props.apply(e.local_name().as_ref(), &e),
+                Event::Eof => return Ok(props),
+                _ => {}
+            }
+        }
+    }
+
     /// Reads one direct child of `<w:rPr>`.
     pub(crate) fn apply(&mut self, local: &str, e: &BytesStart) {
         match local {
@@ -685,9 +701,13 @@ impl RunProps {
                 for (slot, font) in self.theme_fonts.iter_mut().zip(themed) {
                     *slot = font.or(slot.take());
                 }
+                for (slot, name) in self.faces.iter_mut().zip(["ascii", "hAnsi"]) {
+                    *slot = attr(e, name).or(slot.take());
+                }
             }
             "rStyle" => self.char_style = attr(e, "val"),
             "sz" => self.size = attr(e, "val").and_then(|v| v.parse().ok()).or(self.size),
+            "szCs" => self.size_cs = attr(e, "val").and_then(|v| v.parse().ok()).or(self.size_cs),
             "color" => {
                 self.color = attr(e, "val").map(|v| hex_color(&v).unwrap_or_default());
                 let byte = |a: &str| attr(e, a).and_then(|v| u8::from_str_radix(&v, 16).ok());
@@ -752,7 +772,11 @@ impl RunProps {
         for (slot, font) in self.fonts.iter_mut().zip(&base.fonts) {
             *slot = slot.take().or_else(|| font.clone());
         }
+        for (slot, face) in self.faces.iter_mut().zip(&base.faces) {
+            *slot = slot.take().or_else(|| face.clone());
+        }
         self.size = self.size.or(base.size);
+        self.size_cs = self.size_cs.or(base.size_cs);
         self.color = self.color.or_else(|| base.color.clone());
         for (flag, inherited) in self.flags.iter_mut().zip(base.flags) {
             *flag = flag.or(inherited);
@@ -999,6 +1023,22 @@ impl Styles {
             }
         }
         props
+    }
+
+    /// Whether a run looks the same with the direct formatting `a` and `b`. `base` is `None` when
+    /// more than the paragraph style may give it its look: then only what they write counts.
+    pub(crate) fn same_look(&self, a: &RunProps, b: &RunProps, base: Option<&RunProps>) -> bool {
+        let look = |direct: &RunProps| {
+            let Some(base) = base else {
+                return direct.clone().themed(&self.theme);
+            };
+            let mut now = self.run_props(direct, base);
+            now.flags = now.flags.map(|on| on.or(Some(false)));
+            now.underline.take_if(|line| line == "none");
+            now.highlight.take_if(|mark| mark.is_empty());
+            now
+        };
+        look(a) == look(b)
     }
 
     /// The look a run with direct formatting `direct` would have without it: its character style

@@ -17,7 +17,6 @@
 //! (`<w:cellIns>`, `<w:cellDel>`, `<w:cellMerge>`) and `<w:numberingChange>` are left as they are
 //! and counted as unsupported.
 
-use crate::comments::name_end;
 use crate::edit::{close_tag, missing_ns, splice, with_ns, Batch};
 use crate::reader::{attr, is_opaque, next, xml_err, xml_reader, Ns};
 use crate::table_ops::promote_vmerge;
@@ -517,10 +516,7 @@ impl Scan {
                     for (_, kid) in children(change, part)? {
                         let (at, kid) = (r.open.start + kid.start, &change[kid]);
                         let declared = missing_ns(kid, change);
-                        if !declared.is_empty() {
-                            let at = at + name_end(kid);
-                            edits.push((at..at, declared));
-                        }
+                        edits.extend(declared.map(|(r, new)| (at + r.start..at + r.end, new)));
                     }
                     if !r.close.is_empty() {
                         edits.push((r.close.clone(), String::new()));
@@ -596,11 +592,9 @@ impl Scan {
             let (from, tag) = (gone.open.start, &xml[gone.open.clone()]);
             for (_, kid) in children(&xml[from..gone.close.end], part)? {
                 let (start, kid) = (from + kid.start, &xml[from + kid.start..from + kid.end]);
-                let (at, declared) = (start + name_end(kid), missing_ns(kid, tag));
                 // the properties of the next paragraph are gone
-                if !declared.is_empty() && (!keeps || start >= to) {
-                    edits.push((at..at, declared));
-                }
+                let declared = missing_ns(kid, tag).filter(|_| !keeps || start >= to);
+                edits.extend(declared.map(|(r, new)| (start + r.start..start + r.end, new)));
             }
             if !keeps {
                 let open = b_open.strip_suffix("/>").map(|tag| format!("{tag}>"));

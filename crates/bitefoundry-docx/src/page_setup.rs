@@ -94,7 +94,7 @@ pub(crate) struct Kid {
     ns: Ns,
     pub(crate) name: String,
     pub(crate) range: Range<usize>,
-    attrs: Vec<(String, String)>,
+    pub(crate) attrs: Vec<(String, String)>,
 }
 
 impl Kid {
