@@ -527,12 +527,12 @@ pub(crate) fn batch_calc_policy(edits: &[XlsxEdit], wb: &XlsxWorkbook) -> CalcPo
         }
     }
     if visibility
-        && wb.parsed.values().any(|d| {
+        && (wb.parsed.values().any(|d| {
             d.view.auto_filters.iter().any(|f| f.totals_row_count > 0)
                 || d.cells
                     .iter()
                     .any(|c| c.formula.as_deref().is_some_and(visibility_formula))
-        })
+        }) || !deps::uncached_totals(wb, edits).is_empty())
     {
         CalcPolicy::VisibilityOnly
     } else {
@@ -1014,6 +1014,12 @@ impl XlsxWorkbook {
             let mut stale = std::mem::take(&mut w.keys.cleared);
             if policy == CalcPolicy::Full && supplied.is_none() {
                 stale.clear();
+            }
+            if policy == CalcPolicy::VisibilityOnly {
+                // Totals still without a result, and results cleared because they read one.
+                stale.extend(deps::uncached_totals(live, edits));
+                let cleared = diff.updates.iter().filter(|u| u.value.is_none());
+                stale.extend(cleared.map(|u| (u.sheet_id, u.coord)));
             }
             for u in diff.updates.iter().filter(|u| u.value.is_some()) {
                 stale.remove(&(u.sheet_id, u.coord));

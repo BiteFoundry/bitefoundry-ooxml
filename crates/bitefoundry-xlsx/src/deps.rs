@@ -701,35 +701,32 @@ impl<'a> Graph<'a> {
         self.formulas.keys().filter(reads).copied().collect()
     }
 
-    /// Formulas without a result in the totals rows of the tables on the sheets where `edits`
-    /// hide or show rows, and what depends on them, except for references across sheets.
+    /// The [`uncached_totals`] and what depends on them, except for references across sheets.
     #[cfg(feature = "calc")]
     pub(crate) fn missing_totals(&self, edits: &[XlsxEdit]) -> BTreeSet<Key> {
-        let mut out = BTreeSet::new();
-        for e in edits {
-            let (XlsxEdit::Filter(
-                FilterEdit::Toggle { sheet_id: id, .. }
-                | FilterEdit::SetColumn { sheet_id: id, .. }
-                | FilterEdit::ClearAllColumns { sheet_id: id, .. }
-                | FilterEdit::Reapply { sheet_id: id, .. },
-            )
-            | XlsxEdit::Rows(
-                AxisEdit::SetHidden { sheet_id: id, .. }
-                | AxisEdit::SetCollapsed { sheet_id: id, .. },
-            )) = e
-            else {
-                continue;
-            };
-            let Some(d) = self.sheet(*id) else { continue };
-            for t in d.tables.iter().filter(|t| t.totals_rows > 0) {
-                let first = (t.range.end.row + 1).saturating_sub(t.totals_rows);
-                let cells = d.cells_in(t.range).filter(|c| c.coord.row >= first);
-                out.extend(cells.filter(|c| uncached(c)).map(|c| (*id, c.coord)));
-            }
-        }
+        let mut out = uncached_totals(self.wb, edits);
         self.spread(&mut out, &[], &BTreeSet::new());
         out.retain(|k| self.span_read_by(&BTreeSet::from([*k])).is_none());
         out
+    }
+
+    /// Stored results outside `targets` that are out of date because of `changed`, once
+    /// `targets` have new results and `updated` cells are written.
+    #[cfg(feature = "calc")]
+    pub(crate) fn outdated(
+        &self,
+        mut changed: BTreeSet<Key>,
+        freed: &[Area],
+        targets: &BTreeSet<Key>,
+        updated: &BTreeSet<Key>,
+    ) -> Vec<Key> {
+        changed.extend(updated);
+        self.spread(&mut changed, freed, targets);
+        changed.retain(|k| !targets.contains(k));
+        (self.caches(&changed).into_iter())
+            .filter(|k| !updated.contains(k))
+            .filter(|&k| (self.cell(k)).is_some_and(|c| c.v.is_some() || c.inline.is_some()))
+            .collect()
     }
 
     /// A formula with a reference across sheets that evaluating `targets` would evaluate too.
@@ -741,6 +738,36 @@ impl<'a> Graph<'a> {
         let read = self.reads(areas.collect(), targets).formulas;
         read.into_iter().find(|k| self.spans.contains(k))
     }
+}
+
+/// Formulas without a result in the totals rows of the tables on the sheets where `edits` hide
+/// or show rows.
+pub(crate) fn uncached_totals(wb: &XlsxWorkbook, edits: &[XlsxEdit]) -> BTreeSet<Key> {
+    let mut out = BTreeSet::new();
+    for e in edits {
+        let (XlsxEdit::Filter(
+            FilterEdit::Toggle { sheet_id: id, .. }
+            | FilterEdit::SetColumn { sheet_id: id, .. }
+            | FilterEdit::ClearAllColumns { sheet_id: id, .. }
+            | FilterEdit::Reapply { sheet_id: id, .. },
+        )
+        | XlsxEdit::Rows(
+            AxisEdit::SetHidden { sheet_id: id, .. } | AxisEdit::SetCollapsed { sheet_id: id, .. },
+        )) = e
+        else {
+            continue;
+        };
+        let Some(s) = wb.info.sheets.iter().find(|s| s.sheet_id == *id) else {
+            continue;
+        };
+        let d = &wb.parsed[&s.part_path];
+        for t in d.tables.iter().filter(|t| t.totals_rows > 0) {
+            let first = (t.range.end.row + 1).saturating_sub(t.totals_rows);
+            let cells = d.cells_in(t.range).filter(|c| c.coord.row >= first);
+            out.extend(cells.filter(|c| uncached(c)).map(|c| (*id, c.coord)));
+        }
+    }
+    out
 }
 
 /// Brings the results a sort or filter is about to read from `keys` up to date. Returns the
@@ -800,14 +827,7 @@ pub(crate) fn refresh_keys(
         let updated: BTreeSet<Key> = (diff.updates.iter().map(|u| (u.sheet_id, u.coord)))
             .chain(diff.cleared_spills.iter().copied())
             .collect();
-        let mut left = roots;
-        left.extend(&updated);
-        graph.spread(&mut left, &freed, &targets);
-        left.retain(|k| !targets.contains(k));
-        let stale: Vec<Key> = (graph.caches(&left).into_iter())
-            .filter(|k| !updated.contains(k))
-            .filter(|&k| (graph.cell(k)).is_some_and(|c| c.v.is_some() || c.inline.is_some()))
-            .collect();
+        let stale = graph.outdated(roots, &freed, &targets, &updated);
         w.keys.cleared.retain(|k| !updated.contains(k));
         w.keys.cleared.extend(&stale);
         w.keys.written.retain(|k| !targets.contains(k));

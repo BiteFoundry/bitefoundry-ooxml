@@ -1118,8 +1118,22 @@ impl<'a> Target<'a> {
         opts: EditOptions,
     ) -> Result {
         let id = self.info.sheet_id;
+        let keys = self.keys(&self.filters(&self.view()?));
+        if keys.is_empty() || wb.info.sheets.iter().all(|s| s.formula_count == 0) {
+            return self.save(w, wb, reasons, opts);
+        }
+        self.flush(w)?;
+        let staged = reader::reload_working(wb, w, &w.dirty, w.sst_items_changed)?;
+        match refresh_keys(w, &staged, keys, opts)? {
+            Some(wb) => Target::load(w, &wb, id)?.save(w, &wb, reasons, opts),
+            None => self.save(w, wb, reasons, opts),
+        }
+    }
+
+    /// The cells that decide which rows `filters` hide.
+    fn keys(&self, filters: &[AutoFilterMeta]) -> Vec<(u32, CellRange)> {
         let mut keys = vec![];
-        for f in self.filters(&self.view()?) {
+        for f in filters {
             let range = CellRange {
                 start: CellCoord {
                     row: f.range.start.row.saturating_add(f.header_row_count),
@@ -1135,21 +1149,13 @@ impl<'a> Target<'a> {
             // Rows a stored rule hides stay as they are when it cannot be evaluated.
             if range.start.row <= range.end.row && !f.columns.iter().any(kept) {
                 keys.extend(key_columns(
-                    id,
+                    self.info.sheet_id,
                     range,
                     f.columns.iter().map(|c| c.col_offset),
                 ));
             }
         }
-        if keys.is_empty() || wb.info.sheets.iter().all(|s| s.formula_count == 0) {
-            return self.save(w, wb, reasons, opts);
-        }
-        self.flush(w)?;
-        let staged = reader::reload_working(wb, w, &w.dirty, w.sst_items_changed)?;
-        match refresh_keys(w, &staged, keys, opts)? {
-            Some(wb) => Target::load(w, &wb, id)?.save(w, &wb, reasons, opts),
-            None => self.save(w, wb, reasons, opts),
-        }
+        keys
     }
 
     fn save(
@@ -1307,7 +1313,7 @@ pub(crate) fn apply_filter_edit(
 }
 
 /// Shows the rows that only the filter of `table` hides and that resizing the table to `range`
-/// takes out of its data. Returns whether there were any.
+/// takes out of its data. Returns whether that changed the overlay.
 pub(crate) fn show_released(
     w: &mut WorkingParts,
     wb: &XlsxWorkbook,
@@ -1317,7 +1323,7 @@ pub(crate) fn show_released(
     opts: EditOptions,
 ) -> Result<bool> {
     let mut t = Target::load(w, wb, table.sheet_id)?;
-    let d = t.view()?;
+    let mut d = t.view()?;
     let rows = |r: CellRange| {
         r.start.row.saturating_add(table.header_rows)..=r.end.row.saturating_sub(table.totals_rows)
     };
@@ -1327,15 +1333,31 @@ pub(crate) fn show_released(
     if own.iter().all(|f| f.columns.is_empty()) {
         return Ok(false);
     }
+    let left: BTreeSet<u32> = (reasons.filter.iter().copied())
+        .filter(|r| old.contains(r) && !new.contains(r))
+        .filter(|r| !reasons.manual.contains(r) && !reasons.outline.contains(r))
+        .collect();
+    let (Some(&first), Some(&last)) = (left.first(), left.last()) else {
+        return Ok(false);
+    };
+    // The other filters decide on these rows, so what they read there has to be current.
+    let mut keys = t.keys(&others);
+    keys.retain_mut(|(_, r)| {
+        (r.start.row, r.end.row) = (r.start.row.max(first), r.end.row.min(last));
+        r.start.row <= r.end.row
+    });
+    let current = refresh_keys(w, wb, keys, opts)?;
+    let wb = current.as_ref().unwrap_or(wb);
+    if current.is_some() {
+        t = Target::load(w, wb, table.sheet_id)?;
+        d = t.view()?;
+    }
     let styles = t.styles.as_ref().unwrap_or(&wb.styles);
     let cells = values(wb, styles, &t.info.part_path, &d, None, true)?;
-    let mut kept = evaluate_filter_hidden_rows(&others, &cells, &d.view.hidden_rows, None)?;
-    kept.extend(reasons.manual.iter().chain(&reasons.outline));
-    let shown: BTreeSet<u32> = (reasons.filter.difference(&kept).copied())
-        .filter(|r| old.contains(r) && !new.contains(r))
-        .collect();
+    let kept = evaluate_filter_hidden_rows(&others, &cells, &d.view.hidden_rows, None)?;
+    let shown: BTreeSet<u32> = left.difference(&kept).copied().collect();
     if shown.is_empty() {
-        return Ok(false);
+        return Ok(current.is_some());
     }
     if !opts.force_unprotect && d.protection.protected && d.protection.auto_filter {
         return Err(XlsxError::ProtectedSheet {

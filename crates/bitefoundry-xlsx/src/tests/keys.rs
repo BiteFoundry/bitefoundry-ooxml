@@ -763,3 +763,117 @@ fn a_filter_fills_in_the_missing_totals_of_its_sheet() {
         }
     }
 }
+
+/// A table over `A1:C4` with custom totals in B4 and C4 and the first column filtered by `KR`.
+/// D1 and further cells are `more`.
+fn totals_book(b4: &str, c4: &str, more: &[(&str, &str)]) -> Vec<u8> {
+    let table = r#"<table name="Sales" displayName="Sales" ref="A1:C4" totalsRowCount="1"><autoFilter ref="A1:C3"><filterColumn colId="0"><filters><filter val="KR"/></filters></filterColumn></autoFilter><tableColumns count="3"><tableColumn id="1" name="Region"/><tableColumn id="2" name="Rev"/><tableColumn id="3" name="Cost"/></tableColumns></table>"#;
+    let cells = [
+        ("A1", "'Region"),
+        ("B1", "'Rev"),
+        ("C1", "'Cost"),
+        ("A2", "'KR"),
+        ("B2", "10"),
+        ("C2", "1"),
+        ("A3", "'US"),
+        ("B3", "20"),
+        ("C3", "2"),
+        ("B4", b4),
+        ("C4", c4),
+    ];
+    let cells = [&cells, more].concat();
+    let first = Sheet {
+        cells: &cells,
+        hidden: &[3],
+        tables: &[table],
+        ..Sheet::default()
+    };
+    book(&[first, Sheet::default()], "")
+}
+
+#[cfg(feature = "calc")]
+#[test]
+fn a_total_without_an_engine_result_does_not_hold_back_the_others() {
+    let edits = [filter_by(1, table_owner("rId1"), 0, "US")];
+    let (none, opts) = (CalcDiff::default(), EditOptions::default());
+    let check = |bytes: &[u8], cells: &str, values: &str, recalc: bool| {
+        let mut live = open(bytes);
+        live.apply_in_memory(&edits, &none, opts).unwrap();
+        let mut given = open(bytes);
+        let mut session = crate::calc::CalcSession::open(&given).unwrap();
+        let diff = session.apply_edits_and_evaluate(&given, &edits).unwrap();
+        given.apply_in_memory(&edits, &diff, opts).unwrap();
+        for wb in [open(&save(bytes, &edits, false)), live, given] {
+            assert_eq!(all_shown(&wb, cells), values);
+            assert_eq!((hidden(&wb, 1), wb.full_calc_on_load()), (vec![2], recalc));
+        }
+    };
+    let more = [
+        ("D1", "=B4*2|7"),
+        ("E1", "=C4*2|7"),
+        ("F1", "=B4+C4|7"),
+        ("G1", "=F1+1|8"),
+    ];
+    for c4 in ["=CUBEVALUE(C2)", "=SUM(Sheet1:Sheet2!C2)"] {
+        // what reads both totals is out of date, what reads only the missing one is as it was
+        let bytes = totals_book("=SUM(B2:B3)", c4, &more);
+        check(&bytes, "B4 D1 E1 C4 F1 G1", "30 60 7   ", true);
+        let bytes = totals_book(c4, "=SUM(C2:C3)", &[("D1", "=C4*2|7")]);
+        check(&bytes, "C4 D1 B4", "3 6 ", true);
+    }
+    // the totals are fine, but a result that reads one is not
+    let more = [("D1", "=B4*2|7"), ("E1", "=B4+CUBEVALUE(C2)|7")];
+    let bytes = totals_book("=SUM(B2:B3)", "=SUM(C2:C3)", &more);
+    check(&bytes, "B4 C4 D1 E1", "30 3 60 ", true);
+    let bytes = totals_book("=SUM(B2:B3)", "=SUM(C2:C3)", &more[..1]);
+    check(&bytes, "B4 C4 D1", "30 3 60", false);
+}
+
+#[test]
+fn turning_off_the_last_filter_fills_in_totals_like_clearing_it() {
+    let toggle = XlsxEdit::Filter(FilterEdit::Toggle {
+        sheet_id: 1,
+        owner: table_owner("rId1"),
+        range: area("A1:C4"),
+    });
+    let clear = XlsxEdit::Filter(FilterEdit::ClearAllColumns {
+        sheet_id: 1,
+        owner: table_owner("rId1"),
+    });
+    let bytes = totals_book("=SUM(B2:B3)", "", &[("D1", "=B4*2|7")]);
+    let subtotal = totals_book("=SUBTOTAL(109,B2:B3)|10", "", &[("D1", "=B4*2|20")]);
+    for edit in [toggle.clone(), clear] {
+        let edits = [edit];
+        for defer in modes() {
+            let mut live = open(&bytes);
+            let (none, opts) = (CalcDiff::default(), EditOptions::default());
+            match defer {
+                true => live.apply_in_memory_deferred(&edits, opts).map(drop),
+                false => live.apply_in_memory(&edits, &none, opts).map(drop),
+            }
+            .unwrap();
+            for wb in [open(&save(&bytes, &edits, defer)), live] {
+                let left = if defer { " 7" } else { "30 60" };
+                assert_eq!(all_shown(&wb, "B4 D1"), left);
+                assert_eq!((hidden(&wb, 1), wb.full_calc_on_load()), (vec![], defer));
+            }
+            let wb = open(&save(&subtotal, &edits, defer));
+            assert_eq!(all_shown(&wb, "B4 D1"), if defer { " " } else { "30 60" });
+            assert_eq!(wb.full_calc_on_load(), defer);
+        }
+    }
+    // the engine does not know 1904 dates, so Excel fills in the totals
+    let source = OpcPackage::from_bytes(bytes, OpcConfig::default()).unwrap();
+    let path = "xl/workbook.xml";
+    let xml = source.read_part_xml_utf8(path).unwrap();
+    let mut patch = bitefoundry_opc::PackagePatch::default();
+    patch.replace(
+        path,
+        xml.replace("<sheets>", r#"<workbookPr date1904="1"/><sheets>"#),
+    );
+    let bytes = source.save_patched_to_bytes(&patch).unwrap();
+    for defer in modes() {
+        let wb = open(&save(&bytes, std::slice::from_ref(&toggle), defer));
+        assert_eq!((hidden(&wb, 1), wb.full_calc_on_load()), (vec![], true));
+    }
+}

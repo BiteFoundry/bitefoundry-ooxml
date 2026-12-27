@@ -1034,3 +1034,115 @@ fn shrinking_a_filtered_table_shows_the_rows_it_leaves() {
     let bytes = book(&[3, 4], "", lock);
     assert!(hidden(&open(&save(&bytes, &[resize("One", "A1:A2")], true)), 1).is_empty());
 }
+
+#[test]
+fn a_total_with_another_string_is_not_the_one_of_the_table() {
+    let book = |total: &str| {
+        let text = total.replace('"', "&quot;");
+        let xml = format!(
+            r#"<table name="Sales" displayName="Sales" ref="A1:B4" totalsRowCount="1"><autoFilter ref="A1:B3"/><tableColumns count="2"><tableColumn id="1" name="Region"/><tableColumn id="2" name="Rev" totalsRowFunction="custom"><totalsRowFormula>{text}</totalsRowFormula></tableColumn></tableColumns></table>"#
+        );
+        let total = format!("={total}|0");
+        let cells = [DATA, &[("B4", total.as_str())]].concat();
+        let sheet = Sheet {
+            cells: &cells,
+            tables: &[&xml],
+            ..Sheet::default()
+        };
+        super::book(&[sheet], "")
+    };
+    let drop = resize("Sales", "A1:A4");
+    for (total, own, kept) in [
+        (
+            r#"IF(EXACT(A2,"kr"),1,0)"#,
+            r#"IF(EXACT(A2,"KR"),1,0)"#,
+            true,
+        ),
+        (
+            r#"IF(EXACT(A2,"kr"),1,0)"#,
+            r#"if(exact(a2,"kr"),1,0)"#,
+            false,
+        ),
+        (r#"LEN("a""b")+N(A2)"#, r#"LEN("a""B")+N(A2)"#, true),
+        (r#"LEN("a""b")+N(A2)"#, r#"LEN("a""b")+n(a2)"#, false),
+        (r#"SUM(LEN({"kr","b"}))"#, r#"SUM(LEN({"KR","b"}))"#, true),
+    ] {
+        let bytes = book(total);
+        let edits = [fx("B4", own), drop.clone()];
+        for defer in modes() {
+            let before = save(&bytes, &edits[..1], defer);
+            let mut live = open(&bytes);
+            for edit in &edits {
+                let (edit, opts) = (std::slice::from_ref(edit), EditOptions::default());
+                match defer {
+                    true => live.apply_in_memory_deferred(edit, opts).map(|_| ()),
+                    false => live
+                        .apply_in_memory(edit, &CalcDiff::default(), opts)
+                        .map(|_| ()),
+                }
+                .unwrap();
+            }
+            for wb in [
+                open(&save(&bytes, &edits, defer)),
+                open(&save(&before, &edits[1..], defer)),
+                live,
+            ] {
+                assert_eq!(table(&wb, "Sales").range, area("A1:A4"));
+                let left = if kept { own } else { "" };
+                assert_eq!(formula(&wb, "B4"), left, "{own}");
+            }
+        }
+    }
+}
+
+#[test]
+fn shrinking_a_table_reads_current_results_for_the_filters_that_stay() {
+    let rule = r#"<filterColumn colId="0"><filters><filter val="KR"/></filters></filterColumn>"#;
+    let xml = |name: &str, r: &str| {
+        format!(
+            r#"<table name="{name}" displayName="{name}" ref="{r}" totalsRowShown="0"><autoFilter ref="{r}">{rule}</autoFilter><tableColumns count="1"><tableColumn id="1" name="Region"/></tableColumns></table>"#
+        )
+    };
+    let book = |d2, d3| {
+        let cells = [
+            ("A1", "'Region"),
+            ("A2", "'KR"),
+            ("A3", "'US"),
+            ("D1", "'Region"),
+            ("D2", d2),
+            ("D3", d3),
+            ("F1", "'KR"),
+        ];
+        let sheet = Sheet {
+            cells: &cells,
+            hidden: &[3],
+            tables: &[&xml("One", "A1:A3"), &xml("Two", "D1:D3")],
+            ..Sheet::default()
+        };
+        super::book(&[sheet], "")
+    };
+    let edits = [resize("One", "A1:A2")];
+    for (d3, value, left) in [("=D2", "KR", &[][..]), ("=A3", "US", &[3])] {
+        let bytes = book("'KR", d3);
+        if CALC {
+            let mut live = open(&bytes);
+            live.apply_in_memory(&edits, &CalcDiff::default(), EditOptions::default())
+                .unwrap();
+            for wb in [open(&save(&bytes, &edits, false)), live] {
+                assert_eq!(
+                    (shown(&wb, "D3").as_str(), hidden(&wb, 1)),
+                    (value, left.to_vec())
+                );
+                assert_eq!(table(&wb, "One").range, area("A1:A2"));
+            }
+        }
+        let (index, _, message) = refused(&bytes, &edits, true);
+        assert_eq!(index, 0);
+        assert!(message.contains("D3"), "{message}");
+    }
+    // a missing result in a row the table keeps decides nothing here
+    let bytes = book("=F1", "'KR");
+    for defer in modes() {
+        assert!(hidden(&open(&save(&bytes, &edits, defer)), 1).is_empty());
+    }
+}
