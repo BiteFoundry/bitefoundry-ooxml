@@ -3,8 +3,8 @@ use crate::reader;
 use crate::struct_edit::WorkingParts;
 use crate::types::FilterOwner;
 use crate::types::{
-    CalcCellUpdate, CalcDiff, CellCoord, CellRange, CellValue, ClearKind, EditOptions, EditValue,
-    FormulaKind, FormulaWriteMode, XlsxEdit, XlsxError,
+    CalcCellUpdate, CalcDiff, CellCoord, CellRange, CellValue, ClearKind, EditOptions, EditTrace,
+    EditValue, FailureKey, FormulaKind, FormulaWriteMode, Keyed, XlsxEdit, XlsxError,
 };
 use crate::XlsxWorkbook;
 pub use ironcalc_base::expressions::parser::{CompletionContext, ExpectedTokens};
@@ -98,7 +98,7 @@ impl CalcSession {
         }
         self.load_cache(wb)?;
         self.evaluate();
-        self.diff(wb, &BTreeSet::new())
+        Ok(self.diff(wb, &BTreeSet::new())?)
     }
 
     // A previous evaluation may have resized a spill before its diff was applied.
@@ -187,16 +187,39 @@ impl CalcSession {
         edits: &[XlsxEdit],
         opts: EditOptions,
     ) -> Result<CalcDiff, XlsxError> {
+        Ok(self.evaluate_edits(&mut WorkingParts::new(&wb.package), wb, edits, opts)?)
+    }
+
+    /// [`Self::apply_edits_and_evaluate_with_options`] for a caller that maps errors back to its
+    /// edits: `trace` is replaced, also on failure, an edit the model rejects is a `BatchError`,
+    /// and a custom validation formula giving an error value is `UncomputableFormula` with its
+    /// rule as the key, not `ValidationFailed` for the input.
+    pub fn apply_edits_and_evaluate_traced(
+        &mut self,
+        wb: &XlsxWorkbook,
+        edits: &[XlsxEdit],
+        opts: EditOptions,
+        trace: &mut EditTrace,
+    ) -> Result<CalcDiff, XlsxError> {
+        wb.traced(trace, |w| self.evaluate_edits(w, wb, edits, opts))
+    }
+
+    fn evaluate_edits(
+        &mut self,
+        w: &mut WorkingParts,
+        wb: &XlsxWorkbook,
+        edits: &[XlsxEdit],
+        opts: EditOptions,
+    ) -> Result<CalcDiff, Keyed> {
         if edits
             .iter()
             .any(|e| !matches!(e, XlsxEdit::Set { .. } | XlsxEdit::Clear { .. }))
         {
-            let mut w = WorkingParts::new(&wb.package);
-            let (live, _, targets) = wb.stage(&mut w, edits, opts, true)?;
+            let (live, _, targets) = wb.stage(w, edits, opts, true)?;
             let policy = batch_calc_policy(edits, &live);
-            let (diff, next) = evaluate_working(wb, &live, &w, edits, policy, true)?;
+            let (diff, next) = evaluate_working(wb, &live, w, edits, policy, true)?;
             if let Some(next) = next {
-                live.validate_calculated(&mut w, Some(targets), edits, &diff, opts)?;
+                live.validate_calculated(w, Some(targets), edits, &diff, opts)?;
                 *self = next;
             }
             return Ok(diff);
@@ -206,7 +229,6 @@ impl CalcSession {
             return Ok(CalcDiff::default());
         }
         let original = self.model.workbook.clone();
-        let mut w = WorkingParts::new(&wb.package);
         let ids: BTreeSet<_> = edits
             .iter()
             .filter_map(|edit| match edit {
@@ -222,9 +244,10 @@ impl CalcSession {
             .iter()
             .any(|s| ids.contains(&s.sheet_id) && wb.parsed[&s.part_path].has_dv);
         let saved = validated.then(|| (self.spills.clone(), self.cached.clone()));
-        let result = self.apply_cells(wb, edits).and_then(|diff| {
+        let indexed = w.trace.is_some();
+        let result = self.apply_cells(wb, edits, indexed).and_then(|diff| {
             if validated {
-                wb.validate_calculated(&mut w, None, edits, &diff, opts)?;
+                wb.validate_calculated(w, None, edits, &diff, opts)?;
             }
             Ok(diff)
         });
@@ -237,38 +260,40 @@ impl CalcSession {
         result
     }
 
+    /// `indexed` reports a rejected edit as a `BatchError`.
     fn apply_cells(
         &mut self,
         wb: &XlsxWorkbook,
         edits: &[XlsxEdit],
-    ) -> Result<CalcDiff, XlsxError> {
+        indexed: bool,
+    ) -> Result<CalcDiff, Keyed> {
         let mut formulas = BTreeSet::new();
         let mut changed = false;
-        for edit in edits {
-            match edit {
+        for (i, edit) in edits.iter().enumerate() {
+            let applied = match edit {
                 XlsxEdit::Clear {
                     kind: ClearKind::Formats,
                     ..
                 } => continue,
                 XlsxEdit::Clear {
                     sheet_id, range, ..
-                } => {
-                    let index = self.index(*sheet_id)?;
+                } => self.index(*sheet_id).and_then(|index| {
                     let ws = &mut self.model.workbook.worksheets[index as usize];
-                    clear_sparse(wb, ws, *range)?;
-                }
+                    clear_sparse(wb, ws, *range)
+                }),
                 XlsxEdit::Set {
                     sheet_id,
                     coord,
                     value,
                 } => {
-                    self.set_candidate(*sheet_id, *coord, value)?;
                     if matches!(value, EditValue::Formula(_)) {
                         formulas.insert((*sheet_id, *coord));
                     }
+                    self.set_candidate(*sheet_id, *coord, value)
                 }
-                _ => return Err(crate::struct_edit::unsupported()),
-            }
+                _ => return Err(crate::struct_edit::unsupported().into()),
+            };
+            applied.map_err(|e| wb.cell_edit_error(indexed, i, edit, e))?;
             changed = true;
         }
         if !changed {
@@ -319,7 +344,7 @@ impl CalcSession {
         Ok(())
     }
 
-    fn diff(&mut self, wb: &XlsxWorkbook, formulas: &BTreeSet<Key>) -> Result<CalcDiff, XlsxError> {
+    fn diff(&mut self, wb: &XlsxWorkbook, formulas: &BTreeSet<Key>) -> Result<CalcDiff, Keyed> {
         // Model indices follow `info.sheets`. Only worksheet AutoFilters hide rows by filtering.
         let filtered: HashSet<u32> = (wb.info.sheets.iter().enumerate())
             .filter(|(_, s)| {
@@ -339,10 +364,18 @@ impl CalcSession {
             for (row, column, cell) in ws.sheet_data.cells() {
                 let coord = from_position((row, column));
                 let key = (sheet_id, coord);
-                let fail = |detail| XlsxError::UncomputableFormula {
-                    sheet: ws.name.clone(),
-                    coord: coord.to_a1(),
-                    detail,
+                let owner = match &*cell {
+                    Cell::SpillCell { a, .. } => from_position(*a),
+                    _ => coord,
+                };
+                let fail = |detail| {
+                    let error = XlsxError::UncomputableFormula {
+                        sheet: ws.name.clone(),
+                        coord: coord.to_a1(),
+                        detail,
+                    };
+                    let coord = owner;
+                    Keyed::new(error, FailureKey::Cell { sheet_id, coord })
                 };
                 let (value, owner_anchor, array_range, dynamic_array) = match &*cell {
                     Cell::CellFormula { v, .. } => {
@@ -537,16 +570,18 @@ pub fn eval_boolean_formulas_isolated(
     }
     crate::rules::check_cf_cells(cells)?;
     let w = WorkingParts::new(&wb.package);
-    eval_boolean_formulas_working(wb, &w, sheet_id, overrides, formulas)
+    eval_boolean_formulas_working(wb, &w, sheet_id, overrides, formulas, &mut None)
 }
 
-/// Predicates over the uncommitted parts in `w`, which `wb` was parsed from.
+/// Predicates over the uncommitted parts in `w`, which `wb` was parsed from. `rejected` is the
+/// index of the formula an error comes from, if it is one the engine does not accept.
 pub(crate) fn eval_boolean_formulas_working(
     wb: &XlsxWorkbook,
     w: &WorkingParts,
     sheet_id: u32,
     overrides: &[(u32, CellCoord, EditValue)],
     formulas: &[(CellRange, String)],
+    rejected: &mut Option<usize>,
 ) -> Result<BTreeMap<(usize, CellCoord), bool>, XlsxError> {
     use ironcalc_base::{
         cf_types::CfRuleInput,
@@ -588,7 +623,10 @@ pub(crate) fn eval_boolean_formulas_working(
                     stop_if_true: false,
                 },
             )
-            .map_err(engine_error)?;
+            .map_err(|e| {
+                *rejected = Some(i);
+                engine_error(e)
+            })?;
     }
     model.evaluate();
 
@@ -1119,7 +1157,7 @@ pub(crate) fn evaluate_working(
     edits: &[XlsxEdit],
     policy: CalcPolicy,
     need_session: bool,
-) -> Result<(CalcDiff, Option<CalcSession>), XlsxError> {
+) -> Result<(CalcDiff, Option<CalcSession>), Keyed> {
     if policy == CalcPolicy::None {
         return Ok((CalcDiff::default(), None));
     }
@@ -1128,7 +1166,7 @@ pub(crate) fn evaluate_working(
         return Ok((CalcDiff::default(), None));
     }
     if formulas && wb.info.date1904 {
-        return Err(XlsxError::Date1904RecalcUnsupported);
+        return Err(XlsxError::Date1904RecalcUnsupported.into());
     }
     let mut session = CalcSession::from_model(wb, from_reader(wb, w)?)?;
     let mut normalize = BTreeSet::new();
@@ -1166,7 +1204,16 @@ fn writes_formula(edit: &XlsxEdit) -> bool {
     )
 }
 
-pub(crate) fn evaluate_batch(wb: &XlsxWorkbook, edits: &[XlsxEdit]) -> Result<CalcDiff, XlsxError> {
+fn evaluate_batch(wb: &XlsxWorkbook, edits: &[XlsxEdit]) -> Result<CalcDiff, XlsxError> {
+    Ok(evaluate_cells(wb, edits, false)?)
+}
+
+/// Evaluates `Set` and `Clear` edits. `indexed` reports a rejected edit as a `BatchError`.
+pub(crate) fn evaluate_cells(
+    wb: &XlsxWorkbook,
+    edits: &[XlsxEdit],
+    indexed: bool,
+) -> Result<CalcDiff, Keyed> {
     if batch_calc_policy(edits, wb) == CalcPolicy::None
         || (wb.info().sheets.iter().all(|s| s.formula_count == 0)
             && !edits.iter().any(writes_formula))
@@ -1174,7 +1221,7 @@ pub(crate) fn evaluate_batch(wb: &XlsxWorkbook, edits: &[XlsxEdit]) -> Result<Ca
         return Ok(CalcDiff::default());
     }
     // The caller validates the final overlay, and this session is disposable.
-    CalcSession::open(wb)?.apply_cells(wb, edits)
+    CalcSession::open(wb)?.apply_cells(wb, edits, indexed)
 }
 
 /// Recalculated formula cell values keyed by `(sheet_part_path, coord)`.

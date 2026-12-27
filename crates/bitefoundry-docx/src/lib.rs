@@ -43,8 +43,8 @@ pub mod tui;
 pub use bitefoundry_opc::OpcConfig;
 pub use fields::{FieldItem, FieldKind};
 pub use markdown_io::{
-    CleanMarkdownOptions, MarkdownDoc, MarkdownRevisionView, MdBlock, MdFootnote, MdInline,
-    MdListItem,
+    CleanMarkdownOptions, MarkdownBuildOptions, MarkdownDoc, MarkdownRevisionView, MdBlock,
+    MdFootnote, MdInline, MdListItem,
 };
 pub use math::{latex_to_omml, nodes_to_latex, nodes_to_omml, omml_to_latex, parse_latex};
 pub use merge::{MergeOptions, MergeOutcome};
@@ -765,7 +765,15 @@ impl DocxDocument {
 
     /// Builds a new `.docx` from a Markdown tree and returns its bytes.
     pub fn from_markdown_doc_bytes(md: &MarkdownDoc) -> Result<Vec<u8>, DocxError> {
-        markdown_io::from_markdown_doc_bytes(md)
+        Self::from_markdown_doc_bytes_with_options(md, &MarkdownBuildOptions::default())
+    }
+
+    /// [`Self::from_markdown_doc_bytes`] under explicit options.
+    pub fn from_markdown_doc_bytes_with_options(
+        md: &MarkdownDoc,
+        opts: &MarkdownBuildOptions,
+    ) -> Result<Vec<u8>, DocxError> {
+        markdown_io::from_markdown_doc_bytes(md, *opts)
     }
 
     /// [`Self::from_markdown_doc_bytes`] opened as a document.

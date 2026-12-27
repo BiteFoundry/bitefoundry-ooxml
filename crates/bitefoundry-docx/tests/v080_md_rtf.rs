@@ -2,9 +2,9 @@
 
 use bitefoundry_docx::{
     BodyBlock, CleanMarkdownOptions, DocEdit, DocxDocument, DocxError, EditOptions,
-    HeaderFooterAction, HeaderFooterKind, HeaderFooterSlot, InlineSegment, MarkdownDoc,
-    MarkdownRevisionView, MdBlock, MdFootnote, MdInline, MdListItem, NoteKind, PageNumberStyle,
-    ParagraphAlign, ParagraphData, PropChange, SdtKind, StyledRunInput,
+    HeaderFooterAction, HeaderFooterKind, HeaderFooterSlot, InlineSegment, MarkdownBuildOptions,
+    MarkdownDoc, MarkdownRevisionView, MdBlock, MdFootnote, MdInline, MdListItem, NoteKind,
+    PageNumberStyle, ParagraphAlign, ParagraphData, PropChange, SdtKind, StyledRunInput,
 };
 use bitefoundry_opc::{OpcConfig, OpcPackage, PackagePatch};
 use std::path::{Path, PathBuf};
@@ -942,4 +942,45 @@ fn markdown_types_are_serde() {
     both::<MdListItem>();
     both::<CleanMarkdownOptions>();
     both::<MarkdownRevisionView>();
+}
+
+#[test]
+fn trailing_paragraph_after_a_table_is_optional_for_the_body_only() {
+    let table = || MdBlock::Table {
+        headers: vec![vec![t("h")]],
+        aligns: vec![Default::default()],
+        rows: vec![],
+    };
+    let build = |blocks: Vec<MdBlock>, omit_trailing_empty_para_after_table| {
+        let md = MarkdownDoc {
+            blocks,
+            footnotes: vec![MdFootnote {
+                label: "n".into(),
+                blocks: vec![table()],
+            }],
+        };
+        let opts = MarkdownBuildOptions {
+            omit_trailing_empty_para_after_table,
+        };
+        open_bytes(DocxDocument::from_markdown_doc_bytes_with_options(&md, &opts).unwrap())
+    };
+    let empty = |doc: &DocxDocument| part(doc, DOC).matches("<w:p/>").count();
+
+    // one paragraph between the tables, and one at the end unless left out
+    let tables = || vec![table(), table()];
+    let kept = build(tables(), false);
+    assert_eq!(empty(&kept), 2);
+    assert!(part(&kept, DOC).contains("</w:tbl><w:p/><w:sectPr>"));
+    let omitted = build(tables(), true);
+    assert_eq!(empty(&omitted), 1);
+    assert!(part(&omitted, DOC).contains("</w:tbl><w:sectPr>"));
+
+    assert_eq!(empty(&build(vec![], true)), 1);
+
+    let noted = build(
+        vec![para(vec![MdInline::FootnoteRef("n".into())]), table()],
+        true,
+    );
+    assert!(part(&noted, DOC).contains("</w:tbl><w:sectPr>"));
+    assert!(part(&noted, "word/footnotes.xml").contains("</w:tbl><w:p/></w:footnote>"));
 }
