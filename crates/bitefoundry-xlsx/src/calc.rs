@@ -1,5 +1,5 @@
 use crate::deps::Graph;
-use crate::patch::{batch_calc_policy, CalcPolicy};
+use crate::patch::{batch_calc_policy, cache, CalcPolicy};
 use crate::reader;
 use crate::struct_edit::WorkingParts;
 use crate::types::FilterOwner;
@@ -507,7 +507,6 @@ impl CalcSession {
         graph: &Graph,
         targets: BTreeSet<Key>,
     ) -> Result<CalcDiff, Keyed> {
-        self.evaluate();
         let areas = targets.iter().map(|k| (k.0, CellRange::single(k.1)));
         let read = graph.reads(areas.collect(), &targets).formulas;
         // A formula evaluated before is already in Excel's form.
@@ -1251,23 +1250,48 @@ pub(crate) fn evaluate_working(
         return Ok((CalcDiff::default(), None));
     }
     if formulas && wb.info.date1904 {
+        // Totals without a result can wait for Excel; results that hidden rows change cannot.
+        if policy == CalcPolicy::VisibilityOnly && Graph::new(wb).visibility().is_empty() {
+            return Ok((CalcDiff::default(), None));
+        }
         return Err(XlsxError::Date1904RecalcUnsupported.into());
     }
     let mut session = CalcSession::from_model(wb, from_reader(wb, w)?)?;
     if policy == CalcPolicy::VisibilityOnly {
         let graph = Graph::new(wb);
-        let mut targets = graph.visibility();
-        graph.spread(&mut targets, &[], &BTreeSet::new());
-        let missing = graph.missing_totals(edits);
-        if !missing.is_empty() {
-            // A total only Excel can compute stays without a result; the filter does not need it.
-            let all = targets.union(&missing).copied().collect();
-            if let Ok(diff) = session.scoped(wb, &w.keys.written, &graph, all) {
-                return Ok((diff, Some(session)));
+        let none = BTreeSet::new();
+        let mut required = graph.visibility();
+        graph.spread(&mut required, &[], &none);
+        let mut missing = graph.missing_totals(edits);
+        missing.retain(|k| !required.contains(k));
+        session.evaluate();
+        let (mut diff, targets) = loop {
+            let targets: BTreeSet<Key> = required.union(&missing).copied().collect();
+            let error = match session.scoped(wb, &w.keys.written, &graph, targets.clone()) {
+                Ok(diff) => break (diff, targets),
+                Err(error) if missing.is_empty() => return Err(error),
+                Err(error) => error,
+            };
+            // A total only Excel can compute stays without a result, and so does what reads it;
+            // the filter needs neither.
+            let mut failed = BTreeSet::new();
+            if let Some(&FailureKey::Cell { sheet_id, coord }) = error.key.as_deref() {
+                failed.insert((sheet_id, coord));
             }
-            session = CalcSession::from_model(wb, from_reader(wb, w)?)?;
+            graph.spread(&mut failed, &[], &none);
+            let before = missing.len();
+            missing.retain(|k| !failed.contains(k));
+            if missing.len() == before {
+                missing.clear();
+            }
+        };
+        let updated = (diff.updates.iter().map(|u| (u.sheet_id, u.coord)))
+            .chain(diff.cleared_spills.iter().copied())
+            .collect();
+        for (id, c) in graph.outdated(none, &[], &targets, &updated) {
+            session.cached.remove(&(id, c));
+            diff.updates.push(cache(id, c, None));
         }
-        let diff = session.scoped(wb, &w.keys.written, &graph, targets)?;
         return Ok((diff, Some(session)));
     }
     let mut normalize = BTreeSet::new();
@@ -1308,6 +1332,7 @@ pub(crate) fn evaluate_scoped(
         return Err(XlsxError::Date1904RecalcUnsupported.into());
     }
     let mut session = CalcSession::from_model(wb, from_reader(wb, w)?)?;
+    session.evaluate();
     session.scoped(wb, &w.keys.written, graph, targets)
 }
 

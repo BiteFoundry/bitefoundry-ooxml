@@ -177,11 +177,11 @@ impl Column {
                 let text = self.totals.split_once('>').map_or("", |(_, s)| s);
                 let text = text.rsplit_once("</").map_or("", |(s, _)| s);
                 let text = quick_xml::escape::unescape(text).unwrap_or_default();
-                return !text.is_empty() && same(&text, formula);
+                return !text.is_empty() && same_formula(&text, formula);
             }
             _ => return false,
         };
-        same(&totals_formula(table, &self.name, code), formula)
+        same_formula(&totals_formula(table, &self.name, code), formula)
     }
 
     /// Stores what the totals cell shows: a function, a custom formula, or a label.
@@ -512,6 +512,21 @@ impl<'a> Cells<'a> {
             _ => EditValue::Text(cell.display),
         }))
     }
+}
+
+/// Whether two formulas differ at most in the case of names, not in that of their strings.
+fn same_formula(a: &str, b: &str) -> bool {
+    let strings = |f: &str| {
+        let mut out = vec![];
+        scan(f, "", |token| {
+            if let Token::Text(t) = token {
+                out.extend(t.split('"').skip(1).step_by(2).map(str::to_owned));
+            }
+            None
+        });
+        out
+    };
+    same(a, b) && strings(a) == strings(b)
 }
 
 fn totals_formula(table: &str, column: &str, code: u32) -> String {
