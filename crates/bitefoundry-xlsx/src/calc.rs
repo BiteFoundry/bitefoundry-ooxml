@@ -13,7 +13,7 @@ use ironcalc_base::expressions::{
     parser::{
         new_parser_english,
         stringify::{to_excel_array_formula_string, to_excel_string},
-        Node,
+        Node, Parser,
     },
     token::{get_error_by_english_name, Error as CalcError},
     types::{Area, CellReferenceRC},
@@ -51,7 +51,7 @@ impl CalcSession {
     fn evaluate(&mut self) {
         #[cfg(test)]
         EVALUATIONS.set(EVALUATIONS.get() + 1);
-        self.model.evaluate();
+        evaluate(&mut self.model);
     }
 
     pub fn open(wb: &XlsxWorkbook) -> Result<Self, XlsxError> {
@@ -65,7 +65,13 @@ impl CalcSession {
             ironcalc::import::load_from_xlsx_bytes(wb.source_bytes(), "workbook", "en", "UTC").ok()
         };
         let model = match imported {
-            Some(book) => Model::from_workbook(book, "en").map_err(engine_error)?,
+            Some(mut book) => {
+                // The importer garbles names that refer to tables.
+                for (own, n) in book.defined_names.iter_mut().zip(&wb.defined_names) {
+                    own.formula.clone_from(&n.formula);
+                }
+                Model::from_workbook(book, "en").map_err(engine_error)?
+            }
             None => from_reader(wb, &WorkingParts::new(&wb.package))?,
         };
         Self::from_model(wb, model)
@@ -695,7 +701,7 @@ pub(crate) fn eval_boolean_formulas_working(
                 engine_error(e)
             })?;
     }
-    model.evaluate();
+    evaluate(model);
 
     // The CF cache stores dxf indices. Expose one marker at a time so a
     // higher-priority rule cannot hide another match on the same cell.
@@ -762,7 +768,7 @@ pub(crate) fn eval_formula_values_working(
                 engine_error(e)
             })?;
     }
-    session.model.evaluate();
+    evaluate(&mut session.model);
     let ws = &session.model.workbook.worksheets[index as usize];
     let value = |at: CellCoord| -> Result<CellValue, String> {
         let (row, col) = position(at);
@@ -816,28 +822,72 @@ fn serialize(node: &Node, ws: &Worksheet, coord: CellCoord, array: bool) -> Stri
 }
 
 /// Direct children of a formula node. Array literals hold no references.
-fn children(node: &Node) -> Vec<&Node> {
+fn children(node: &mut Node) -> Vec<&mut Node> {
     match node {
         Node::OpRangeKind { left, right }
         | Node::OpConcatenateKind { left, right }
         | Node::OpSumKind { left, right, .. }
         | Node::OpProductKind { left, right, .. }
         | Node::OpPowerKind { left, right }
-        | Node::CompareKind { left, right, .. } => vec![&**left, &**right],
+        | Node::CompareKind { left, right, .. } => vec![left, right],
         Node::FunctionKind { args, .. } | Node::NamedFunctionKind { args, .. } => {
-            args.iter().collect()
+            args.iter_mut().collect()
         }
-        Node::LambdaCallKind { lambda, args } => std::iter::once(&**lambda).chain(args).collect(),
+        Node::LambdaCallKind { lambda, args } => [&mut **lambda].into_iter().chain(args).collect(),
         Node::LambdaDefKind { body: child, .. }
         | Node::ImplicitIntersection { child, .. }
         | Node::SpillRangeOperator { child }
-        | Node::UnaryKind { right: child, .. } => vec![&**child],
+        | Node::UnaryKind { right: child, .. } => vec![child],
         _ => vec![],
     }
 }
 
-fn any_node(node: &Node, hit: &mut dyn FnMut(&Node) -> bool) -> bool {
+fn any_node(node: &mut Node, hit: &mut dyn FnMut(&Node) -> bool) -> bool {
     hit(node) || children(node).into_iter().any(|c| any_node(c, hit))
+}
+
+fn parser(book: &ironcalc_base::types::Workbook) -> Parser<'static> {
+    let names = book.get_defined_names_with_scope();
+    new_parser_english(book.get_worksheet_names(), names, book.tables.clone())
+}
+
+/// Puts the formula of each name in its place, as IronCalc evaluates only names that are one
+/// A1 reference or a `LAMBDA`. `open` holds the names being replaced, which can lead back.
+fn inline_names(node: &mut Node, parser: &mut Parser, ws: &Worksheet, open: &mut Vec<String>) {
+    let Node::DefinedNameKind((name, _, formula)) = node else {
+        let children = children(node).into_iter();
+        return children.for_each(|c| inline_names(c, parser, ws, open));
+    };
+    let (name, body) = (name.to_lowercase(), formula.trim_start_matches('='));
+    let mut new = parser.parse(body, &context(ws, CellCoord { row: 1, col: 1 }));
+    let plain = matches!(new, Node::ReferenceKind { .. } | Node::RangeKind { .. });
+    // A name has no row of its own for `#This Row`.
+    if plain && !body.contains('[') || body.contains("[#This Row]") || open.contains(&name) {
+        return;
+    }
+    open.push(name);
+    inline_names(&mut new, parser, ws, open);
+    open.pop();
+    *node = new;
+}
+
+/// Evaluates with names inlined, then restores the formulas, which are what gets saved.
+fn evaluate(model: &mut Model) {
+    let (book, mut own) = (&model.workbook, vec![]);
+    let mut texts = book.worksheets.iter().flat_map(|ws| &ws.shared_formulas);
+    // `FORMULATEXT` would give the inlined formula.
+    if !book.defined_names.is_empty() && !texts.any(|f| f.contains("FORMULATEXT(")) {
+        let mut parser = parser(book);
+        for (ws, formulas) in book.worksheets.iter().zip(&mut model.parsed_formulas) {
+            for (node, _) in formulas {
+                own.push(node.clone());
+                inline_names(std::sync::Arc::make_mut(node), &mut parser, ws, &mut vec![]);
+            }
+        }
+    }
+    model.evaluate();
+    let formulas = model.parsed_formulas.iter_mut().flatten();
+    formulas.zip(own).for_each(|(f, own)| f.0 = own);
 }
 
 /// Whether `node` reads a filtered sheet, following defined names and table names.
@@ -847,7 +897,7 @@ fn reads_filtered(
     filtered: &HashSet<u32>,
     seen: &mut HashSet<(Option<u32>, String)>,
 ) -> bool {
-    any_node(node, &mut |n| match n {
+    any_node(&mut node.clone(), &mut |n| match n {
         Node::ReferenceKind { sheet_index, .. } | Node::RangeKind { sheet_index, .. } => {
             filtered.contains(sheet_index)
         }
@@ -861,13 +911,8 @@ fn reads_filtered(
             else {
                 return false;
             };
-            let mut parser = new_parser_english(
-                book.get_worksheet_names(),
-                book.get_defined_names_with_scope(),
-                book.tables.clone(),
-            );
             let body = formula.strip_prefix('=').unwrap_or(formula);
-            let parsed = parser.parse(body, &context(ws, CellCoord { row: 1, col: 1 }));
+            let parsed = parser(book).parse(body, &context(ws, CellCoord { row: 1, col: 1 }));
             reads_filtered(&parsed, book, filtered, seen)
         }
         Node::TableNameKind(name) => (book.tables.iter())
@@ -891,7 +936,14 @@ fn counts_filtered_rows(
         let mut seen = HashSet::new();
         (args.iter()).any(|a| reads_filtered(a, book, filtered, &mut seen))
     };
-    any_node(node, &mut |n| match n {
+    let mut node = node.clone();
+    inline_names(
+        &mut node,
+        &mut parser(book),
+        &book.worksheets[0],
+        &mut vec![],
+    );
+    any_node(&mut node, &mut |n| match n {
         Node::FunctionKind { kind, args } if subtotal.as_ref() == Some(kind) => {
             !literal(args.first(), &|v| (101.0..=111.0).contains(&v))
                 && reads(args.get(1..).unwrap_or_default())
@@ -1423,6 +1475,9 @@ fn getting_data_source(wb: &XlsxWorkbook, origin: &str) -> bool {
     })
 }
 
+/// How the messages of functions, names and tables that IronCalc cannot evaluate start.
+const LACKS: [&str; 3] = ["Invalid function", "Defined name ", "table name "];
+
 /// The Excel value of a formula result, or why IronCalc could not really compute it.
 fn excel_value(wb: &XlsxWorkbook, v: &FormulaValue) -> Result<CellValue, String> {
     Ok(match v {
@@ -1444,7 +1499,7 @@ fn excel_value(wb: &XlsxWorkbook, v: &FormulaValue) -> Result<CellValue, String>
             d,
         } => return Err(format!("{ei}: {}", d.m)),
         // A function IronCalc lacks (UDF, add-in, newer Excel) is #NAME? with this message.
-        FormulaValue::Error { ei, d } if d.m.starts_with("Invalid function") => {
+        FormulaValue::Error { ei, d } if LACKS.iter().any(|s| d.m.starts_with(s)) => {
             return Err(format!("{ei}: {}", d.m))
         }
         FormulaValue::Error { ei, .. } => CellValue::Error(ei.to_string()),

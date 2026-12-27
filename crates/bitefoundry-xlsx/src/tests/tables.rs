@@ -1237,6 +1237,124 @@ fn the_filters_that_stay_see_the_resized_table() {
 }
 
 #[test]
+fn names_that_refer_to_a_table_follow_its_size() {
+    let names = r#"<definedName name="Height">ROWS(One[Region])</definedName>
+        <definedName name="Twice">2*Height</definedName>
+        <definedName name="Regions">One[Region]</definedName>
+        <definedName name="Whole">ROWS(One[#All])</definedName>
+        <definedName name="Body">COUNTA(One[#Data])</definedName>
+        <definedName name="Title">One[[#Headers],[Region]]</definedName>
+        <definedName name="Marks">(One[Region]="KR")*1</definedName>
+        <definedName name="Local" localSheetId="0">Whole+1</definedName>
+        <definedName name="Rate">0.5</definedName>
+        <definedName name="Row">One[[#This Row],[Region]]</definedName>
+        <definedName name="Gone">ROWS(One[None])</definedName>
+        <definedName name="Bare">ROWS(One[])</definedName>
+        <definedName name="Loop">Loop+1</definedName>"#;
+    let book = |more: &[(&str, &str)]| {
+        let cells = [
+            ("A1", "'Region"),
+            ("A2", "'KR"),
+            ("A3", "'US"),
+            ("D1", "'Region"),
+            ("D2", "'KR"),
+            ("D3", r#"=IF(Height=1,"KR","US")|'US"#),
+        ];
+        filtered_pair("A1:A3", "D1:D3", &[3], &[&cells, more].concat(), names)
+    };
+    let edits = [resize("One", "A1:A2")];
+    let users = [
+        ("F1", "=Height*10|20"),
+        ("F2", "=Twice|4"),
+        ("F3", "=ROWS(Regions)|2"),
+        ("F4", "=Whole|3"),
+        ("F5", "=Body|2"),
+        ("F6", "=Title|'Region"),
+        ("F7", "=SUMPRODUCT(Marks)|1"),
+        ("F8", "=Local+Rate|4.5"),
+    ];
+    let bytes = book(&users);
+    if CALC {
+        for wb in both(&bytes, &edits, false) {
+            let again = open(&wb.to_zip_bytes().unwrap());
+            for wb in [wb, again] {
+                assert_eq!((shown(&wb, "D3").as_str(), hidden(&wb, 1)), ("KR", vec![]));
+                assert_eq!(formula(&wb, "D3"), r#"IF(Height=1,"KR","US")"#);
+                assert_eq!(
+                    all_shown(&wb, "F1 F2 F3 F4 F5 F6 F7 F8"),
+                    "10 2 1 2 1 Region 1 3.5"
+                );
+                assert_eq!(table(&wb, "One").range, area("A1:A2"));
+                assert!(!wb.full_calc_on_load());
+                let names = part(&wb.to_zip_bytes().unwrap(), "xl/workbook.xml");
+                assert!(names.contains(r#"name="Height">ROWS(One[Region])<"#));
+            }
+        }
+        // a new formula is saved with the name, not with what stands for it
+        let wb = open(&save(
+            &bytes,
+            &[fx("H1", "Height+Rate"), num("H2", 1.)],
+            false,
+        ));
+        assert_eq!(
+            (formula(&wb, "H1").as_str(), shown(&wb, "H1").as_str()),
+            ("Height+Rate", "2.5")
+        );
+        assert_eq!(all_shown(&wb, "D3 F1 F7"), "US 20 1");
+        assert_eq!(
+            arrays(&open(&save(&bytes, &[num("H2", 1.)], false))),
+            [""; 0]
+        );
+        // what the engine cannot take from a name is refused, not saved as an error value
+        for f in ["=Row", "=Gone", "=Bare", "=Loop", "=Height&FORMULATEXT(F9)"] {
+            let bytes = book(&[("F9", f)]);
+            for edits in [&edits[..], &[num("H2", 1.)]] {
+                let result = open(&bytes).apply_edits_bytes(edits, EditOptions::default());
+                let message = result.unwrap_err().to_string();
+                assert!(
+                    message.contains("F9") || message.contains("D3"),
+                    "{f}: {message}"
+                );
+            }
+        }
+    }
+    let (index, _, message) = refused(&bytes, &edits, true);
+    assert_eq!(index, 0);
+    assert!(message.contains("D3"), "{message}");
+    #[cfg(not(feature = "calc"))]
+    refused(&bytes, &edits, false);
+}
+
+#[cfg(feature = "calc")]
+#[test]
+fn a_total_in_a_name_is_checked_like_one_in_a_cell() {
+    let total = "SUBTOTAL(9,Sheet1!$A$2:$A$3)";
+    let names = format!(r#"<definedName name="Total">{total}</definedName>"#);
+    let filter = r#"<autoFilter ref="A1:A3"><filterColumn colId="0"><filters><filter val="1"/></filters></filterColumn></autoFilter>"#;
+    for (tail, f) in [
+        ("", "=Total"),
+        (filter, "=Total"),
+        (filter, &format!("={total}")),
+    ] {
+        let sheet = Sheet {
+            cells: &[("A1", "'Rev"), ("A2", "1"), ("A3", "2"), ("C1", f)],
+            tail,
+            ..Sheet::default()
+        };
+        let bytes = super::book(&[sheet], &names);
+        if tail.is_empty() {
+            assert_eq!(
+                shown(&open(&save(&bytes, &[num("D1", 1.)], false)), "C1"),
+                "3"
+            );
+        } else {
+            let result = open(&bytes).apply_edits_bytes(&[num("D1", 1.)], EditOptions::default());
+            assert!(result.unwrap_err().to_string().contains("AutoFilter"));
+        }
+    }
+}
+
+#[test]
 fn only_the_rows_a_resize_leaves_have_to_be_current() {
     let book = |d3| {
         [
