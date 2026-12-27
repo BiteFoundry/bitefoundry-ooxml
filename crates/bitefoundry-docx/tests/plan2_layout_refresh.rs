@@ -356,6 +356,8 @@ fn only_the_references_a_toc_generates_are_replaced() {
         r"PAGEREF _Toc9 \h",
         r#"HYPERLINK \l "_Toc9""#,
         r"PAGEREF Heading1 \h",
+        r"PAGEREF _Toc9 \h \* MERGEFORMAT",
+        r#"HYPERLINK \l "_Toc9" \* MERGEFORMAT"#,
     ];
     let manual = [
         "PAGEREF Intro",
@@ -364,6 +366,14 @@ fn only_the_references_a_toc_generates_are_replaced() {
         r#"HYPERLINK \l "Intro""#,
         r#"HYPERLINK "https://example.com""#,
         r#"HYPERLINK "https://example.com" \l "_Toc9""#,
+        r"PAGEREF _Toc9 \h \p",
+        r"PAGEREF _Toc9 \p \h",
+        r"PAGEREF _Toc9 \h \p \* MERGEFORMAT",
+        r"PAGEREF _Toc9 \h \* ROMAN",
+        r"PAGEREF _Toc9 \h \# 00",
+        r#"HYPERLINK \l "_Toc9" \n"#,
+        r#"HYPERLINK \l "_Toc9" \o "Tip""#,
+        r#"HYPERLINK \l "_Toc9" \t "_blank" \* MERGEFORMAT"#,
     ];
     let values = toc_values(&[entry("One", "Heading1", "/body/p[2]")]);
     let all = generated.iter().chain(&manual);
@@ -458,11 +468,7 @@ fn a_toc_is_rewritten_with_the_prefixes_of_its_parts() {
         .replace("<w:", "<x:")
         .replace("</w:", "</x:")
         .replace(" w:", " x:");
-    let mut patch = PackagePatch::default();
-    patch.replace(MAIN, respelled.into_bytes());
-    let package = OpcPackage::from_bytes(doc.source_bytes().to_vec(), OpcConfig::default());
-    let bytes = package.unwrap().save_patched_to_bytes(&patch).unwrap();
-    let doc = DocxDocument::from_bytes(bytes, OpcConfig::default()).unwrap();
+    let doc = with_main(&doc, respelled);
 
     let mut entries = vec![entry("One", "_Toc_bf_1", "/body/p[2]"); 2];
     entries[1].level = 2;
@@ -476,6 +482,72 @@ fn a_toc_is_rewritten_with_the_prefixes_of_its_parts() {
     let styles = text(&out, "word/styles.xml");
     assert!(!styles.contains("w:"));
     assert!(styles.contains(r#"<y:style y:type="paragraph" y:styleId="TOC2">"#));
+}
+
+/// `doc` with `xml` as its main part.
+fn with_main(doc: &DocxDocument, xml: String) -> DocxDocument {
+    let mut patch = PackagePatch::default();
+    patch.replace(MAIN, xml.into_bytes());
+    let package = OpcPackage::from_bytes(doc.source_bytes().to_vec(), OpcConfig::default());
+    let bytes = package.unwrap().save_patched_to_bytes(&patch).unwrap();
+    DocxDocument::from_bytes(bytes, OpcConfig::default()).unwrap()
+}
+
+#[test]
+fn a_reopened_toc_paragraph_keeps_the_namespaces_it_declares() {
+    let respell = |xml: String| {
+        let xml = xml.replace("<w:", "<x:").replace("</w:", "</x:");
+        xml.replace(" w:", " x:")
+    };
+    let marks = field(r"TOC \o", "old", "");
+    let (head, tail) = marks.split_at(marks.rfind("<w:r>").unwrap());
+    let open = format!(r#"<x:p xmlns:x="{W}" xmlns:q='urn:"q"' x:rsidR="00AB" q:id="1">"#);
+    let one = open.clone() + &respell(marks.clone()) + r#"<q:after q:v="1"/></x:p>"#;
+    // the field ends in a paragraph of its own, which declares nothing
+    let two = format!("{open}{}</x:p><w:p>{tail}</w:p>", respell(head.into()));
+    let mut entries = vec![entry("One", "_Toc_bf_1", "/body/p[2]"); 3];
+    entries[1].text = "Two".into();
+    entries[2].text = "Three".into();
+    for (toc, reopened) in [(one, 3), (two, 2)] {
+        let doc = document(&(toc + "<w:p/>"), &[], &[]);
+        let (out, outcome) = refresh(&doc, &toc_values(&entries));
+        assert_eq!(outcome.toc_entries, Some(3));
+        assert_eq!(results(&out), [("One\t3\nTwo\t3\nThree\t3", false)]);
+        let main = text(&out, MAIN);
+        assert_eq!(main.matches(&open).count(), 1);
+        // only the declarations are repeated, not the paragraph's own attributes
+        let again = format!(r#"</x:p><x:p xmlns:x="{W}" xmlns:q='urn:"q"'>"#);
+        assert_eq!(main.matches(&again).count(), reopened, "{main}");
+    }
+}
+
+#[test]
+fn a_toc_paragraph_keeps_its_section_break_whatever_its_prefix() {
+    let sect = r#"<w:sectPr><w:pgSz w:w="5000" w:h="6000"/></w:sectPr>"#;
+    let toc = field(r"TOC \o", "old", "");
+    let body = |ppr: &str| format!("<w:p><w:pPr>{ppr}</w:pPr>{toc}</w:p><w:p/>");
+    let respell = |xml: String| {
+        // the default namespace everywhere but in the section's properties
+        let xml = xml.replace(sect, "@").replace("<w:", "<");
+        let xml = xml.replace("</w:", "</").replace('@', sect);
+        xml.replace("<document ", &format!(r#"<document xmlns="{W}" "#))
+    };
+    let foreign = r#"<sectPr xmlns="urn:q"/>"#;
+    let entries = [entry("One", "_Toc_bf_1", "/body/p[2]")];
+    for (ppr, sections) in [(sect, 2), (foreign, 1)] {
+        for bom in ["", "\u{feff}"] {
+            let doc = document(&body(ppr), &[], &[]);
+            let doc = with_main(&doc, bom.to_string() + &respell(text(&doc, MAIN)));
+            assert_eq!(doc.sections().len(), sections);
+            let (out, outcome) = refresh(&doc, &toc_values(&entries));
+            assert_eq!(outcome.toc_entries, Some(1));
+            assert_eq!(results(&out), [("One\t3", false)]);
+            let main = text(&out, MAIN);
+            assert_eq!(out.sections().len(), sections, "{main}");
+            assert_eq!(main.contains(sect), sections == 2);
+            assert!(!main.contains(foreign));
+        }
+    }
 }
 
 #[test]

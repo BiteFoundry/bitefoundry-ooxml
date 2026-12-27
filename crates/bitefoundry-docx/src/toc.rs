@@ -5,14 +5,15 @@
 
 use crate::edit::EditRoot;
 use crate::fields::{esc_attr, has_switch, scan_story, switch_arg, tokenize};
-use crate::fields::{FieldKind, ParaScan, RawField, StoryScan, Wml, SEPARATE};
+use crate::fields::{FieldKind, ParaScan, RawField, StoryScan, Tok, Wml, SEPARATE};
 use crate::fill::illegal_xml_char;
 use crate::page_setup::children;
-use crate::reader::related_part;
+use crate::reader::{next, related_part, xml_reader, Ns};
 use crate::sdt::{locked_content_ranges, point_in_locked_sdt};
 use crate::types::{DocxError, EditOptions};
 use crate::DocxDocument;
 use bitefoundry_opc::PackagePatch;
+use quick_xml::events::{BytesStart, Event};
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::Path;
@@ -168,8 +169,8 @@ pub(crate) fn bounds(scan: &StoryScan, field: &RawField) -> Option<Bounds> {
 
 /// Whether the entries of `field` hold anything a rewrite would lose: a content control, a
 /// drawing, a note or comment mark, or a field that is locked or not one generated there. Those
-/// are, under \h only, the PAGEREF \h and HYPERLINK \l to a heading's bookmark: one Word made
-/// (_Toc...) or one of `entries`.
+/// are, under \h only, PAGEREF bookmark \h and HYPERLINK \l bookmark, with no other switch than
+/// a final \* MERGEFORMAT, to a heading's bookmark: one Word made (_Toc...) or one of `entries`.
 pub(crate) fn holds_protected(
     xml: &str,
     scan: &StoryScan,
@@ -196,18 +197,20 @@ pub(crate) fn holds_protected(
         let mut known = entries.iter().filter_map(|e| e.bookmark.as_deref());
         name.starts_with("_Toc") || known.any(|b| b == name)
     };
-    let generated = |f: &RawField| match &f.kind {
-        FieldKind::PageRef {
-            bookmark,
-            hyperlink,
-        } => links && *hyperlink && heading(bookmark),
-        // an address before \l leads out of the document
-        FieldKind::Other(name) if name == "HYPERLINK" => {
-            let toks = tokenize(&f.instr);
-            let local = toks.get(1..2).is_some_and(|t| has_switch(t, "\\l"));
-            links && local && toks.get(2).is_some_and(|t| heading(&t.text))
-        }
-        _ => false,
+    let is = |tok: &Tok, word: &str| !tok.quoted && tok.text.eq_ignore_ascii_case(word);
+    let generated = |f: &RawField| {
+        let toks = tokenize(&f.instr);
+        let args = match toks.get(1..).unwrap_or_default() {
+            [args @ .., star, format] if is(star, "\\*") && is(format, "MERGEFORMAT") => args,
+            args => args,
+        };
+        // any other switch or argument asks for something the new entries do not show
+        let target = match (&f.kind, args) {
+            (FieldKind::PageRef { .. }, [name, h]) if is(h, "\\h") => name,
+            (FieldKind::Other(k), [l, name]) if k == "HYPERLINK" && is(l, "\\l") => name,
+            _ => return false,
+        };
+        links && heading(&target.text)
     };
     let mut nested = scan
         .fields
@@ -272,6 +275,45 @@ pub(crate) fn build_patch(
     Ok(patch)
 }
 
+/// The namespace declarations of the start tag `tag`, each as written after a space.
+fn declarations(tag: &str) -> String {
+    let inner = tag.trim_start_matches('<').trim_end_matches('>');
+    let name = inner.split([' ', '\t', '\r', '\n']).next();
+    let start = BytesStart::from_content(inner, name.map_or(0, str::len));
+    let mut out = String::new();
+    for a in start.attributes().flatten() {
+        let key = a.key.as_ref();
+        if key != "xmlns" && !key.starts_with("xmlns:") {
+            continue;
+        }
+        let quote = if a.value.contains('"') { '\'' } else { '"' };
+        out.push_str(&format!(" {key}={quote}{}{quote}", a.value));
+    }
+    out
+}
+
+/// Whether `range` of the part `xml` holds a section's properties, whatever their prefix.
+fn holds_section(xml: &str, part: &str, range: &Range<usize>) -> Result<bool, DocxError> {
+    // the reader skips a leading BOM without counting it
+    let bom = if xml.starts_with('\u{feff}') { 3 } else { 0 };
+    let mut reader = xml_reader(&xml[bom..]);
+    loop {
+        let at = reader.buffer_position() as usize + bom;
+        if at >= range.end {
+            return Ok(false);
+        }
+        match next(&mut reader, part)? {
+            (Ns::W, Event::Start(e) | Event::Empty(e))
+                if at >= range.start && e.local_name().as_ref() == "sectPr" =>
+            {
+                return Ok(true)
+            }
+            (_, Event::Eof) => return Ok(false),
+            _ => {}
+        }
+    }
+}
+
 /// The main part `xml` with `entries` as the result of its TOC `field` and a bookmark around each
 /// heading that needs one; missing TOC styles go into `patch`. `clear_dirty` takes the field's
 /// w:dirty mark off.
@@ -309,6 +351,9 @@ pub(crate) fn rewrite(
     // the tags written here pair with those of the opening paragraph
     let p = xml[open.span.start + 1..].split([' ', '\t', '\r', '\n', '>']);
     let p = p.into_iter().next().unwrap_or("w:p");
+    // what follows in a reopened paragraph may use the prefixes the opening one declares
+    let declared = declarations(&xml[open.span.start..open.open_end]);
+    let reopen = format!("</{p}><{p}{declared}>");
 
     let style_ids = toc_styles(doc, entries, patch)?;
     let section = &doc.sections[0];
@@ -338,7 +383,7 @@ pub(crate) fn rewrite(
     };
     for (i, entry) in entries.iter().enumerate() {
         if i > 0 {
-            result.push_str(&format!("</{p}><{p}>"));
+            result.push_str(&reopen);
             result.push_str(&ppr(entry.level));
         }
         result.push_str(&entry_xml(entry, toc.use_hyperlinks, &scan.wml));
@@ -347,15 +392,15 @@ pub(crate) fn rewrite(
         result.push_str(&format!("</{p}>"));
         result.push_str(&xml[close.span.start..close.head_end()]);
     } else if !entries.is_empty() {
-        result.push_str(&format!("</{p}><{p}>"));
+        result.push_str(&reopen);
     }
     let mut edits = vec![(from..end.span.start, result)];
     let dirty = field.dirty.clone().filter(|_| clear_dirty);
     edits.extend(dirty.map(|range| (range, String::new())));
     if let Some(first) = entries.first() {
-        let old = open.ppr.clone().map(|r| &xml[r]).unwrap_or_default();
-        if !old.contains(&style(first.level)) && !old.contains(&format!("<{w}sectPr")) {
-            let range = open.ppr.clone().unwrap_or(open.open_end..open.open_end);
+        let range = open.ppr.clone().unwrap_or(open.open_end..open.open_end);
+        let styled = xml[range.clone()].contains(&style(first.level));
+        if !styled && !holds_section(xml, &doc.main_part, &range)? {
             edits.push((range, ppr(first.level)));
         }
     }
