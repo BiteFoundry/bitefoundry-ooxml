@@ -2536,6 +2536,14 @@ mod tests {
                 "<row r=\"1\"><c r=\"A1\"><v>2</v></c><c r=\"B1\"><f>A1+LEN(C1)</f><v>5</v></c><c r=\"C1\" t=\"inlineStr\"><is><t>a\r\nb</t></is></c></row>",
                 7.0,
             ),
+            (
+                "<row r=\"1\"><c r=\"A1\"><v>2</v></c><c r=\"B1\"><f>A1+LEN(C1)</f><v>6</v></c><c r=\"C1\" t=\"inlineStr\"><is><t>\u{FEFF}a\rb</t></is></c></row>",
+                8.0,
+            ),
+            (
+                "<row r=\"1\"><c r=\"A1\"><v>2</v></c><c r=\"B1\"><f>A1+LEN(C1)</f><v>19</v></c><c r=\"C1\" t=\"inlineStr\"><is><t>\u{FEFF}\u{FEFF}Sales &amp; Costs\r\nQ1</t></is></c></row>",
+                22.0,
+            ),
         ];
         for (rows, want) in cases {
             let (bytes, _) = workbook(rows)
@@ -2549,5 +2557,12 @@ mod tests {
                 "{rows}"
             );
         }
+        let bom_label = "<row r=\"1\"><c r=\"C1\" t=\"inlineStr\"><is><t>\u{FEFF}Sales &amp; Costs\r\nQ1</t></is></c></row>";
+        let wb = workbook(bom_label);
+        let sheet = wb.read_sheet("Sheet1").unwrap();
+        assert_eq!(
+            sheet.cells[&(1, 3)].value,
+            CellValue::Text("\u{FEFF}Sales & Costs\nQ1".into())
+        );
     }
 }
