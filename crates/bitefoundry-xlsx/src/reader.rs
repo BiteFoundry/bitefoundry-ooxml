@@ -793,15 +793,22 @@ fn text(part: &str, body: &str) -> Result<String, XlsxError> {
     if !body.contains('<') && !body.contains('\r') {
         return Ok(unescape(body).map_err(|e| xml_err(part, e))?.into_owned());
     }
-    let mut rd = Reader::from_str(body);
+    // quick-xml strips a leading U+FEFF as a document BOM and shifts buffer_position() by 3 bytes.
+    // Inside element character data, U+FEFF is ordinary text and must be preserved verbatim.
+    let trimmed = body.trim_start_matches('\u{FEFF}');
+    let leading_bom_count = (body.len() - trimmed.len()) / '\u{FEFF}'.len_utf8();
+    let mut rd = Reader::from_str(trimmed);
     let mut out = String::with_capacity(body.len());
+    for _ in 0..leading_bom_count {
+        out.push('\u{FEFF}');
+    }
     loop {
         let start = rd.buffer_position() as usize;
         match rd.read_event().map_err(|e| xml_err(part, e))? {
             Event::Text(t) => out.push_str(&t.xml10_content()),
             Event::CData(t) => out.push_str(&t.xml10_content()),
             Event::GeneralRef(_) => {
-                let raw = &body[start..rd.buffer_position() as usize];
+                let raw = &trimmed[start..rd.buffer_position() as usize];
                 out.push_str(&unescape(raw).map_err(|e| xml_err(part, e))?);
             }
             Event::Eof => return Ok(out),
