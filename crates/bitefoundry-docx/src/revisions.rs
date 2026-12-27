@@ -207,6 +207,14 @@ fn recorded<'a>(change: &'a str, tag: &str, part: &str) -> Result<&'a str, DocxE
     Ok(old.map_or("", |c| &change[c.1]))
 }
 
+/// The `<w:rPr>` the `<w:rPrChange>` `change` recorded, with the namespaces `change` declares, or
+/// nothing when it holds no properties.
+pub(crate) fn recorded_rpr(change: &str, part: &str) -> Result<String, DocxError> {
+    let old = recorded(change, "rPr", part)?;
+    let old = old.repeat(usize::from(!children(old, part)?.is_empty()));
+    Ok(with_ns(&old, change))
+}
+
 /// The container `host` with the properties `change` recorded in place of its own. What the
 /// change does not record (row and paragraph-mark revisions, header and footer references) stays.
 fn restore(
@@ -476,9 +484,8 @@ impl Scan {
             match r.kind {
                 Kind::RunProps | Kind::ParaProps if accept => edits.push((r.full(), String::new())),
                 Kind::RunProps => {
-                    let old = recorded(change, "rPr", part)?;
-                    let old = old.repeat(usize::from(!children(old, part)?.is_empty()));
-                    edits.push((r.host.clone(), old));
+                    let old = recorded_rpr(change, part)?;
+                    edits.push((r.host.clone(), with_ns(&old, &xml[r.host.clone()])));
                 }
                 Kind::ParaProps => {
                     let (host, old) = (&xml[r.host.clone()], recorded(change, "pPr", part)?);
@@ -506,6 +513,15 @@ impl Scan {
                 }
                 _ => {
                     edits.push((r.open.clone(), String::new()));
+                    // what stays takes along the namespaces the wrapper declares
+                    for (_, kid) in children(change, part)? {
+                        let (at, kid) = (r.open.start + kid.start, &change[kid]);
+                        let declared = missing_ns(kid, change);
+                        if !declared.is_empty() {
+                            let at = at + name_end(kid);
+                            edits.push((at..at, declared));
+                        }
+                    }
                     if !r.close.is_empty() {
                         edits.push((r.close.clone(), String::new()));
                     }
@@ -524,7 +540,10 @@ impl Scan {
                 .into_iter()
                 .flatten()
                 .filter(kept);
-            edits.extend(markers.map(|span| (span.clone(), String::new())));
+            for span in markers {
+                edits.retain(|e| !(span.start < e.0.start && e.0.end <= span.end));
+                edits.push((span.clone(), String::new()));
+            }
             count += 1;
         }
         if count > 0 {
@@ -553,10 +572,15 @@ impl Scan {
             let left = &xml[from..a.close.start];
             let keeps = r.del && (left.contains(":r>") || left.contains(":r "));
             let b_open = &xml[b.open.clone()];
-            // what moves from the next paragraph takes along the namespaces its start tag declares
-            let moved = |span: Range<usize>| match keeps {
-                true => with_ns(&xml[span], b_open),
-                false => xml[span].to_string(),
+            // what moves from the next paragraph takes along the namespaces declared around it
+            let at = b.ppr.as_ref().map_or(0, |ppr| ppr.start);
+            let ppr = b.ppr.clone().map_or("", |ppr| &xml[ppr]);
+            let kids = children(ppr, part)?;
+            let moved = |span: Range<usize>| {
+                let around = kids.iter().map(|k| k.1.clone());
+                let around = around.filter(|k| at + k.start < span.start && span.end < at + k.end);
+                let around = around.map(|k| &ppr[k]).chain([ppr, b_open]);
+                around.fold(xml[span.clone()].to_string(), |out, tag| with_ns(&out, tag))
             };
             edits.push((r.full(), marks.map(|m| moved(m.full())).collect()));
             if let (None, Some(sect)) = (&a.sect, &b.sect) {

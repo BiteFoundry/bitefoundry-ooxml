@@ -409,10 +409,12 @@ fn not_found(id: &str) -> DocxError {
     DocxError::TargetNotFound(format!("comment {id}"))
 }
 
-/// An 8-digit `w14:paraId` neither part uses yet.
-fn fresh_para_id(c: &Part, x: &Part) -> Result<String, DocxError> {
+/// An 8-digit `w14:paraId` neither part uses, nor had before a raw edit of this batch.
+fn fresh_para_id(batch: &Batch<'_>, c: &Part, x: &Part) -> Result<String, DocxError> {
     let mut used = crate::para_id::used(&c.xml, &c.name)?;
     used.extend(crate::para_id::used(&x.xml, &x.name)?);
+    let gone = [&c.name, &x.name].map(|part| batch.para_ids.get(part));
+    used.extend(gone.into_iter().flatten().flatten());
     Ok(format!("{:08X}", crate::para_id::fresh(&used)))
 }
 
@@ -444,7 +446,7 @@ fn set_ex(
 
 /// The `w14:paraId` of comment `id` and its `<w15:commentEx>`, both created for a comment that
 /// was written without them.
-fn para_id(c: &mut Part, x: &mut Part, id: &str) -> Result<String, DocxError> {
+fn para_id(batch: &Batch<'_>, c: &mut Part, x: &mut Part, id: &str) -> Result<String, DocxError> {
     let all = threads(&c.xml, &c.name)?;
     let found = all
         .iter()
@@ -455,7 +457,7 @@ fn para_id(c: &mut Part, x: &mut Part, id: &str) -> Result<String, DocxError> {
     let pid = match last.get("paraId") {
         Some(pid) => pid.to_string(),
         None => {
-            let pid = fresh_para_id(c, x)?;
+            let pid = fresh_para_id(batch, c, x)?;
             let at = last.open.start + name_end(&c.xml[last.open.clone()]);
             c.xml.insert_str(at, &format!(r#" w14:paraId="{pid}""#));
             bind_w14(c, &pid)?;
@@ -599,7 +601,7 @@ fn new_comment(
     ids.extend(elements(doc, batch.main, &MARKS)?);
     let ids = ids.iter().filter_map(|e| e.get("id")?.parse::<u64>().ok());
     let id = ids.max().map_or(0, |max| max + 1);
-    let pid = fresh_para_id(c, x)?;
+    let pid = fresh_para_id(batch, c, x)?;
     let body = body_xml(text, Some(&pid));
     let words = batch.author.split_whitespace();
     let initials: String = words
@@ -1010,7 +1012,7 @@ pub(crate) fn apply_reply_comment(
     text: &str,
 ) -> Result<String, DocxError> {
     let (mut c, mut x) = (open(batch, &COMMENTS)?, open(batch, &EXTENDED)?);
-    let parent_pid = para_id(&mut c, &mut x, parent_id)?;
+    let parent_pid = para_id(batch, &mut c, &mut x, parent_id)?;
     let (id, pid) = new_comment(batch, (&mut c, &mut x), xml, text, Some(&parent_pid))?;
     save(batch, &COMMENTS, c)?;
     save(batch, &EXTENDED, x)?;
@@ -1047,7 +1049,7 @@ pub(crate) fn apply_resolve_comment(
 ) -> Result<String, DocxError> {
     let (mut c, mut x) = (open(batch, &COMMENTS)?, open(batch, &EXTENDED)?);
     let before = c.xml.clone();
-    let pid = para_id(&mut c, &mut x, id)?;
+    let pid = para_id(batch, &mut c, &mut x, id)?;
     set_ex(&mut x, &pid, None, Some(resolved))?;
     if c.xml != before {
         save(batch, &COMMENTS, c)?;

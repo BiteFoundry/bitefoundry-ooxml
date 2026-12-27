@@ -40,7 +40,8 @@ pub(crate) fn used(xml: &str, part: &str) -> Result<BTreeSet<u32>, DocxError> {
             Event::Start(e) | Event::Empty(e) => {
                 let named = e.attributes().flatten();
                 let named = named.filter(|a| a.key.local_name().as_ref() == "paraId");
-                ids.extend(named.filter_map(|a| parse(&a.value)));
+                let values = named.map(|a| a.normalized_value(XmlVersion::Implicit1_0));
+                ids.extend(values.filter_map(|id| parse(&id.ok()?)));
             }
             Event::Eof => return Ok(ids),
             _ => {}

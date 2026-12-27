@@ -314,6 +314,11 @@ impl Batch<'_> {
                         let prev = match record {
                             "" if quiet || live == rpr => None,
                             "" => Some(PrevRpr::Fresh(live.clone())),
+                            // one run holds one record: ours, from the look recorded first
+                            record if emit.batch.track_all && live != rpr => {
+                                let old = crate::revisions::recorded_rpr(record, "")?;
+                                Some(PrevRpr::Fresh(old))
+                            }
                             record => Some(PrevRpr::Record(record.to_string())),
                         };
                         (Mode::Text, rpr, prev)
