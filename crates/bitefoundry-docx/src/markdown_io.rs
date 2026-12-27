@@ -41,6 +41,14 @@ pub struct CleanMarkdownOptions {
     pub headers_footers: bool,
 }
 
+/// How [`DocxDocument::from_markdown_doc_bytes_with_options`] builds the document.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MarkdownBuildOptions {
+    /// Leaves out the empty paragraph written after a table that ends the body. An empty body,
+    /// tables that follow each other and footnotes keep theirs.
+    pub omit_trailing_empty_para_after_table: bool,
+}
+
 /// A Markdown document as a tree, the input of [`DocxDocument::from_markdown_doc`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -888,6 +896,7 @@ struct Build<'a> {
     /// a footnote's own number, waiting for the first paragraph of the footnote
     mark: Option<String>,
     after_table: bool,
+    opts: MarkdownBuildOptions,
 }
 
 /// One run; no run at all for empty `content`.
@@ -972,8 +981,10 @@ impl Build<'_> {
     }
 
     /// The block-level XML of one story (the body or one footnote), which always ends with a
-    /// paragraph. `mark` goes into its first paragraph.
+    /// paragraph unless `opts` lets the body end with a table. `mark` goes into its first
+    /// paragraph.
     fn story(&mut self, blocks: &[MdBlock], mark: Option<String>) -> Result<String, DocxError> {
+        let may_end_with_table = mark.is_none() && self.opts.omit_trailing_empty_para_after_table;
         (self.mark, self.after_table) = (mark, false);
         self.blocks(blocks, Ctx::default())?;
         if let Some(mark) = self.mark.take() {
@@ -982,7 +993,7 @@ impl Build<'_> {
             let first = format!("<w:p><w:pPr>{ppr}</w:pPr>{mark}</w:p>");
             self.xml.insert_str(0, &first);
         }
-        if self.xml.is_empty() || self.after_table {
+        if self.xml.is_empty() || (self.after_table && !may_end_with_table) {
             self.xml.push_str("<w:p/>");
         }
         Ok(std::mem::take(&mut self.xml))
@@ -1300,7 +1311,7 @@ fn rels_xml(parts: &[(usize, &str)], rels: &[(&str, String)]) -> String {
     out + "</Relationships>"
 }
 
-fn build(md: &MarkdownDoc) -> Result<OpcPackage, DocxError> {
+fn build(md: &MarkdownDoc, opts: MarkdownBuildOptions) -> Result<OpcPackage, DocxError> {
     let mut b = Build {
         md,
         xml: String::new(),
@@ -1313,6 +1324,7 @@ fn build(md: &MarkdownDoc) -> Result<OpcPackage, DocxError> {
         in_note: false,
         mark: None,
         after_table: false,
+        opts,
     };
     let body = b.story(&md.blocks, None)?;
     let body_boxes = b.checkboxes;
@@ -1418,14 +1430,18 @@ fn build(md: &MarkdownDoc) -> Result<OpcPackage, DocxError> {
     Ok(OpcPackage::create(&entries)?)
 }
 
-pub(crate) fn from_markdown_doc_bytes(md: &MarkdownDoc) -> Result<Vec<u8>, DocxError> {
-    Ok(build(md)?.source_bytes().to_vec())
+pub(crate) fn from_markdown_doc_bytes(
+    md: &MarkdownDoc,
+    opts: MarkdownBuildOptions,
+) -> Result<Vec<u8>, DocxError> {
+    Ok(build(md, opts)?.source_bytes().to_vec())
 }
 
 pub(crate) fn from_markdown_doc(md: &MarkdownDoc) -> Result<DocxDocument, DocxError> {
-    load_document(build(md)?, None)
+    load_document(build(md, MarkdownBuildOptions::default())?, None)
 }
 
 pub(crate) fn from_markdown_doc_save(md: &MarkdownDoc, dst: &Path) -> Result<(), DocxError> {
-    Ok(build(md)?.save_patched(dst, &PackagePatch::default())?)
+    let package = build(md, MarkdownBuildOptions::default())?;
+    Ok(package.save_patched(dst, &PackagePatch::default())?)
 }

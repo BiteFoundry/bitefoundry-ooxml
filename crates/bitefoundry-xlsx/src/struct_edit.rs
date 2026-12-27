@@ -208,6 +208,10 @@ pub(crate) struct WorkingParts<'a> {
     pub(crate) dirty: BTreeSet<String>,
     /// Whether shared string items, not just their counts, changed since the last reload.
     pub(crate) sst_items_changed: bool,
+    /// Set for the `_traced` methods only.
+    pub(crate) trace: Option<EditTrace>,
+    /// 1-based index of the edit being applied, for `trace`.
+    pub(crate) edit: usize,
 }
 
 impl<'a> WorkingParts<'a> {
@@ -219,6 +223,22 @@ impl<'a> WorkingParts<'a> {
             parts: BTreeMap::new(),
             dirty: BTreeSet::new(),
             sst_items_changed: false,
+            trace: None,
+            edit: 0,
+        }
+    }
+    pub(crate) fn record(&mut self, event: impl FnOnce(usize) -> TraceEvent) {
+        if let Some(trace) = &mut self.trace {
+            trace.events.push(event(self.edit))
+        }
+    }
+    pub(crate) fn record_removed_validations(&mut self, sheet_id: u32, rules: Vec<usize>) {
+        if !rules.is_empty() {
+            self.record(|index| TraceEvent::ValidationsRemoved {
+                index,
+                sheet_id,
+                rules,
+            })
         }
     }
     pub(crate) fn has(&self, path: &str) -> bool {
@@ -1059,7 +1079,19 @@ fn shift_parts(w: &mut WorkingParts, tabs: &[Tab], k: &TransformKind) -> Result 
             });
         }
         let mut refs = BTreeSet::new();
-        y = rewrite_tracking(&y, &sheet, &all, k, &BTreeMap::new(), &mut refs)?;
+        let mut removed = vec![];
+        y = rewrite_tracking(
+            &y,
+            &sheet,
+            &all,
+            k,
+            &BTreeMap::new(),
+            &mut refs,
+            &mut removed,
+        )?;
+        if let Some(t) = tabs.iter().find(|t| t.path == path) {
+            w.record_removed_validations(t.id, removed);
+        }
         if !refs.is_empty() {
             w.shifted_refs.entry(path.clone()).or_default().extend(refs);
         }
@@ -1128,9 +1160,10 @@ fn rewrite(
     k: &TransformKind,
     tables: &BTreeMap<String, String>,
 ) -> Result<String> {
-    rewrite_tracking(x, sheet, all, k, tables, &mut BTreeSet::new())
+    rewrite_tracking(x, sheet, all, k, tables, &mut BTreeSet::new(), &mut vec![])
 }
 
+/// `removed` receives the 1-based position of each `dataValidation` left without a range.
 fn rewrite_tracking(
     x: &str,
     sheet: &str,
@@ -1138,6 +1171,7 @@ fn rewrite_tracking(
     k: &TransformKind,
     tables: &BTreeMap<String, String>,
     shifted: &mut BTreeSet<String>,
+    removed: &mut Vec<usize>,
 ) -> Result<String> {
     let ns = namespaced_elements(x)?;
     let axis = match k {
@@ -1169,6 +1203,7 @@ fn rewrite_tracking(
     let mut anchor = "";
     let mut from = true;
     let mut movement = 0i64;
+    let mut validations = 0;
     let chart = if ns.first().is_some_and(|n| n.name == "chartSpace") {
         charts::Node::root(x, &ns)?
             .child("chart")
@@ -1227,6 +1262,8 @@ fn rewrite_tracking(
         if name == "c" {
             cell = attr(open, "r").and_then(CellCoord::from_a1)
         }
+        let validation = name == "dataValidation" && sheet_node;
+        validations += usize::from(validation);
         let origin = number(open, "localSheetId")
             .and_then(|i| all.get(i as usize))
             .map_or(sheet, String::as_str);
@@ -1534,6 +1571,9 @@ fn rewrite_tracking(
             }
         }
         if drop {
+            if validation {
+                removed.push(validations)
+            }
             changes.push((n.start..n.end, String::new()));
             skip = n.end
         } else if tag != open {

@@ -1629,13 +1629,15 @@ fn edit_refs(
     Ok(splice(x, changes))
 }
 
+/// Returns the range sorted, without header and totals rows, and the new row of each old row
+/// that moved.
 pub(crate) fn apply_sort_edit(
     w: &mut WorkingParts,
     wb: &XlsxWorkbook,
     e: &SortEdit,
     reasons: &mut HiddenRowReasons,
     opts: EditOptions,
-) -> Result {
+) -> Result<(CellRange, BTreeMap<u32, u32>)> {
     let mut r = e.range;
     check_range(r)?;
     if e.keys.is_empty()
@@ -1734,7 +1736,10 @@ pub(crate) fn apply_sort_edit(
     for (path, x) in linked {
         w.put(&path, x)
     }
-    Ok(())
+    let TransformKind::SortRows { row_map, .. } = kind else {
+        unreachable!()
+    };
+    Ok((r, row_map))
 }
 
 #[cfg(test)]

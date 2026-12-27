@@ -72,6 +72,9 @@ pub struct AppliedBatch {
     pub replay: BatchReplay,
 }
 
+/// The patch, the batch without its part delta, and the diff that was applied.
+type Executed<'d> = (PackagePatch, AppliedBatch, Cow<'d, CalcDiff>);
+
 struct CellBatch {
     outcome: EditOutcome,
     inverse_edits: Vec<XlsxEdit>,
@@ -440,11 +443,11 @@ fn clear_links(
     };
     if d.has_cf || all && d.has_dv {
         let x = w.xml(path)?;
-        let cf = styles::subtract_range_from_conditional_formatting(&x, r, false)?;
-        let y = if all && d.has_dv {
+        let (cf, _) = styles::subtract_range_from_conditional_formatting(&x, r, false)?;
+        let (y, removed) = if all && d.has_dv {
             styles::subtract_range_from_conditional_formatting(&x, r, true)?
         } else {
-            cf.clone()
+            (cf.clone(), vec![])
         };
         if cf != x {
             check(p.format_cells)?;
@@ -455,6 +458,7 @@ fn clear_links(
         if y != x {
             w.put(path, y);
         }
+        w.record_removed_validations(sheet_id, removed);
     }
     if all && d.has_hyperlinks {
         let x = w.xml(path)?;
@@ -587,7 +591,7 @@ impl Targets {
         w: &WorkingParts,
         wb: &XlsxWorkbook,
         live: &XlsxWorkbook,
-    ) -> Result<Vec<ValidationNotice>, XlsxError> {
+    ) -> Result<Vec<ValidationNotice>, Keyed> {
         let rules = |id| {
             live.sheet(id)
                 .map_or(true, |s| live.parsed[&s.part_path].has_dv)
@@ -610,7 +614,7 @@ impl Targets {
         wb: &XlsxWorkbook,
         live: &XlsxWorkbook,
         out: &mut EditOutcome,
-    ) -> Result<bool, XlsxError> {
+    ) -> Result<bool, Keyed> {
         out.validation_alerts = self.validate(w, wb, live)?;
         self.touched.extend(
             out.edited
@@ -621,11 +625,28 @@ impl Targets {
         );
         self.affected
             .extend(self.touched.iter().map(|(s, _)| s.clone()));
-        charts::sync_affected_chart_caches(w, wb, &self.affected, &self.touched)
+        let changed = charts::sync_affected_chart_caches(w, wb, &self.affected, &self.touched)?;
+        Ok(changed)
     }
 }
 
 impl XlsxWorkbook {
+    /// Runs `f` on a new overlay that records into `trace`, which is replaced on failure too.
+    pub(crate) fn traced<T>(
+        &self,
+        trace: &mut EditTrace,
+        f: impl FnOnce(&mut WorkingParts) -> Result<T, Keyed>,
+    ) -> Result<T, XlsxError> {
+        let mut w = WorkingParts::new(&self.package);
+        w.trace = Some(EditTrace::default());
+        let result = f(&mut w);
+        *trace = w.trace.unwrap_or_default();
+        result.map_err(|e| {
+            trace.failure = e.key.map(|key| *key);
+            *e.error
+        })
+    }
+
     #[cfg(feature = "calc")]
     pub(crate) fn validate_calculated(
         &self,
@@ -634,7 +655,7 @@ impl XlsxWorkbook {
         edits: &[XlsxEdit],
         diff: &CalcDiff,
         opts: EditOptions,
-    ) -> Result<(), XlsxError> {
+    ) -> Result<(), Keyed> {
         let plan_staged = staged.is_some();
         let (targets, plan) = if let Some(targets) = staged {
             (targets, Plan::new())
@@ -646,8 +667,10 @@ impl XlsxWorkbook {
         };
         self.write_plan(w, plan, diff, opts, false, false, Some(&spill_ranges(diff)))?;
         if !plan_staged {
-            for e in edits {
-                clear_links(w, self, e, opts.force_unprotect)?;
+            for (i, e) in edits.iter().enumerate() {
+                w.edit = i + 1;
+                clear_links(w, self, e, opts.force_unprotect)
+                    .map_err(|err| self.cell_edit_error(true, i, e, err))?;
             }
         }
         targets.validate(w, self, self).map(drop)
@@ -664,8 +687,23 @@ impl XlsxWorkbook {
         clear_defer: bool,
         opts: EditOptions,
         inverse: bool,
-    ) -> Result<(PackagePatch, AppliedBatch, Cow<'d, CalcDiff>), XlsxError> {
+    ) -> Result<Executed<'d>, XlsxError> {
         let mut w = WorkingParts::new(&self.package);
+        Ok(self.execute_in(&mut w, edits, supplied, defer, clear_defer, opts, inverse)?)
+    }
+
+    /// [`Self::execute`] on a new overlay `w`, which may trace.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_in<'d>(
+        &self,
+        w: &mut WorkingParts,
+        edits: &[XlsxEdit],
+        supplied: Option<&'d CalcDiff>,
+        defer: bool,
+        clear_defer: bool,
+        opts: EditOptions,
+        inverse: bool,
+    ) -> Result<Executed<'d>, Keyed> {
         if !edits.is_empty() || (clear_defer && self.full_calc_on_load) {
             self.check_signature(opts)?;
         }
@@ -673,8 +711,9 @@ impl XlsxWorkbook {
             .iter()
             .any(|e| !matches!(e, XlsxEdit::Set { .. } | XlsxEdit::Clear { .. }));
         if !sequential {
-            for e in edits {
-                clear_links(&mut w, self, e, opts.force_unprotect)?;
+            for (i, e) in edits.iter().enumerate() {
+                clear_links(w, self, e, opts.force_unprotect)
+                    .map_err(|err| self.cell_edit_error(inverse, i, e, err))?;
                 if !w.parts.is_empty() {
                     break;
                 }
@@ -682,6 +721,10 @@ impl XlsxWorkbook {
             sequential = !w.parts.is_empty();
             w.parts.clear();
             w.dirty.clear();
+            // Staging applies and records these clears again.
+            if let Some(trace) = &mut w.trace {
+                trace.events.clear();
+            }
         }
         #[cfg(not(feature = "calc"))]
         let supplied = supplied.filter(|d| !inverse || **d != CalcDiff::default());
@@ -689,8 +732,7 @@ impl XlsxWorkbook {
         let mut axis_cleared = false;
         let mut staged_live = None;
         let (mut batch, diff) = if sequential {
-            let (live, staged, changes) =
-                self.stage(&mut w, edits, opts, inverse || edits.len() > 1)?;
+            let (live, staged, changes) = self.stage(w, edits, opts, inverse || edits.len() > 1)?;
             targets = changes;
             let live = &*staged_live.insert(live);
             let policy = batch_calc_policy(edits, live);
@@ -698,14 +740,14 @@ impl XlsxWorkbook {
             {
                 Some(d) => (
                     Cow::Borrowed(d),
-                    self.verified_spills(live, &w, edits, d, opts, true)?,
+                    self.verified_spills(live, w, edits, d, opts, true)?,
                 ),
                 None => {
                     #[cfg(feature = "calc")]
                     let d = if defer {
                         self.deferred(live, edits, policy, None)
                     } else {
-                        crate::calc::evaluate_working(self, live, &w, edits, policy, false)?.0
+                        crate::calc::evaluate_working(self, live, w, edits, policy, false)?.0
                     };
                     #[cfg(not(feature = "calc"))]
                     let d = self.deferred(live, edits, policy, None);
@@ -714,7 +756,7 @@ impl XlsxWorkbook {
                 }
             };
             let mut batch = live.write_plan(
-                &mut w,
+                w,
                 Plan::new(),
                 &diff,
                 opts,
@@ -734,25 +776,18 @@ impl XlsxWorkbook {
             let (diff, trusted) = match supplied {
                 Some(d) => (
                     Cow::Borrowed(d),
-                    self.verified_spills(self, &w, edits, d, opts, false)?,
+                    self.verified_spills(self, w, edits, d, opts, false)?,
                 ),
                 None => {
-                    let d = self.calculate(edits, &plan, defer)?;
+                    let d = self.calculate(edits, &plan, defer, w.trace.is_some())?;
                     let trusted = Some(spill_ranges(&d));
                     (Cow::Owned(d), trusted)
                 }
             };
-            let batch = self.write_plan(
-                &mut w,
-                plan,
-                &diff,
-                opts,
-                inverse,
-                false,
-                trusted.as_deref(),
-            )?;
+            let batch =
+                self.write_plan(w, plan, &diff, opts, inverse, false, trusted.as_deref())?;
             // Row and column styles have no cell-edit inverse, so replay restores the parts.
-            axis_cleared = self.clear_axes(&mut w, edits)?;
+            axis_cleared = self.clear_axes(w, edits)?;
             (batch, diff)
         };
         if clear_defer {
@@ -782,7 +817,7 @@ impl XlsxWorkbook {
             })
         });
         let live = staged_live.as_ref().unwrap_or(self);
-        let charts_changed = targets.finish(&mut w, self, live, &mut batch.outcome)?;
+        let charts_changed = targets.finish(w, self, live, &mut batch.outcome)?;
         let mut patch = self.part_patch(&w.parts)?;
         if opts.strip_signatures && self.info.digitally_signed {
             patch.strip_signatures();
@@ -813,7 +848,7 @@ impl XlsxWorkbook {
         diff: &CalcDiff,
         opts: EditOptions,
         sequential: bool,
-    ) -> Result<Option<Vec<Spill>>, XlsxError> {
+    ) -> Result<Option<Vec<Spill>>, Keyed> {
         if opts.force_unprotect || !live.claims_spill(diff) {
             return Ok(None);
         }
@@ -825,7 +860,7 @@ impl XlsxWorkbook {
             let policy = batch_calc_policy(edits, live);
             crate::calc::evaluate_working(self, live, w, edits, policy, false)?.0
         } else {
-            crate::calc::evaluate_batch(self, edits)?
+            crate::calc::evaluate_cells(self, edits, w.trace.is_some())?
         };
         #[cfg(not(feature = "calc"))]
         let engine = {
@@ -898,6 +933,7 @@ impl XlsxWorkbook {
             let mut failed = i;
             let step = (|| {
                 w.dirty.clear();
+                w.edit = i + 1;
                 if run > 1 {
                     let batch = &edits[i..i + run];
                     let plan = live.plan(batch, opts, indexed).map_err(|mut err| {
@@ -916,6 +952,7 @@ impl XlsxWorkbook {
                     live.clear_axes(w, batch)?;
                     for (k, e) in batch.iter().enumerate() {
                         failed = i + k;
+                        w.edit = failed + 1;
                         clear_links(w, live, e, opts.force_unprotect)?;
                     }
                     let mut next = reader::reload_working(live, w, &w.dirty, w.sst_items_changed)?;
@@ -1000,7 +1037,16 @@ impl XlsxWorkbook {
                         };
                         match e {
                             Filter(f) => sort_filter::apply_filter_edit(w, live, f, r, opts)?,
-                            Sort(s) => sort_filter::apply_sort_edit(w, live, s, r, opts)?,
+                            Sort(s) => {
+                                let (range, row_map) =
+                                    sort_filter::apply_sort_edit(w, live, s, r, opts)?;
+                                w.record(|index| TraceEvent::Sorted {
+                                    index,
+                                    sheet_id: id,
+                                    range,
+                                    row_map,
+                                });
+                            }
                             _ => unreachable!(),
                         }
                     }
@@ -1497,12 +1543,43 @@ impl XlsxWorkbook {
         }
     }
 
+    /// [`Self::edit_error`] at the range of a `Set` or `Clear`.
+    pub(crate) fn cell_edit_error(
+        &self,
+        indexed: bool,
+        i: usize,
+        edit: &XlsxEdit,
+        err: XlsxError,
+    ) -> XlsxError {
+        match target(edit) {
+            Ok((id, r)) => self.edit_error(indexed, i, id, r, err),
+            Err(_) => err,
+        }
+    }
+
     fn merge_diff(
         &self,
         plan: &mut Plan,
         diff: &CalcDiff,
         opts: EditOptions,
         trusted: Option<&[Spill]>,
+    ) -> Result<(), Keyed> {
+        let mut at = None;
+        self.merge_updates(plan, diff, opts, trusted, &mut at)
+            .map_err(|error| match at {
+                Some((sheet_id, coord)) => Keyed::new(error, FailureKey::Cell { sheet_id, coord }),
+                None => error.into(),
+            })
+    }
+
+    /// `at` is the formula cell of the update being merged.
+    fn merge_updates(
+        &self,
+        plan: &mut Plan,
+        diff: &CalcDiff,
+        opts: EditOptions,
+        trusted: Option<&[Spill]>,
+        at: &mut Option<(u32, CellCoord)>,
     ) -> Result<(), XlsxError> {
         let trusted = trusted.unwrap_or_default();
         // The stored arrays of each protected sheet the diff writes.
@@ -1543,6 +1620,7 @@ impl XlsxWorkbook {
             Ok(())
         };
         for &(id, c) in &diff.cleared_spills {
+            *at = Some((id, c));
             check(id, c, false, None)?;
             let w = plan.entry(id).or_default().entry(c).or_default();
             if !w.replace {
@@ -1551,6 +1629,7 @@ impl XlsxWorkbook {
             }
         }
         for u in &diff.updates {
+            *at = Some((u.sheet_id, u.owner_anchor.unwrap_or(u.coord)));
             let owner = u.owner_anchor.filter(|a| *a != u.coord);
             check(
                 u.sheet_id,
@@ -1609,6 +1688,7 @@ impl XlsxWorkbook {
             }
             w.value = Some(u.value.clone().unwrap_or(CellValue::Empty));
         }
+        *at = None;
         for (&id, writes) in plan.iter_mut() {
             let cells = &self.parsed[&self.sheet(id)?.part_path].cells;
             // The reader has already validated each master and translated its followers.
@@ -1638,16 +1718,16 @@ impl XlsxWorkbook {
         edits: &[XlsxEdit],
         plan: &Plan,
         defer: bool,
-    ) -> Result<CalcDiff, XlsxError> {
+        indexed: bool,
+    ) -> Result<CalcDiff, Keyed> {
         if !edits.iter().any(changes_contents) {
             return Ok(CalcDiff::default());
         }
         #[cfg(feature = "calc")]
         if !defer {
-            return crate::calc::evaluate_batch(self, edits);
+            return crate::calc::evaluate_cells(self, edits, indexed);
         }
-        #[cfg(not(feature = "calc"))]
-        let _ = defer;
+        let _ = (defer, indexed);
         let mut diff = self.deferred(self, edits, batch_calc_policy(edits, self), Some(plan));
         keep_replaced(&mut diff, plan);
         Ok(diff)
@@ -1901,6 +1981,36 @@ impl XlsxWorkbook {
         Ok((self.commit(patch, batch)?, diff))
     }
 
+    /// [`Self::apply_in_memory`] for a caller that maps errors back to its edits: `trace` is
+    /// replaced, also on failure. A custom validation formula giving an error value is
+    /// `UncomputableFormula` with its rule as the key, not `ValidationFailed` for the input.
+    pub fn apply_in_memory_traced(
+        &mut self,
+        edits: &[XlsxEdit],
+        diff: &CalcDiff,
+        opts: EditOptions,
+        trace: &mut EditTrace,
+    ) -> Result<AppliedBatch, XlsxError> {
+        let (patch, batch, _) = self.traced(trace, |w| {
+            self.execute_in(w, edits, Some(diff), false, false, opts, true)
+        })?;
+        self.commit(patch, batch)
+    }
+
+    /// [`Self::apply_in_memory_deferred`] with the trace of [`Self::apply_in_memory_traced`].
+    pub fn apply_in_memory_deferred_traced(
+        &mut self,
+        edits: &[XlsxEdit],
+        opts: EditOptions,
+        trace: &mut EditTrace,
+    ) -> Result<(AppliedBatch, CalcDiff), XlsxError> {
+        let (patch, batch, diff) = self.traced(trace, |w| {
+            self.execute_in(w, edits, None, true, false, opts, true)
+        })?;
+        let diff = diff.into_owned();
+        Ok((self.commit(patch, batch)?, diff))
+    }
+
     /// Commits an explicit full recalculation such as F9 and clears `fullCalcOnLoad`.
     pub fn apply_in_memory_recalc(
         &mut self,
@@ -2099,7 +2209,7 @@ impl XlsxWorkbook {
         inverse: bool,
         structural: bool,
         trusted: Option<&[Spill]>,
-    ) -> Result<AppliedBatch, XlsxError> {
+    ) -> Result<AppliedBatch, Keyed> {
         if plan.is_empty() && (!diff.updates.is_empty() || !diff.cleared_spills.is_empty()) {
             self.check_signature(opts)?;
         }

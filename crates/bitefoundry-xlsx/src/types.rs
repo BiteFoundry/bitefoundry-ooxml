@@ -1239,6 +1239,79 @@ impl From<OpcError> for XlsxError {
     }
 }
 
+/// What the `_traced` edit methods report beside their result, so that a caller can tell which
+/// of its edits wrote the formula or rule an error comes from. It is filled on failure too.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EditTrace {
+    /// Rows and rules that moved, in edit order.
+    pub events: Vec<TraceEvent>,
+    /// The source of the returned error, when it is one formula cell or validation rule.
+    /// `BatchError`, `ValidationFailed` and `MergeDataLoss` carry their edit index instead.
+    pub failure: Option<FailureKey>,
+}
+
+/// A change to the positions of formulas or rules. `index` is the 1-based index of the edit in
+/// its batch, as in [`XlsxError::BatchError`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraceEvent {
+    /// `range` is the range actually sorted, without header and totals rows, and `row_map` gives
+    /// the new row of each old row that moved.
+    Sorted {
+        index: usize,
+        sheet_id: u32,
+        range: CellRange,
+        row_map: std::collections::BTreeMap<u32, u32>,
+    },
+    /// Validation rules that lost their whole range to a clear or a row or column deletion:
+    /// ascending `N` of each `dv:N` as numbered just before the edit. Later rules move up.
+    ValidationsRemoved {
+        index: usize,
+        sheet_id: u32,
+        rules: Vec<usize>,
+    },
+}
+
+/// What an [`XlsxError`] comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FailureKey {
+    /// The cell holding the formula: for a spilled value, the anchor and not the cell shown in
+    /// the error.
+    Cell { sheet_id: u32, coord: CellCoord },
+    /// A [`DataValidationRule::id`], `dv:N` or `dvx:N`, as numbered when the error occurred.
+    Validation { sheet_id: u32, id: String },
+}
+
+/// An error on its way to [`EditTrace::failure`]. Untraced callers drop the key with `?`.
+#[derive(Debug)]
+pub(crate) struct Keyed {
+    pub(crate) error: Box<XlsxError>,
+    pub(crate) key: Option<Box<FailureKey>>,
+}
+
+impl Keyed {
+    pub(crate) fn new(error: XlsxError, key: FailureKey) -> Self {
+        Self {
+            error: Box::new(error),
+            key: Some(Box::new(key)),
+        }
+    }
+}
+
+impl From<XlsxError> for Keyed {
+    fn from(error: XlsxError) -> Self {
+        Self {
+            error: Box::new(error),
+            key: None,
+        }
+    }
+}
+
+impl From<Keyed> for XlsxError {
+    fn from(e: Keyed) -> Self {
+        *e.error
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

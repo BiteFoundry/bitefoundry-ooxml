@@ -1328,18 +1328,20 @@ fn subtract(rect: CellRange, cut: CellRange, out: &mut Vec<String>) -> bool {
     true
 }
 
+/// The sheet without `range` in its conditional formats and, with `all`, its validations, plus
+/// the 1-based position of each `dataValidation` removed because no range was left.
 pub(crate) fn subtract_range_from_conditional_formatting(
     sheet_xml: &str,
     range: CellRange,
     all: bool,
-) -> Result<String, XlsxError> {
+) -> Result<(String, Vec<usize>), XlsxError> {
     let mut changes = Vec::new();
     let mut open_end = 0;
     let mut validations = None;
     let mut formulas = Vec::new();
     let mut formula_start = 0;
     let mut count = 0;
-    let mut removed = false;
+    let mut removed = Vec::new();
     walk("worksheet", sheet_xml, |path, event| {
         let validation = all && path == "/worksheet/dataValidations/dataValidation";
         if path == "/worksheet/conditionalFormatting/cfRule/formula" {
@@ -1380,8 +1382,7 @@ pub(crate) fn subtract_range_from_conditional_formatting(
         if changed {
             if cells.is_empty() {
                 if validation {
-                    count -= 1;
-                    removed = true;
+                    removed.push(count);
                 }
                 changes.push((event.span, String::new()));
             } else {
@@ -1412,11 +1413,12 @@ pub(crate) fn subtract_range_from_conditional_formatting(
         }
         Ok(())
     })?;
-    if let Some(span) = validations.filter(|_| removed) {
-        let tag = attribute(&sheet_xml[span.clone()], "count", Some(&count.to_string()));
+    if let Some(span) = validations.filter(|_| !removed.is_empty()) {
+        let left = (count - removed.len()).to_string();
+        let tag = attribute(&sheet_xml[span.clone()], "count", Some(&left));
         changes.push((span, tag));
     }
-    Ok(xml::splice(sheet_xml, changes))
+    Ok((xml::splice(sheet_xml, changes), removed))
 }
 
 /// SpreadsheetML widths include five pixels of padding and use 1/256 character units.
@@ -1729,7 +1731,7 @@ mod tests {
         let source = format!(
             r#"<worksheet xmlns="{MAIN}"><conditionalFormatting sqref="A1:E5 F7 $G$8"><cfRule priority="1"/></conditionalFormatting><conditionalFormatting sqref="B2 C3:D4"><cfRule priority="2"/></conditionalFormatting><conditionalFormatting sqref='Z1'/><extLst><conditionalFormatting sqref="C3"/></extLst></worksheet>"#
         );
-        let out =
+        let (out, _) =
             subtract_range_from_conditional_formatting(&source, range("B2:D4"), false).unwrap();
         assert!(out.contains(r#"sqref="A1:E1 A2:A4 E2:E4 A5:E5 F7 $G$8"><cfRule priority="1"/>"#));
         assert!(!out.contains("priority=\"2\""));
@@ -1737,7 +1739,7 @@ mod tests {
         assert!(out.contains(r#"<extLst><conditionalFormatting sqref="C3"/></extLst>"#));
         assert_eq!(
             subtract_range_from_conditional_formatting(&out, range("B2:D4"), false).unwrap(),
-            out
+            (out, vec![])
         );
     }
 

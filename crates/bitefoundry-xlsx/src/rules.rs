@@ -1099,17 +1099,18 @@ fn predicates(
     id: u32,
     overrides: &[Override],
     fs: &[(CellRange, String)],
+    rejected: &mut Option<usize>,
 ) -> Result<BTreeMap<(usize, CellCoord), bool>> {
     if fs.is_empty() {
         return Ok(BTreeMap::new());
     }
     #[cfg(feature = "calc")]
     {
-        crate::calc::eval_boolean_formulas_working(wb, w, id, overrides, fs)
+        crate::calc::eval_boolean_formulas_working(wb, w, id, overrides, fs, rejected)
     }
     #[cfg(not(feature = "calc"))]
     {
-        let _ = (wb, w, id, overrides);
+        let _ = (wb, w, id, overrides, rejected);
         Err(XlsxError::CalcUnavailable)
     }
 }
@@ -1142,6 +1143,8 @@ pub fn validate_cell_value(
     let mut results = validate_sheet(wb, &w, s, &rules, &[(coord, candidate)], &edits)?;
     Ok(results.remove(&coord).unwrap_or(ValidationResult::Valid))
 }
+/// Errors name the rule they come from. A traced batch also fails, instead of rejecting the
+/// input, when a Stop rule's custom formula gives an error value rather than false.
 fn validate_sheet(
     wb: &XlsxWorkbook,
     w: &WorkingParts,
@@ -1149,13 +1152,28 @@ fn validate_sheet(
     rules: &[DataValidationRule],
     cells: &[(CellCoord, &CellValue)],
     overrides: &[Override],
-) -> Result<BTreeMap<CellCoord, ValidationResult>> {
+) -> std::result::Result<BTreeMap<CellCoord, ValidationResult>, Keyed> {
+    let traced = w.trace.is_some();
+    let blame = |r: &DataValidationRule, mut error| {
+        // Engine messages quote the formula, which may belong to a hidden cell.
+        match &mut error {
+            XlsxError::UncomputableFormula { detail, .. } if traced => {
+                *detail = "evaluation failed".into()
+            }
+            XlsxError::Xml { part, message } if traced && part == "IronCalc" => {
+                *message = "invalid validation formula".into()
+            }
+            _ => {}
+        }
+        let (sheet_id, id) = (s.sheet_id, r.id.clone());
+        Keyed::new(error, FailureKey::Validation { sheet_id, id })
+    };
     let mut fs = vec![];
     let mut pending = vec![];
     let mut checks = vec![];
     for &(c, v) in cells {
         if !c.is_valid() {
-            return Err(XlsxError::InvalidAddress(c.to_a1()));
+            return Err(XlsxError::InvalidAddress(c.to_a1()).into());
         }
         for r in rules
             .iter()
@@ -1168,7 +1186,7 @@ fn validate_sheet(
                 let f = r
                     .formula1
                     .as_deref()
-                    .ok_or_else(|| invalid("missing custom predicate"))?;
+                    .ok_or_else(|| blame(r, invalid("missing custom predicate")))?;
                 fs.push((CellRange::single(c), predicate(f, origin(&r.ranges), c)));
                 pending.push((c, r));
             } else {
@@ -1179,25 +1197,55 @@ fn validate_sheet(
     // Bounds and list sources that are not literals or references take one engine pass.
     let operands = checks.iter().flat_map(|&(c, _, r)| {
         let shift = move |f: &String| raw(&shift_formula(f, origin(&r.ranges), c)).to_owned();
-        match r.kind {
+        let fs: Vec<_> = match r.kind {
             ValidationKind::Any => vec![],
             ValidationKind::List => r.formula1.iter().map(|f| raw(f).to_owned()).collect(),
             _ => r.formula1.iter().chain(&r.formula2).map(shift).collect(),
-        }
+        };
+        fs.into_iter().map(move |f| (f, r))
     });
-    let needed: BTreeSet<_> = operands.filter(|f| !plain(wb, s, f)).collect();
-    let computed = engine_values(wb, w, s, overrides, needed.into_iter().collect())?;
+    let mut needed = BTreeMap::new();
+    for (f, r) in operands.filter(|(f, _)| !plain(wb, s, f)) {
+        needed.entry(f).or_insert(r);
+    }
+    let mut computed = Values::new();
+    for (f, v) in engine(wb, w, s, overrides, needed.keys().cloned().collect())? {
+        let v = v.map_err(|e| blame(needed[&f], e))?;
+        computed.insert(f, v);
+    }
     let mut failures = vec![];
     for (c, v, r) in checks {
-        if !static_validation(wb, s, c, v, r, overrides, &computed)? {
+        if !static_validation(wb, s, c, v, r, overrides, &computed).map_err(|e| blame(r, e))? {
             failures.push((c, r));
         }
     }
-    let hits = predicates(wb, w, s.sheet_id, overrides, &fs)?;
+    let custom = pending.len();
+    if traced {
+        let probe = |(at, f): &(CellRange, String)| (*at, format!("=ISERROR({})", raw(f)));
+        let probes: Vec<_> = fs.iter().map(probe).collect();
+        fs.extend(probes);
+    }
+    let mut rejected = None;
+    let hits =
+        predicates(wb, w, s.sheet_id, overrides, &fs, &mut rejected).map_err(
+            |e| match rejected {
+                Some(i) => blame(pending[i % custom].1, e),
+                None => e.into(),
+            },
+        )?;
     for (i, (c, r)) in pending.into_iter().enumerate() {
-        if !hits[&(i, c)] {
-            failures.push((c, r));
+        if hits[&(i, c)] {
+            continue;
         }
+        if traced && r.error_style == ValidationAlert::Stop && hits[&(i + custom, c)] {
+            let error = XlsxError::UncomputableFormula {
+                sheet: s.name.clone(),
+                coord: c.to_a1(),
+                detail: String::new(),
+            };
+            return Err(blame(r, error));
+        }
+        failures.push((c, r));
     }
     // Overlapping rules keep the most restrictive alert.
     failures.sort_by_key(|(_, r)| match r.error_style {
@@ -1219,7 +1267,7 @@ pub(crate) fn validate_batch(
     w: &WorkingParts,
     wb: &XlsxWorkbook,
     changes: &[(usize, u32, CellCoord)],
-) -> Result<Vec<ValidationNotice>> {
+) -> std::result::Result<Vec<ValidationNotice>, Keyed> {
     let mut alerts = vec![];
     for id in changes.iter().map(|e| e.1).collect::<BTreeSet<_>>() {
         let s = sheet(wb, id)?;
@@ -1247,7 +1295,7 @@ pub(crate) fn validate_batch(
         }
     }
     alerts.sort_by_key(|a| a.0);
-    alerts
+    let notices: Result<_> = alerts
         .into_iter()
         .map(|(index, id, coord, result)| {
             let sheet = sheet(wb, id)?.name.clone();
@@ -1268,7 +1316,8 @@ pub(crate) fn validate_batch(
                 }),
             }
         })
-        .collect()
+        .collect();
+    Ok(notices?)
 }
 
 /// Effective style for a matching cell. Signed bar widths are relative to
@@ -1501,7 +1550,7 @@ pub fn evaluate_conditional_formats(
     let cfvo: Values = (engine(wb, &w, s, &[], cfvo.into_iter().collect())?.into_iter())
         .filter_map(|(f, v)| Some((f, v.ok()?)))
         .collect();
-    let matches: BTreeSet<_> = predicates(wb, &w, sheet_id, &[], &fs)?
+    let matches: BTreeSet<_> = predicates(wb, &w, sheet_id, &[], &fs, &mut None)?
         .into_iter()
         .filter_map(|((i, c), yes)| yes.then_some((hits[i], c)))
         .collect();
@@ -1829,15 +1878,16 @@ mod tests {
         let x = format!(
             r#"<worksheet xmlns="{MAIN}"><conditionalFormatting sqref="D4:D8 B10:D10"><cfRule><formula>B4&lt;$D4</formula><formula>$A$1+B$2</formula></cfRule></conditionalFormatting><conditionalFormatting sqref="B1"><cfRule><formula>B1</formula></cfRule></conditionalFormatting></worksheet>"#
         );
-        let y =
+        let (y, _) =
             styles::subtract_range_from_conditional_formatting(&x, range("D4:D8"), false).unwrap();
         assert!(
             y.contains("B10&lt;$D10")
                 && y.contains("$A$1+B$2")
                 && y.contains("<formula>B1</formula>")
         );
-        let y = styles::subtract_range_from_conditional_formatting(&x, range("B10:D10"), false)
-            .unwrap();
+        let (y, _) =
+            styles::subtract_range_from_conditional_formatting(&x, range("B10:D10"), false)
+                .unwrap();
         assert!(y.contains("D4&lt;$D4") && y.contains("$A$1+D$2"));
     }
     #[test]
@@ -1888,7 +1938,7 @@ mod tests {
         w.put(PATH, xml.clone());
         let staged = reader::read_working(&wb.package, &w).unwrap();
         assert!(
-            matches!(validate_batch(&w,&staged,&edits),Err(XlsxError::ValidationFailed{index:7,coord,..})if coord=="A1")
+            matches!(validate_batch(&w,&staged,&edits).map_err(XlsxError::from),Err(XlsxError::ValidationFailed{index:7,coord,..})if coord=="A1")
         );
         w.put(PATH, xml.replace("<v>3</v>", "<v>1</v>"));
         let staged = reader::read_working(&wb.package, &w).unwrap();
@@ -2237,7 +2287,7 @@ mod tests {
         ));
         edits.push((5, 1, at("A1")));
         assert!(
-            matches!(validate_batch(&w,&wb,&edits),Err(XlsxError::ValidationFailed{index:5,title:Some(t),message,coord,..}) if t=="positive"&&message=="use > 0"&&coord=="A1")
+            matches!(validate_batch(&w,&wb,&edits).map_err(XlsxError::from),Err(XlsxError::ValidationFailed{index:5,title:Some(t),message,coord,..}) if t=="positive"&&message=="use > 0"&&coord=="A1")
         );
     }
     #[test]
