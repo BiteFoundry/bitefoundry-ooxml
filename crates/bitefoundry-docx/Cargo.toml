@@ -13,6 +13,7 @@ tui = ["dep:ratatui", "dep:unicode-width", "dep:bitefoundry-theme"]
 
 [dependencies]
 bitefoundry-opc.workspace = true
+bitefoundry-xlsx = { workspace = true, default-features = false }
 quick-xml.workspace = true
 
 bitefoundry-theme = { workspace = true, optional = true }

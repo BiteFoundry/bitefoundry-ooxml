@@ -40,6 +40,10 @@ use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
+mod rels_audit;
+
+pub use rels_audit::{RelationshipIssue, RelationshipIssueKind};
+
 /// Default total number of bytes all entries of one package may inflate to (512 MiB).
 pub const DEFAULT_MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
 

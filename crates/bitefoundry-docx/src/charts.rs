@@ -3,11 +3,15 @@
 use crate::edit::{invalid, replace_xml_attr, splice, Batch, CONTENT_TYPES};
 use crate::headers_footers::read_staged_xml;
 use crate::orphan_gc::{self, is_external, still_referenced, DetachedCandidate};
-use crate::page_setup::{children, Kid};
+use crate::page_setup::{children, on, Kid};
 use crate::reader::{
-    attr, decode_ref, internal_targets, is_opaque, next, xml_reader, Mark, Ns, Tracker,
+    attr, decode_ref, internal_targets, is_opaque, next, walk_story, xml_reader, Mark, Ns, Tracker,
 };
-use crate::types::{ChartSeries, ChartSeriesInput, ChartSummary, DocxError};
+use crate::types::{
+    ChartDetails, ChartPlot, ChartPlotSeries, ChartSeries, ChartSeriesInput, ChartSummary,
+    DocxError,
+};
+use crate::DocxDocument;
 use bitefoundry_opc::{
     parse_relationships, rels_path_for, resolve_rel_target, xml_escape_text, OpcConfig, OpcError,
     OpcPackage,
@@ -120,11 +124,235 @@ pub(crate) fn summary(
     chart
 }
 
-struct ChartDrawing {
-    target: String,
+/// Text of the `local` elements in `raw`, joined.
+fn texts(raw: &str, part: &str, local: &str) -> Result<String, DocxError> {
+    let (mut reader, mut inside, mut out) = (xml_reader(raw), false, String::new());
+    loop {
+        match next(&mut reader, part)?.1 {
+            Event::Start(e) => inside = e.local_name().as_ref() == local,
+            Event::End(_) => inside = false,
+            Event::Text(t) if inside => out.push_str(&t.xml10_content()),
+            Event::CData(t) if inside => out.push_str(&t.xml10_content()),
+            Event::GeneralRef(r) if inside => out.push(decode_ref(&r, part)?),
+            Event::Eof => return Ok(out),
+            _ => {}
+        }
+    }
+}
+
+/// What a title or a series name shows: its typed runs, else the value it caches.
+fn label(raw: &str, part: &str) -> Result<Option<String>, DocxError> {
+    let mut text = texts(raw, part, "t")?;
+    if text.is_empty() {
+        text = texts(raw, part, "v")?;
+    }
+    Ok(Some(text).filter(|t| !t.is_empty()))
+}
+
+/// The points a data source (`c:cat`, `c:val`, ...) caches, each at its index; the innermost
+/// level of multi-level categories.
+fn cached(raw: &str, part: &str) -> Result<Vec<String>, DocxError> {
+    let (mut raw, mut kids) = (raw, children(raw, part)?);
+    while let Some(k) = kids.iter().find(|k| {
+        let name = k.name.as_str();
+        name.ends_with("Ref") || name.ends_with("Cache") || name.ends_with("Lit") || name == "lvl"
+    }) {
+        raw = &raw[k.range.clone()];
+        kids = children(raw, part)?;
+    }
+    let mut out = Vec::new();
+    for k in kids.iter().filter(|k| k.name == "pt") {
+        // a part cannot hold more points than it has bytes
+        let index = k.attr("idx").and_then(|v| v.parse::<usize>().ok());
+        let Some(index) = index.filter(|i| *i < 1 << 20) else {
+            continue;
+        };
+        if out.len() <= index {
+            out.resize(index + 1, String::new());
+        }
+        out[index] = texts(&raw[k.range.clone()], part, "v")?;
+    }
+    Ok(out)
+}
+
+fn numbers(values: &[String]) -> Vec<Option<f64>> {
+    let number = |v: &String| v.trim().parse::<f64>().ok().filter(|n| n.is_finite());
+    values.iter().map(number).collect()
+}
+
+/// Whether a `c:dLbls` shows anything.
+fn shows_labels(raw: &str, part: &str) -> Result<bool, DocxError> {
+    let kids = children(raw, part)?;
+    let shown = |k: &Kid| {
+        let kind = matches!(
+            k.name.as_str(),
+            "showVal" | "showCatName" | "showSerName" | "showPercent" | "showBubbleSize"
+        );
+        kind && on(k.attr("val"))
+    };
+    Ok(kids.iter().any(shown))
+}
+
+fn plot_series(raw: &str, part: &str, labels: bool) -> Result<ChartPlotSeries, DocxError> {
+    let mut out = ChartPlotSeries {
+        data_labels: labels,
+        ..ChartPlotSeries::default()
+    };
+    for k in children(raw, part)? {
+        let source = &raw[k.range.clone()];
+        match k.name.as_str() {
+            "tx" => out.name = label(source, part)?,
+            "cat" => out.categories = cached(source, part)?,
+            "xVal" => {
+                out.categories = cached(source, part)?;
+                out.x_values = numbers(&out.categories);
+            }
+            "val" | "yVal" => out.values = numbers(&cached(source, part)?),
+            "dLbls" => out.data_labels = shows_labels(source, part)?,
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Fills `out` from the `plotArea` of a `c:chart`.
+fn read_plots(raw: &str, part: &str, out: &mut ChartDetails) -> Result<(), DocxError> {
+    let kids = children(raw, part)?;
+    // the axes of the first plot: categories (or X), then values
+    let mut axes: Option<Vec<String>> = None;
+    for k in kids.iter().filter(|k| k.name.ends_with("Chart")) {
+        let source = &raw[k.range.clone()];
+        let inner = children(source, part)?;
+        let val = |name: &str| child(&inner, name).and_then(|k| k.attr("val"));
+        let kind = match k.name.trim_end_matches("Chart") {
+            "bar" if val("barDir") == Some("bar") => "bar",
+            "bar" => "column",
+            other => other,
+        };
+        let labels = child(&inner, "dLbls").map(|k| shows_labels(&source[k.range.clone()], part));
+        let labels = labels.transpose()?.unwrap_or(false);
+        let series = inner.iter().filter(|k| k.name == "ser");
+        out.plots.push(ChartPlot {
+            kind: kind.to_string(),
+            grouping: val("grouping").map(str::to_string),
+            series: series
+                .map(|k| plot_series(&source[k.range.clone()], part, labels))
+                .collect::<Result<_, _>>()?,
+        });
+        axes.get_or_insert_with(|| {
+            let ids = inner.iter().filter(|k| k.name == "axId");
+            ids.filter_map(|k| Some(k.attr("val")?.to_string()))
+                .collect()
+        });
+    }
+    for k in kids.iter().filter(|k| k.name.ends_with("Ax")) {
+        let source = &raw[k.range.clone()];
+        let inner = children(source, part)?;
+        let id = child(&inner, "axId").and_then(|k| k.attr("val"));
+        let at = axes.iter().flatten().position(|a| Some(a.as_str()) == id);
+        let title = child(&inner, "title").map(|k| label(&source[k.range.clone()], part));
+        let title = title.transpose()?.flatten();
+        match at {
+            Some(0) => out.x_axis_title = title,
+            Some(1) => out.y_axis_title = title,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn read_details(xml: &str, part: &str, out: &mut ChartDetails) -> Result<(), DocxError> {
+    let root = children(xml, part)?;
+    // only a ChartEx part keeps its data beside the chart
+    out.is_chart_ex |= child(&root, "chartData").is_some();
+    let Some(chart) = child(&root, "chart") else {
+        return Ok(());
+    };
+    let raw = &xml[chart.range.clone()];
+    for k in children(raw, part)? {
+        let source = &raw[k.range.clone()];
+        match k.name.as_str() {
+            "title" => out.title = label(source, part)?,
+            "legend" => {
+                let inner = children(source, part)?;
+                let pos = child(&inner, "legendPos").and_then(|p| p.attr("val"));
+                out.legend = Some(pos.or(k.attr("pos")).unwrap_or("r").to_string());
+            }
+            "plotArea" if out.is_chart_ex => {
+                let inner = children(source, part)?;
+                let Some(region) = child(&inner, "plotAreaRegion") else {
+                    continue;
+                };
+                let region = &source[region.range.clone()];
+                for s in children(region, part)?
+                    .iter()
+                    .filter(|k| k.name == "series")
+                {
+                    let one = &region[s.range.clone()];
+                    let name = children(one, part)?.into_iter().find(|k| k.name == "tx");
+                    let name = name.map(|k| label(&one[k.range], part)).transpose()?;
+                    out.plots.push(ChartPlot {
+                        kind: s.attr("layoutId").unwrap_or_default().to_string(),
+                        grouping: None,
+                        series: vec![ChartPlotSeries {
+                            name: name.flatten(),
+                            ..ChartPlotSeries::default()
+                        }],
+                    });
+                }
+            }
+            "plotArea" => read_plots(source, part, out)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Every chart of the main part in document order, ChartEx ones in `<mc:AlternateContent>`
+/// included. A chart part that is missing or not well-formed gives what precedes the fault.
+pub(crate) fn details(doc: &DocxDocument) -> Result<Vec<ChartDetails>, DocxError> {
+    let (package, main) = (&doc.package, doc.main_part.as_str());
+    let walk = walk_story(package, main, "body", "/body", &doc.parsed_styles)?;
+    let mut alternates = walk.chart_ex.into_iter().peekable();
+    let mut out = Vec::new();
+    for i in 0..=doc.charts.len() {
+        while let Some(a) = alternates.next_if(|a| a.after == i) {
+            let side = |v: u64| i64::try_from(v).ok();
+            out.push(ChartDetails {
+                para_path: a.para_path,
+                part_path: a.part,
+                width_emu: a.extent.and_then(|e| side(e.0)),
+                height_emu: a.extent.and_then(|e| side(e.1)),
+                is_chart_ex: true,
+                is_fallback_only: true,
+                ..ChartDetails::default()
+            });
+        }
+        out.extend(doc.charts.get(i).map(|c| ChartDetails {
+            target: Some(c.target.clone()),
+            para_path: c.para_path.clone(),
+            part_path: c.part_path.clone(),
+            width_emu: c.width_emu,
+            height_emu: c.height_emu,
+            ..ChartDetails::default()
+        }));
+    }
+    for chart in &mut out {
+        let Some(part) = chart.part_path.clone() else {
+            continue;
+        };
+        if let Ok(xml) = package.read_part_xml_utf8(&part) {
+            let _ = read_details(xml.trim_start_matches('\u{feff}'), &part, chart);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) struct ChartDrawing {
+    pub(crate) target: String,
     span: Range<usize>,
     tag: Range<usize>,
-    id: String,
+    pub(crate) id: String,
 }
 
 fn first_chart(
@@ -149,7 +377,7 @@ fn first_chart(
 }
 
 /// Use the reader's paragraph paths and count only visible drawings with a chart.
-fn find_chart_drawings(xml: &str, part: &str) -> Result<Vec<ChartDrawing>, DocxError> {
+pub(crate) fn find_chart_drawings(xml: &str, part: &str) -> Result<Vec<ChartDrawing>, DocxError> {
     let mut reader = xml_reader(xml);
     let mut tracker = Tracker::default();
     let mut charts = Vec::new();
@@ -214,7 +442,7 @@ pub(crate) fn apply_delete_chart(
     Ok(splice(xml, vec![(span, String::new())]))
 }
 
-fn fresh_part(batch: &Batch<'_>, base: &str, ext: &str) -> String {
+pub(crate) fn fresh_part(batch: &Batch<'_>, base: &str, ext: &str) -> String {
     let names = orphan_gc::staged_names(batch);
     (1..)
         .map(|i| format!("word/{base}{i}.{ext}"))
@@ -453,7 +681,7 @@ fn put_content(raw: &str, part: &str, text: &str, leaf: bool) -> Result<String, 
     Ok(splice(raw, vec![(start..end, text.into())]))
 }
 
-fn points(p: &str, values: &[String]) -> String {
+pub(crate) fn points(p: &str, values: &[String]) -> String {
     let mut out = format!(r#"<{p}ptCount val="{}"/>"#, values.len());
     for (i, value) in values.iter().enumerate().filter(|(_, v)| !v.is_empty()) {
         out.push_str(&format!(
@@ -527,7 +755,7 @@ fn patch_data(raw: &str, part: &str, values: &[String]) -> Result<String, DocxEr
 
 const DRAWING_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 
-fn rich_text(p: &str, text: &str) -> String {
+pub(crate) fn rich_text(p: &str, text: &str) -> String {
     format!(
         r#"<{p}rich xmlns:a="{DRAWING_NS}"><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{text}</a:t></a:r></a:p></{p}rich>"#
     )

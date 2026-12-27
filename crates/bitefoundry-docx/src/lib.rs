@@ -3,6 +3,7 @@
 //! optional `ratatui 0.30` viewer (`tui`).
 
 pub mod blank;
+mod chart_insert;
 mod charts;
 pub mod comments;
 pub mod compare;
@@ -13,6 +14,7 @@ pub mod fields;
 pub mod fill;
 pub mod floating;
 pub mod headers_footers;
+mod layout_fields;
 pub mod markdown;
 pub mod markdown_io;
 pub mod math;
@@ -42,6 +44,10 @@ pub mod tui;
 
 pub use bitefoundry_opc::OpcConfig;
 pub use fields::{FieldItem, FieldKind};
+pub use layout_fields::{
+    LayoutFieldValues, LayoutRefreshOutcome, PreservedToc, PreservedTocReason, StoryPageValues,
+    UnsupportedSwitches,
+};
 pub use markdown_io::{
     CleanMarkdownOptions, MarkdownBuildOptions, MarkdownDoc, MarkdownRevisionView, MdBlock,
     MdFootnote, MdInline, MdListItem,
@@ -54,18 +60,19 @@ pub use table_ops::{resolve_table_footprints, CellFootprint};
 pub use toc::{TocEntryInput, TocInfo};
 pub use types::{
     BodyBlock, BookmarkItem, BorderSpec, CellBorders, CellFormat, CellMargins, CellVAlign,
-    ChartSeries, ChartSeriesInput, ChartSummary, ColumnSpec, CommentItem, CompareOutcome,
-    CoreProperties, DiffEntry, DiffKind, DocDefaults, DocDiff, DocEdit, DocGrid, DocOutline,
-    DocStats, DocTarget, DocumentProtection, DocxError, EditOptions, EditOutcome, FillChange,
-    FillOutcome, FloatingAnchor, FloatingWrap, GetContent, HeaderFooterAction, HeaderFooterKind,
-    HeaderFooterRef, HeaderFooterSlot, HeadingItem, InlineSegment, LineNumberRestart,
+    ChartDetails, ChartKind, ChartPlot, ChartPlotSeries, ChartSeries, ChartSeriesInput,
+    ChartSummary, ColumnSpec, CommentItem, CompareOutcome, CoreProperties, DiffEntry, DiffKind,
+    DocDefaults, DocDiff, DocEdit, DocGrid, DocOutline, DocStats, DocTarget, DocumentProtection,
+    DocxError, EditOptions, EditOutcome, FillChange, FillOutcome, FloatingAnchor, FloatingWrap,
+    GetContent, HeaderFooterAction, HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot,
+    HeadingItem, InlineSegment, InsertChartSeries, InsertChartSpec, LineNumberRestart,
     LineNumbering, ListKind, ListMarker, ListSpec, MathEquation, MathNode, NoteItem, NoteKind,
     PageBorderDisplay, PageBorderOffset, PageBorderZOrder, PageBorders, PageFieldKind, PageMargins,
     PageNumberStyle, PageVerticalAlign, ParagraphAlign, ParagraphBorders, ParagraphData,
-    ParagraphIndent, ParagraphMarkStyle, ParagraphSpacing, PropChange, ProtectionKind,
+    ParagraphIndent, ParagraphMarkStyle, ParagraphSpacing, PropChange, ProtectionKind, RawImage,
     RevisionItem, RevisionKind, RowFormat, RowHeight, RowHeightRule, SdtControl, SdtInsertKind,
     SdtKind, SdtLock, SdtOption, SdtValue, SectionBreakType, SectionColumns, SectionSetup,
-    StoryRoot, StoryTarget, StyleParaProps, StyleRunPatch, StyleSummary, StyledRunInput,
+    StoryRoot, StoryTarget, StyleLink, StyleParaProps, StyleRunPatch, StyleSummary, StyledRunInput,
     SymbolItem, TabAlign, TabLeader, TabStop, TableCellData, TableCellResolvedStyle, TableCellStep,
     TableData, TableFormat, TableLook, TableRowData, TableWidth, TextDirection, TextboxBranch,
     TextboxItem, VMerge, VertAlign, WatermarkAction, WatermarkSpec, WrapSide,
@@ -382,6 +389,32 @@ impl DocxDocument {
         Ok(count)
     }
 
+    /// Writes what a layout pass found into the stored field results: SEQ numbers, then DATE and
+    /// REF, then the page numbers of `values`, then the table of contents. A field that is
+    /// locked (w:fldLock) or overlaps a content control locked against content changes keeps
+    /// its XML; w:dirty comes off only the fields that were updated.
+    pub fn refresh_layout_fields_bytes(
+        &self,
+        values: &LayoutFieldValues,
+        opts: &EditOptions,
+    ) -> Result<(Vec<u8>, LayoutRefreshOutcome), DocxError> {
+        let (patch, outcome) = layout_fields::build_patch(self, values, opts)?;
+        Ok((self.package.save_patched_to_bytes(&patch)?, outcome))
+    }
+
+    /// [`Self::refresh_layout_fields_bytes`] applied in memory, returning the updated document
+    /// (with the same source path and OPC limits).
+    pub fn refresh_layout_fields_in_memory(
+        &self,
+        values: &LayoutFieldValues,
+        opts: &EditOptions,
+    ) -> Result<(Self, LayoutRefreshOutcome), DocxError> {
+        let (patch, outcome) = layout_fields::build_patch(self, values, opts)?;
+        let package = self.package.apply_patch_in_memory(&patch)?;
+        let doc = reader::load_document(package, self.source_path.clone())?;
+        Ok((doc, outcome))
+    }
+
     /// Every content control (`<w:sdt>`) of the main part, in document order, each under a path
     /// of its own (`/body/sdt[1]`, `/body/p[2]/sdt[1]`). A block-level control is transparent to
     /// paragraph and table paths: what it holds counts as `/body/p[N]` and `/body/tbl[T]`.
@@ -452,6 +485,34 @@ impl DocxDocument {
     /// series its chart part caches.
     pub fn charts(&self) -> &[ChartSummary] {
         &self.charts
+    }
+
+    /// The charts of [`Self::charts`] and those inside `<mc:AlternateContent>` in document order,
+    /// each with its exact kind (3D and ChartEx included), axis titles, legend, data labels and
+    /// numeric values. Reads the chart parts on every call.
+    pub fn chart_details(&self) -> Result<Vec<ChartDetails>, DocxError> {
+        charts::details(self)
+    }
+
+    /// The pictures of the main part and of each distinct header and footer as their drawings
+    /// describe them: raw `descr`, placement and size. Reads the parts on every call.
+    pub fn raw_images(&self) -> Result<Vec<RawImage>, DocxError> {
+        let mut out = Vec::new();
+        for (part, root, prefix) in fields::stories(&self.package, &self.main_part, &self.sections)
+        {
+            let walk = reader::walk_story(&self.package, &part, root, prefix, &self.parsed_styles)?;
+            out.extend(walk.images.into_iter().map(|image| RawImage {
+                story: part.clone(),
+                ..image
+            }));
+        }
+        Ok(out)
+    }
+
+    /// Every style of the styles part in the order it defines them, with `basedOn` as written:
+    /// links to missing styles and cycles show as they are.
+    pub fn style_graph(&self) -> Result<Vec<StyleLink>, DocxError> {
+        reader::style_links(&self.package, &self.main_part)
     }
 
     /// Formats a timestamp with a Word date picture; see [`fields::evaluate_date`].

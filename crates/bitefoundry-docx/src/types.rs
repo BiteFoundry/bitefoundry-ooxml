@@ -1674,6 +1674,273 @@ pub struct ChartSeriesInput {
     pub values: Vec<String>,
 }
 
+/// The 2D chart families [`DocEdit::InsertChart`] writes and [`ChartPlot::kind_2d`] recognizes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum ChartKind {
+    /// Horizontal bars.
+    Bar,
+    /// Vertical bars.
+    #[default]
+    #[cfg_attr(feature = "serde", serde(rename = "column", alias = "col"))]
+    Col,
+    Line,
+    Area,
+    Pie,
+    Scatter,
+}
+
+impl ChartKind {
+    pub const ALL: [Self; 6] = [
+        Self::Bar,
+        Self::Col,
+        Self::Line,
+        Self::Area,
+        Self::Pie,
+        Self::Scatter,
+    ];
+
+    /// `bar`, `column`, `line`, `area`, `pie` or `scatter`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bar => "bar",
+            Self::Col => "column",
+            Self::Line => "line",
+            Self::Area => "area",
+            Self::Pie => "pie",
+            Self::Scatter => "scatter",
+        }
+    }
+}
+
+/// The chart [`DocEdit::InsertChart`] adds.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct InsertChartSpec {
+    pub kind: ChartKind,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub title: Option<String>,
+    /// At least one.
+    pub series: Vec<InsertChartSeries>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub show_legend: bool,
+    /// Title of the category axis (the X axis of a scatter chart; the vertical one of a `bar`
+    /// chart). A pie chart has no axes.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub x_axis_title: Option<String>,
+    /// Title of the value axis.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub y_axis_title: Option<String>,
+    /// Show each point's value next to it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub show_data_labels: bool,
+    /// Defaults to 6 inches (5486400).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub width_emu: Option<u64>,
+    /// Defaults to 3.5 inches (3200400).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub height_emu: Option<u64>,
+}
+
+/// One series of an [`InsertChartSpec`]. Numbers are decimal text, as in [`ChartSeriesInput`];
+/// an empty string leaves a gap.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct InsertChartSeries {
+    pub name: String,
+    /// One label for each value, or none to number the points. Not for a scatter chart.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub categories: Vec<String>,
+    /// Scatter charts only: one X for each value, or none to number the points.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub x_values: Vec<String>,
+    /// The values (Y coordinates of a scatter chart).
+    pub values: Vec<String>,
+}
+
+/// What it takes to draw or audit a chart, from [`crate::DocxDocument::chart_details`]. Unlike
+/// [`ChartSummary`] it names 3D and ChartEx charts as what they are.
+#[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ChartDetails {
+    /// [`ChartSummary::target`] of the same chart; `None` for one inside
+    /// `<mc:AlternateContent>`, which no edit addresses and [`crate::DocxDocument::charts`] omits.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub target: Option<String>,
+    pub para_path: String,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub part_path: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub title: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub width_emu: Option<i64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub height_emu: Option<i64>,
+    /// In drawing order; empty when the chart part cannot be read.
+    pub plots: Vec<ChartPlot>,
+    /// Title of the category axis (X axis of a scatter chart).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub x_axis_title: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub y_axis_title: Option<String>,
+    /// Legend position as written (`r`, `l`, `t`, `b`, `tr`); `None` without a legend.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub legend: Option<String>,
+    /// An Office 2016 chart (`cx:chartSpace`: waterfall, treemap, funnel, ...).
+    pub is_chart_ex: bool,
+    /// The chart is the choice of an `<mc:AlternateContent>`: a viewer that does not know it
+    /// shows only the `<mc:Fallback>`.
+    pub is_fallback_only: bool,
+}
+
+/// One plot of a [`ChartDetails`]; a combined chart has several.
+#[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ChartPlot {
+    /// `bar` (horizontal) or `column` for a 2D bar chart, else the element name without
+    /// `Chart` (`line`, `doughnut`, `bar3D`, `line3D`, `pie3D`), or the ChartEx layout id
+    /// (`waterfall`).
+    pub kind: String,
+    /// `clustered`, `stacked`, `percentStacked` or `standard`, when written.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub grouping: Option<String>,
+    pub series: Vec<ChartPlotSeries>,
+}
+
+impl ChartPlot {
+    /// The 2D family of the plot; `None` for 3D, ChartEx and any other kind.
+    pub fn kind_2d(&self) -> Option<ChartKind> {
+        ChartKind::ALL.into_iter().find(|k| k.as_str() == self.kind)
+    }
+}
+
+/// One series of a [`ChartPlot`], from the chart part's caches; `None` is a gap.
+#[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ChartPlotSeries {
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub name: Option<String>,
+    /// Labels as written; the X values of a scatter chart too.
+    pub categories: Vec<String>,
+    /// X values of a scatter or bubble chart.
+    pub x_values: Vec<Option<f64>>,
+    pub values: Vec<Option<f64>>,
+    /// Whether the series, or else its plot, shows data labels.
+    pub data_labels: bool,
+}
+
+/// A picture of the main part or of a header or footer as its drawing describes it, from
+/// [`crate::DocxDocument::raw_images`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RawImage {
+    /// Part the drawing is in, e.g. `word/document.xml`.
+    pub story: String,
+    pub para_path: String,
+    /// 0-based drawing in its paragraph, as [`InlineSegment::Image`] counts it.
+    pub drawing_index: usize,
+    /// The image part; `None` when it is linked or its relationship does not resolve.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub target_path: Option<String>,
+    /// `descr` of the drawing exactly as written, never its name; `None` when absent.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub descr: Option<String>,
+    /// `<wp:inline>`, not a floating `<wp:anchor>`.
+    pub is_inline: bool,
+    pub width_emu: u64,
+    pub height_emu: u64,
+    /// Effective line spacing rule of the paragraph: `auto`, `exact` or `atLeast`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub line_rule: Option<String>,
+    /// Effective line spacing: twips under `exact` and `atLeast`, 240ths of a line under `auto`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub line: Option<u32>,
+}
+
+/// One `<w:style>` as the styles part links it, from [`crate::DocxDocument::style_graph`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct StyleLink {
+    pub style_id: String,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub name: Option<String>,
+    /// `basedOn` as written, whether or not such a style exists.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub based_on: Option<String>,
+    /// `paragraph`, `character`, `table` or `numbering`.
+    pub kind: String,
+}
+
 /// Footnote vs endnote kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -3038,6 +3305,18 @@ pub enum DocEdit {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         embedded_xlsx_bytes: Option<Vec<u8>>,
+    },
+    /// Inserts an in-line 2D chart with its data in an embedded workbook. `target` is the path of
+    /// a body or cell paragraph, `position` a Unicode scalar offset in it (default: its end).
+    /// Refused inside a field and inside a content control locked against content changes.
+    InsertChart {
+        target: String,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        position: Option<usize>,
+        spec: InsertChartSpec,
     },
     /// Removes the drawing at [`ChartSummary::target`] and its unshared chart parts.
     DeleteChart {

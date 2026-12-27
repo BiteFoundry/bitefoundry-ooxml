@@ -514,6 +514,43 @@ pub(crate) fn guard_block_edit(
     Ok(matches!(kids.as_slice(), [only] if only.range == *span))
 }
 
+fn content_locked(lock: SdtLock) -> bool {
+    matches!(lock, SdtLock::ContentLocked | SdtLock::SdtContentLocked)
+}
+
+/// Byte range in `xml` (a whole story part, with or without a BOM) of every `<w:sdtContent>`
+/// locked against content changes, block and inline controls alike, sorted by start.
+pub(crate) fn locked_content_ranges(
+    xml: &str,
+    part: &str,
+    root: EditRoot,
+) -> Result<Vec<Range<usize>>, DocxError> {
+    // contentLocked and sdtContentLocked
+    if !xml.contains("ontentLocked") {
+        return Ok(Vec::new());
+    }
+    let bom = strip_utf8_bom(xml.as_bytes()).1;
+    let sdts = scan(&xml[bom..], part, root)?.into_iter();
+    let locked = sdts.filter(|s| content_locked(s.control.lock));
+    Ok(locked
+        .filter_map(|s| s.content)
+        .map(|r| r.start + bom..r.end + bom)
+        .collect())
+}
+
+/// Whether changing `span` changes what a locked control holds; an empty span is an insertion
+/// point, which may touch the edge of the content.
+pub(crate) fn range_hits_locked_sdt(locked: &[Range<usize>], span: Range<usize>) -> bool {
+    locked
+        .iter()
+        .any(|r| r.start < span.end && span.start < r.end)
+}
+
+/// [`range_hits_locked_sdt`] for an insertion at `offset`.
+pub(crate) fn point_in_locked_sdt(locked: &[Range<usize>], offset: usize) -> bool {
+    range_hits_locked_sdt(locked, offset..offset)
+}
+
 /// A `<w:id>` no control of xml has.
 pub(crate) fn next_id(xml: &str, part: &str) -> Result<i64, DocxError> {
     let sdts = scan(xml, part, EditRoot::Body)?;
@@ -884,7 +921,6 @@ pub(crate) fn apply_delete_sdt(
     let s = find(&sdts, selector)?;
     let target = &s.control.target;
     let deletable = |lock| !matches!(lock, SdtLock::SdtLocked | SdtLock::SdtContentLocked);
-    let content_locked = |lock| matches!(lock, SdtLock::ContentLocked | SdtLock::SdtContentLocked);
     if !deletable(s.control.lock) {
         return invalid(format!(
             "{target}: the content control is locked against deletion (w:lock)"

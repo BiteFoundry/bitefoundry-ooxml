@@ -215,6 +215,7 @@ fn is_story_edit_allowed(edit: &DocEdit) -> bool {
         | DocEdit::SetTextboxText { .. }
         | DocEdit::InsertTextbox { .. }
         | DocEdit::DeleteTextbox { .. }
+        | DocEdit::InsertChart { .. }
         | DocEdit::UpdateChart { .. }
         | DocEdit::DeleteChart { .. }
         | DocEdit::InsertEquation { .. }
@@ -500,6 +501,7 @@ fn validate(edit: &DocEdit) -> Result<(), DocxError> {
                 .chain(data)
                 .try_for_each(|v| check_chars(v));
         }
+        DocEdit::InsertChart { spec, .. } => return crate::chart_insert::validate(spec),
         DocEdit::DeleteChart { .. } => return Ok(()),
         DocEdit::InsertEquation { latex, .. } | DocEdit::SetEquation { latex, .. } => {
             check_chars(latex)?;
@@ -2343,7 +2345,7 @@ impl Batch<'_> {
     ) -> Result<String, DocxError> {
         self.add_rel_on(&self.part.clone(), rel_type, target, external)
     }
-    fn add_rel_on(
+    pub(crate) fn add_rel_on(
         &mut self,
         source: &str,
         rel_type: &str,
@@ -3411,6 +3413,11 @@ impl Batch<'_> {
                 series.as_deref(),
                 embedded_xlsx_bytes.as_deref(),
             ),
+            DocEdit::InsertChart {
+                target,
+                position,
+                spec,
+            } => crate::chart_insert::apply(self, xml, target, *position, spec),
             DocEdit::DeleteChart { target } => crate::charts::apply_delete_chart(self, xml, target),
             DocEdit::InsertEquation {
                 path,
@@ -4132,7 +4139,7 @@ pub(crate) const CONTENT_TYPES: &str = "[Content_Types].xml";
 const RELS_TYPE: &str = "application/vnd.openxmlformats-package.relationships+xml";
 const EMPTY_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#;
 pub(crate) const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-const DML: &str = "http://schemas.openxmlformats.org/drawingml/2006";
+pub(crate) const DML: &str = "http://schemas.openxmlformats.org/drawingml/2006";
 pub(crate) const WP: &str =
     "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
 pub(crate) const DRAWING_MAIN: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";

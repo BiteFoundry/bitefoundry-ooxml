@@ -3,15 +3,18 @@
 //! as written), separate and end runs, a <w:sdt> wrapper around it and everything outside the
 //! field stay byte for byte.
 
+use crate::edit::EditRoot;
 use crate::fields::{esc_attr, has_switch, run_xml, scan_story, switch_arg, tokenize};
-use crate::fields::{FieldKind, RawField, StoryScan};
+use crate::fields::{FieldKind, ParaScan, RawField, StoryScan};
 use crate::fill::illegal_xml_char;
 use crate::page_setup::children;
 use crate::reader::related_part;
+use crate::sdt::{locked_content_ranges, point_in_locked_sdt};
 use crate::types::{DocxError, EditOptions};
 use crate::DocxDocument;
 use bitefoundry_opc::PackagePatch;
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::path::Path;
 
 const SEPARATE: &str = r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
@@ -62,7 +65,7 @@ fn invalid(message: impl Into<String>) -> DocxError {
     DocxError::InvalidEdit(message.into())
 }
 
-fn locate(scan: &StoryScan) -> Option<&RawField> {
+pub(crate) fn locate(scan: &StoryScan) -> Option<&RawField> {
     let is_toc = |f: &&RawField| f.simple.is_none() && matches!(f.kind, FieldKind::Toc { .. });
     scan.fields.iter().find(is_toc)
 }
@@ -86,7 +89,7 @@ pub(crate) fn field_paragraph(
     ))
 }
 
-fn info(scan: &StoryScan, field: &RawField) -> TocInfo {
+pub(crate) fn info(scan: &StoryScan, field: &RawField) -> TocInfo {
     let switches = match &field.kind {
         FieldKind::Toc { switches } => switches.clone(),
         _ => String::new(),
@@ -135,12 +138,130 @@ pub(crate) fn update_save(
     Ok(entries.len())
 }
 
+/// What a new result replaces: from the end of the separate run to the start of the end run.
+pub(crate) struct Bounds {
+    from: usize,
+    /// the separate run to write when the field has none
+    lead: &'static str,
+    /// paragraphs the replaced part starts and ends in
+    open: usize,
+    close: usize,
+}
+
+/// `None` when the marks are not in runs directly inside sibling paragraphs: replacing what is
+/// between them would not leave well-formed XML.
+pub(crate) fn bounds(scan: &StoryScan, field: &RawField) -> Option<Bounds> {
+    let end = &scan.runs[field.end];
+    let (from, lead, opener) = match field.sep {
+        Some(sep) => (scan.runs[sep].span.end, "", &scan.runs[sep]),
+        None => (end.span.start, SEPARATE, end),
+    };
+    let (open_at, close_at) = (opener.para?, end.para?);
+    let (open, close) = (&scan.paras[open_at], &scan.paras[close_at]);
+    let nested = opener.parent != open.id || end.parent != close.id || open.parent != close.parent;
+    let one_run = field.sep.is_none() && field.begin == field.end;
+    (!nested && !one_run && from <= end.span.start).then_some(Bounds {
+        from,
+        lead,
+        open: open_at,
+        close: close_at,
+    })
+}
+
+/// Whether the entries of `field` hold anything a rewrite would lose: a content control, a
+/// drawing, a note or comment mark, or a field that is locked or not one Word generates there.
+pub(crate) fn holds_protected(xml: &str, scan: &StoryScan, field: &RawField) -> bool {
+    const HELD: [&str; 8] = [
+        ":sdt>",
+        ":drawing>",
+        ":pict>",
+        ":object>",
+        ":AlternateContent>",
+        ":footnoteReference ",
+        ":endnoteReference ",
+        ":commentReference ",
+    ];
+    let (span, inner) = (field.span(scan), &xml[field.span(scan)]);
+    let generated = |f: &RawField| match &f.kind {
+        FieldKind::PageRef { .. } => true,
+        FieldKind::Other(name) => name == "HYPERLINK",
+        _ => false,
+    };
+    let mut nested = scan
+        .fields
+        .iter()
+        .filter(|f| f.at > span.start && f.at < span.end);
+    HELD.iter().any(|tag| inner.contains(tag)) || nested.any(|f| f.locked || !generated(f))
+}
+
+/// The insertion points of a bookmark around the content of `heading`.
+fn bookmark_points(xml: &str, heading: &ParaScan) -> (usize, usize) {
+    let close_tag = xml[heading.span.clone()].rfind("</");
+    let stop = heading.span.start + close_tag.unwrap_or(heading.span.len());
+    (heading.head_end(), stop)
+}
+
+fn heading<'s>(scan: &'s StoryScan, path: &str) -> Option<&'s ParaScan> {
+    scan.paras.iter().find(|p| p.tracked && p.path == path)
+}
+
+/// The first heading whose new bookmark would start or end inside a locked content control.
+pub(crate) fn locked_heading<'e>(
+    xml: &str,
+    scan: &StoryScan,
+    entries: &'e [TocEntryInput],
+    locked: &[Range<usize>],
+) -> Option<&'e str> {
+    entries.iter().find_map(|entry| {
+        let (name, path) = (entry.bookmark.as_ref()?, entry.heading_path.as_deref()?);
+        if scan.bookmarks.iter().any(|b| b.name == *name) {
+            return None;
+        }
+        let (start, stop) = bookmark_points(xml, heading(scan, path)?);
+        let hit = point_in_locked_sdt(locked, start) || point_in_locked_sdt(locked, stop);
+        hit.then_some(path)
+    })
+}
+
 pub(crate) fn build_patch(
     doc: &DocxDocument,
     entries: &[TocEntryInput],
     opts: &EditOptions,
 ) -> Result<PackagePatch, DocxError> {
     crate::protection::check_rewrite_allowed(doc.protection(), opts, "toc update")?;
+    let part = doc.main_part.as_str();
+    let xml = doc.package.read_part_xml_utf8(part)?;
+    let scan = scan_story(part, &xml, "body", "/body")?;
+    let field =
+        locate(&scan).ok_or_else(|| invalid("document has no existing TOC field to update"))?;
+    let locked = locked_content_ranges(&xml, part, EditRoot::Body)?;
+    if let Some(path) = locked_heading(&xml, &scan, entries, &locked) {
+        return Err(invalid(format!(
+            "{path}: the heading's bookmark would go inside a content control locked against content changes (w:lock)"
+        )));
+    }
+    let mut patch = PackagePatch::default();
+    let xml = rewrite(doc, &xml, &scan, field, entries, false, &mut patch)?;
+    patch.replace(part, xml.into_bytes());
+    if opts.strip_signatures && doc.outline.digitally_signed {
+        patch.strip_signatures();
+    }
+    crate::protection::strip_if_forced(doc, opts, &mut patch)?;
+    Ok(patch)
+}
+
+/// The main part `xml` with `entries` as the result of its TOC `field` and a bookmark around each
+/// heading that needs one; missing TOC styles go into `patch`. `clear_dirty` takes the field's
+/// w:dirty mark off.
+pub(crate) fn rewrite(
+    doc: &DocxDocument,
+    xml: &str,
+    scan: &StoryScan,
+    field: &RawField,
+    entries: &[TocEntryInput],
+    clear_dirty: bool,
+    patch: &mut PackagePatch,
+) -> Result<String, DocxError> {
     for (i, entry) in entries.iter().enumerate() {
         let texts = [
             Some(&entry.text),
@@ -155,35 +276,15 @@ pub(crate) fn build_patch(
             )));
         }
     }
-    let part = doc.main_part.as_str();
-    let xml = doc.package.read_part_xml_utf8(part)?;
-    let scan = scan_story(part, &xml, "body", "/body")?;
-    let field =
-        locate(&scan).ok_or_else(|| invalid("document has no existing TOC field to update"))?;
-    let toc = info(&scan, field);
+    let toc = info(scan, field);
 
-    // What is replaced: from the end of the separate run to the start of the end run. That is
-    // well formed only when both runs are direct children of sibling paragraphs.
-    let layout = || {
+    let bounds = bounds(scan, field).ok_or_else(|| {
         invalid("the TOC field's separate and end marks are not in runs directly inside sibling paragraphs; nothing written")
-    };
-    let end = &scan.runs[field.end];
-    let (from, lead, opener) = match field.sep {
-        Some(sep) => (scan.runs[sep].span.end, "", &scan.runs[sep]),
-        None => (end.span.start, SEPARATE, end),
-    };
-    let (Some(open_at), Some(close_at)) = (opener.para, end.para) else {
-        return Err(layout());
-    };
-    let (open, close) = (&scan.paras[open_at], &scan.paras[close_at]);
-    let nested = opener.parent != open.id || end.parent != close.id || open.parent != close.parent;
-    let one_run = field.sep.is_none() && field.begin == field.end;
-    if nested || one_run || from > end.span.start {
-        return Err(layout());
-    }
+    })?;
+    let (from, end) = (bounds.from, &scan.runs[field.end]);
+    let (open, close) = (&scan.paras[bounds.open], &scan.paras[bounds.close]);
 
-    let mut patch = PackagePatch::default();
-    let style_ids = toc_styles(doc, entries, &mut patch)?;
+    let style_ids = toc_styles(doc, entries, patch)?;
     let section = &doc.sections[0];
     let margins = section.margins.left_twips + section.margins.right_twips;
     let tab = match section.width_twips.saturating_sub(margins) {
@@ -205,7 +306,7 @@ pub(crate) fn build_patch(
 
     // The opening paragraph keeps begin, instruction and separate and shows the first entry;
     // every later entry is a paragraph of its own; the closing paragraph holds the end run.
-    let mut result = lead.to_string();
+    let mut result = bounds.lead.to_string();
     for (i, entry) in entries.iter().enumerate() {
         if i > 0 {
             result.push_str("</w:p><w:p>");
@@ -213,13 +314,15 @@ pub(crate) fn build_patch(
         }
         result.push_str(&entry_xml(entry, toc.use_hyperlinks));
     }
-    if open_at != close_at {
+    if bounds.open != bounds.close {
         result.push_str("</w:p>");
         result.push_str(&xml[close.span.start..close.head_end()]);
     } else if !entries.is_empty() {
         result.push_str("</w:p><w:p>");
     }
     let mut edits = vec![(from..end.span.start, result)];
+    let dirty = field.dirty.clone().filter(|_| clear_dirty);
+    edits.extend(dirty.map(|range| (range, String::new())));
     if let Some(first) = entries.first() {
         let old = open.ppr.clone().map(|r| &xml[r]).unwrap_or_default();
         if !old.contains(&style(first.level)) && !old.contains("<w:sectPr") {
@@ -241,16 +344,14 @@ pub(crate) fn build_patch(
         if !names.insert(name) {
             continue;
         }
-        let heading = scan.paras.iter().find(|p| p.tracked && p.path == *path);
-        let heading = heading.ok_or_else(|| DocxError::TargetNotFound(path.clone()))?;
+        let heading = heading(scan, path).ok_or_else(|| DocxError::TargetNotFound(path.clone()))?;
         let in_toc = heading.span.start < end.span.start && from < heading.span.end;
         if heading.empty || in_toc {
             return Err(invalid(format!(
                 "{path}: a heading to bookmark must have content and lie outside the TOC"
             )));
         }
-        let (start, close_tag) = (heading.head_end(), xml[heading.span.clone()].rfind("</"));
-        let stop = heading.span.start + close_tag.unwrap_or(heading.span.len());
+        let (start, stop) = bookmark_points(xml, heading);
         let name = esc_attr(name);
         let opening = format!(r#"<w:bookmarkStart w:id="{next_id}" w:name="{name}"/>"#);
         let closing = format!(r#"<w:bookmarkEnd w:id="{next_id}"/>"#);
@@ -262,12 +363,7 @@ pub(crate) fn build_patch(
         next_id += 1;
     }
 
-    patch.replace(part, crate::edit::splice(&xml, edits).into_bytes());
-    if opts.strip_signatures && doc.outline.digitally_signed {
-        patch.strip_signatures();
-    }
-    crate::protection::strip_if_forced(doc, opts, &mut patch)?;
-    Ok(patch)
+    Ok(crate::edit::splice(xml, edits))
 }
 
 /// The runs of one entry: its text, a tab and the page number. Under \h an entry with a
