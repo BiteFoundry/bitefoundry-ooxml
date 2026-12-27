@@ -20,7 +20,7 @@ const STRICT_REL_NS: &str = "http://purl.oclc.org/ooxml/officeDocument/relations
 pub enum RelationshipIssueKind {
     /// Two relationships of one `.rels` part have the same `Id`.
     DuplicateRelId,
-    /// An internal relationship points to a part the package does not have.
+    /// An internal relationship points to a part the package does not have, or has no `Target`.
     MissingTargetPart,
     /// An `r:id`, `r:embed` or `r:link` names an id its part's `.rels` does not declare.
     UndeclaredRelRef,
@@ -46,7 +46,8 @@ pub struct RelationshipIssue {
     /// The `.rels` part of `source_part`, whether or not the package has it.
     pub rels_part: String,
     pub rel_id: String,
-    /// `Target` as written; `None` for an undeclared reference.
+    /// `Target` as written, empty when the relationship has none; `None` for an undeclared
+    /// reference.
     pub target: Option<String>,
     /// Qualified name of the referring attribute (`r:embed`), for an undeclared reference.
     pub attribute: Option<String>,
@@ -110,7 +111,8 @@ impl OpcPackage {
     /// (each non-empty `r:id`, `r:embed` and `r:link` declared), without opening the document the
     /// package holds. An external relationship counts as declared and its target is not looked
     /// up; an empty `r:id=""`, as PowerPoint's built-in actions have, refers to nothing. An
-    /// undeclared id is reported once per part. Fails only on a part that is not well-formed.
+    /// undeclared id is reported once per part. Fails only on a part that is not well-formed;
+    /// legacy VML, which Office itself writes with unclosed HTML tags, is read past such faults.
     pub fn audit_relationships(&self) -> Result<Vec<RelationshipIssue>, OpcError> {
         let names = self.entry_names();
         let parts: HashSet<String> = names.iter().map(|n| part_key(n)).collect();
@@ -134,12 +136,13 @@ impl OpcPackage {
                     issues.push(issue(RelationshipIssueKind::DuplicateRelId));
                 }
                 // a bare `#fragment` is a place in the source part itself
-                let target = rel.target.split('#').next().unwrap_or_default();
-                if is_external(&rel) || target.is_empty() {
+                if is_external(&rel) || rel.target.starts_with('#') {
                     continue;
                 }
-                let found = resolve_rel_target(&source, target)
-                    .is_ok_and(|part| parts.contains(&part_key(&part)));
+                let target = rel.target.split('#').next().unwrap_or_default();
+                let found = !target.is_empty()
+                    && resolve_rel_target(&source, target)
+                        .is_ok_and(|part| parts.contains(&part_key(&part)));
                 if !found {
                     issues.push(issue(RelationshipIssueKind::MissingTargetPart));
                 }
@@ -179,13 +182,21 @@ fn undeclared(
     {
         return Ok(Vec::new());
     }
+    let vml = part.to_ascii_lowercase().ends_with(".vml");
     let mut reader = NsReader::from_reader(xml);
+    if vml {
+        // Office itself writes legacy VML that is not well-formed XML (`<br>`)
+        let config = reader.config_mut();
+        config.check_end_names = false;
+        config.allow_unmatched_ends = true;
+        config.allow_dangling_amp = true;
+    }
     let (mut seen, mut found) = (BTreeSet::new(), Vec::new());
     loop {
         let event = match reader.read_event() {
             Ok(event) => event,
-            // Office itself writes legacy VML that is not well-formed XML (`<br>`)
-            Err(_) if part.to_ascii_lowercase().ends_with(".vml") => return Ok(found),
+            // after a fault it cannot read past, the reader gives `Eof`
+            Err(_) if vml => continue,
             Err(err) => return Err(xml_error(part, err)),
         };
         let (Event::Start(e) | Event::Empty(e)) = &event else {
@@ -195,8 +206,16 @@ fn undeclared(
                 _ => continue,
             }
         };
-        for attr in e.attributes() {
-            let attr = attr.map_err(|err| xml_error(part, err))?;
+        let mut attributes = e.attributes();
+        if vml {
+            attributes = e.html_attributes();
+        }
+        for attr in attributes {
+            let attr = match attr {
+                Ok(attr) => attr,
+                Err(_) if vml => continue,
+                Err(err) => return Err(xml_error(part, err)),
+            };
             if !matches!(attr.key.local_name().as_ref(), "id" | "embed" | "link") {
                 continue;
             }

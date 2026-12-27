@@ -149,22 +149,26 @@ fn label(raw: &str, part: &str) -> Result<Option<String>, DocxError> {
     Ok(Some(text).filter(|t| !t.is_empty()))
 }
 
-/// The points a data source (`c:cat`, `c:val`, ...) caches, each at its index; the innermost
-/// level of multi-level categories.
+/// The points a data source (`c:cat`, `c:val`, ...) caches, each at its index and as many as its
+/// `c:ptCount` says; the innermost level of multi-level categories.
 fn cached(raw: &str, part: &str) -> Result<Vec<String>, DocxError> {
+    const MAX_POINTS: usize = 1 << 20;
     let (mut raw, mut kids) = (raw, children(raw, part)?);
+    // multi-level categories have it beside their levels
+    let mut count = 0;
     while let Some(k) = kids.iter().find(|k| {
         let name = k.name.as_str();
         name.ends_with("Ref") || name.ends_with("Cache") || name.ends_with("Lit") || name == "lvl"
     }) {
         raw = &raw[k.range.clone()];
         kids = children(raw, part)?;
+        let stated = child(&kids, "ptCount").and_then(|k| k.attr("val")?.parse().ok());
+        count = stated.filter(|n| *n <= MAX_POINTS).unwrap_or(count);
     }
-    let mut out = Vec::new();
+    let mut out = vec![String::new(); count];
     for k in kids.iter().filter(|k| k.name == "pt") {
-        // a part cannot hold more points than it has bytes
         let index = k.attr("idx").and_then(|v| v.parse::<usize>().ok());
-        let Some(index) = index.filter(|i| *i < 1 << 20) else {
+        let Some(index) = index.filter(|i| *i < MAX_POINTS) else {
             continue;
         };
         if out.len() <= index {

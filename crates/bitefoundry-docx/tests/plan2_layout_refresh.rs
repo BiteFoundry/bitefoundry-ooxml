@@ -343,3 +343,155 @@ fn a_toc_is_rewritten_unless_it_holds_something_protected() {
         PreservedTocReason::NoEntries
     );
 }
+
+#[test]
+fn only_the_references_a_toc_generates_are_replaced() {
+    let toc = |switches: &str, instr: &str| {
+        let old = field(&format!("TOC {switches}"), "@", "");
+        let old = old.replace("<w:r><w:t>@</w:t></w:r>", &field(instr, "1", ""));
+        let marks = r#"<w:bookmarkStart w:id="4" w:name="Intro"/><w:r><w:t>One</w:t></w:r><w:bookmarkEnd w:id="4"/>"#;
+        document(&(para(&old) + &para(marks)), &[], &[])
+    };
+    let generated = [
+        r"PAGEREF _Toc9 \h",
+        r#"HYPERLINK \l "_Toc9""#,
+        r"PAGEREF Heading1 \h",
+    ];
+    let manual = [
+        "PAGEREF Intro",
+        r"PAGEREF Intro \h",
+        "PAGEREF _Toc9",
+        r#"HYPERLINK \l "Intro""#,
+        r#"HYPERLINK "https://example.com""#,
+        r#"HYPERLINK "https://example.com" \l "_Toc9""#,
+    ];
+    let values = toc_values(&[entry("One", "Heading1", "/body/p[2]")]);
+    let all = generated.iter().chain(&manual);
+    let cases = all.clone().map(|i| (r"\o", i));
+    for (switches, instr) in cases.chain(all.map(|i| (r"\o \h", i))) {
+        let doc = toc(switches, instr);
+        let (out, outcome) = refresh(&doc, &values);
+        if switches.contains(r"\h") && generated.contains(instr) {
+            assert_eq!(outcome.toc_entries, Some(1), "{switches} {instr}");
+            assert!(outcome.preserved_tocs.is_empty());
+        } else {
+            let [kept] = outcome.preserved_tocs.as_slice() else {
+                panic!("{switches} {instr}")
+            };
+            assert_eq!(kept.reason, PreservedTocReason::ProtectedContent);
+            assert_eq!(text(&out, MAIN), text(&doc, MAIN));
+        }
+    }
+}
+
+#[test]
+fn a_header_with_another_prefix_gets_runs_it_declares() {
+    // element and attribute prefix, with what declares them
+    let spellings = [
+        ("x:", "x:", format!(r#"xmlns:x="{W}""#)),
+        ("", "a:", format!(r#"xmlns="{W}" xmlns:a="{W}""#)),
+        ("", "", format!(r#"xmlns="{W}""#)),
+    ];
+    for (tag, attr, declared) in spellings {
+        let respell = |xml: &str| {
+            let xml = xml.replace("</w:", &format!("</{tag}"));
+            let xml = xml.replace("<w:", &format!("<{tag}"));
+            xml.replace(" w:", &format!(" {attr}"))
+        };
+        // no separate run, a complex field, and simple fields with and without content
+        let bare = r#"<w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r><w:r><w:instrText>PAGE</w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
+        let simple = r#"<w:fldSimple w:instr="PAGE" w:dirty="1"><w:r><w:t>0</w:t></w:r></w:fldSimple><w:fldSimple w:instr="PAGE" w:dirty="1"/>"#;
+        let inner = para(&(field("PAGE", "0", "") + bare + simple));
+        let header = respell(&format!("<w:hdr @>{inner}</w:hdr>")).replace('@', &declared);
+        let doc = document(
+            r#"<w:p/><w:sectPr><w:headerReference w:type="default" r:id="rId1"/></w:sectPr>"#,
+            &[("rId1", "header", "header1.xml")],
+            &[("word/header1.xml", &header)],
+        );
+        assert_eq!(doc.fields().iter().filter(|f| f.dirty).count(), 4);
+        let page = StoryPageValues {
+            page: Some("i\tv".into()),
+            num_pages: None,
+        };
+        let values = LayoutFieldValues {
+            stories: BTreeMap::from([("word/header1.xml".into(), page)]),
+            ..Default::default()
+        };
+        let (out, outcome) = refresh(&doc, &values);
+        assert_eq!(outcome.updated, 4);
+        assert_eq!(results(&out), [("i\tv", false); 4]);
+        let xml = text(&out, "word/header1.xml");
+        assert!(!xml.contains("w:") && !xml.contains("dirty"), "{xml}");
+        assert_eq!(xml.matches(&format!("<{tag}tab/>")).count(), 4);
+        assert_eq!(xml.matches(r#"fldCharType="separate""#).count(), 2);
+        let (_, outcome) = refresh(&out, &values);
+        assert_eq!((outcome.updated, outcome.unchanged), (0, 4));
+    }
+}
+
+#[test]
+fn a_foreign_dirty_attribute_is_not_the_mark() {
+    let page = r#"<w:fldSimple xmlns:q="urn:q" q:dirty="true" w:instr="NUMPAGES" w:dirty="false"><w:r><w:t>0</w:t></w:r></w:fldSimple>"#;
+    let doc = document(&para(page), &[], &[]);
+    assert!(!doc.fields()[0].dirty);
+    let values = LayoutFieldValues {
+        num_pages: Some("2".into()),
+        ..Default::default()
+    };
+    let main = text(&refresh(&doc, &values).0, MAIN);
+    assert!(main.contains(r#"q:dirty="true" w:instr="NUMPAGES"><w:r>"#));
+}
+
+#[test]
+fn a_toc_is_rewritten_with_the_prefixes_of_its_parts() {
+    let body = para(&field(r"TOC \o \h", "old", "")) + "<w:p><w:r><w:t>One</w:t></w:r></w:p>";
+    let styles = format!(
+        r#"<y:styles xmlns:y="{W}"><y:style y:type="paragraph" y:styleId="Mine"><y:name y:val="TOC 1"/></y:style></y:styles>"#
+    );
+    let doc = document(
+        &body,
+        &[("rId1", "styles", "styles.xml")],
+        &[("word/styles.xml", &styles)],
+    );
+    let respelled = text(&doc, MAIN)
+        .replace("xmlns:w=", "xmlns:x=")
+        .replace("<w:", "<x:")
+        .replace("</w:", "</x:")
+        .replace(" w:", " x:");
+    let mut patch = PackagePatch::default();
+    patch.replace(MAIN, respelled.into_bytes());
+    let package = OpcPackage::from_bytes(doc.source_bytes().to_vec(), OpcConfig::default());
+    let bytes = package.unwrap().save_patched_to_bytes(&patch).unwrap();
+    let doc = DocxDocument::from_bytes(bytes, OpcConfig::default()).unwrap();
+
+    let mut entries = vec![entry("One", "_Toc_bf_1", "/body/p[2]"); 2];
+    entries[1].level = 2;
+    let (out, outcome) = refresh(&doc, &toc_values(&entries));
+    assert_eq!(outcome.toc_entries, Some(2));
+    let main = text(&out, MAIN);
+    assert!(!main.contains("w:") && !main.contains("dirty"), "{main}");
+    assert!(main.contains(r#"<x:pStyle x:val="Mine"/>"#));
+    assert_eq!(results(&out)[0], ("One\t3\nOne\t3", false));
+    assert_eq!(out.bookmarks()[0].text, "One");
+    let styles = text(&out, "word/styles.xml");
+    assert!(!styles.contains("w:"));
+    assert!(styles.contains(r#"<y:style y:type="paragraph" y:styleId="TOC2">"#));
+}
+
+#[test]
+fn a_seq_switch_outside_ascii_is_reported() {
+    let doc = document(
+        &paras(&[(r"SEQ Figure \한", "7"), (r"SEQ Figure \한 é", "8")]),
+        &[],
+        &[],
+    );
+    let (out, outcome) = refresh(&doc, &LayoutFieldValues::default());
+    assert_eq!(results(&out), [("7", true), ("8", true)]);
+    assert_eq!(text(&out, MAIN), text(&doc, MAIN));
+    let switches: Vec<_> = outcome
+        .unsupported_switches
+        .iter()
+        .map(|u| u.switches.join("|"))
+        .collect();
+    assert_eq!(switches, [r"\한", r"\한 é"]);
+}

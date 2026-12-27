@@ -4,11 +4,13 @@
 //! page-number formats. The scan here also carries the byte spans mail merge and the TOC updater
 //! patch.
 
-use crate::reader::{attr, decode_ref, next, xml_reader, Mark, Ns, Tracker};
+use crate::reader::{attr, decode_ref, next, xml_reader, Mark, Ns, Tracker, WML_NS};
 use crate::types::{DocxError, HeaderFooterKind, SectionSetup};
 use crate::{comments, edit, BookmarkItem, DocxDocument, EditOptions};
 use bitefoundry_opc::{xml_escape_text, OpcPackage, PackagePatch};
 use quick_xml::events::{BytesStart, Event};
+use quick_xml::name::{Namespace, ResolveResult};
+use quick_xml::reader::NsReader;
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -281,8 +283,71 @@ impl RawField {
     }
 }
 
+/// How a part writes WordprocessingML names: the prefix, colon included, of its elements and of
+/// their attributes. Generated markup uses the same, as no other prefix need be declared.
+pub(crate) struct Wml {
+    pub(crate) tag: String,
+    pub(crate) attr: String,
+}
+
+impl Default for Wml {
+    fn default() -> Self {
+        let w = || "w:".to_string();
+        Wml {
+            tag: w(),
+            attr: w(),
+        }
+    }
+}
+
+impl Wml {
+    /// What `root`, a WordprocessingML element, uses.
+    fn of(root: &BytesStart) -> Self {
+        let name = root.name();
+        if let Some(prefix) = name.prefix() {
+            let w = format!("{}:", prefix.as_ref());
+            return Wml {
+                tag: w.clone(),
+                attr: w,
+            };
+        }
+        // a default namespace does not cover attributes
+        let declared = root.attributes().flatten().find_map(|a| {
+            let prefix = a.key.as_ref().strip_prefix("xmlns:")?;
+            (*a.value == *WML_NS).then(|| format!("{prefix}:"))
+        });
+        Wml {
+            tag: String::new(),
+            attr: declared.unwrap_or_default(),
+        }
+    }
+
+    /// What the root element of `xml` uses.
+    pub(crate) fn of_part(xml: &str, part: &str) -> Result<Self, DocxError> {
+        let mut reader = xml_reader(xml);
+        loop {
+            match next(&mut reader, part)? {
+                (Ns::W, Event::Start(e) | Event::Empty(e)) => return Ok(Self::of(&e)),
+                (_, Event::Eof) => return Ok(Self::default()),
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn separate(&self) -> String {
+        let (w, a) = (&self.tag, &self.attr);
+        format!(r#"<{w}r><{w}fldChar {a}fldCharType="separate"/></{w}r>"#)
+    }
+
+    /// [`run_xml`] with these names.
+    pub(crate) fn run(&self, rpr: &str, text: &str) -> String {
+        run_with(&self.tag, rpr, text)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct StoryScan {
+    pub(crate) wml: Wml,
     pub(crate) runs: Vec<RunSpan>,
     pub(crate) paras: Vec<ParaScan>,
     /// in document order, an outer field before the fields nested in it
@@ -328,6 +393,25 @@ struct Walk<'x> {
     runs: Vec<usize>,
     open: Vec<OpenField>,
     bookmarks: Vec<usize>,
+    /// the dirty mark of the element being opened
+    dirty: Option<(Range<usize>, bool)>,
+}
+
+/// The w:dirty attribute of `e`, whatever its prefix, with the space before it, and whether it
+/// is on.
+fn dirty_mark(reader: &NsReader<&[u8]>, xml: &str, e: &BytesStart) -> Option<(Range<usize>, bool)> {
+    let mark = e.attributes().flatten().find(|a| {
+        let foreign = matches!(
+            reader.resolver().resolve_attribute(a.key).0,
+            ResolveResult::Bound(Namespace(ns)) if ns != WML_NS
+        );
+        a.key.local_name().as_ref() == "dirty" && !foreign
+    })?;
+    // The slice reader borrows both key and raw value from the original XML.
+    let start = xml.substr_range(mark.key.as_ref())?.start;
+    let end = xml.substr_range(&mark.value)?.end + 1;
+    let on = matches!(&*mark.value, "1" | "true" | "on");
+    Some((xml[..start].trim_end().len()..end, on))
 }
 
 /// Scans one story part. root is the local name of the element that holds its blocks (body,
@@ -355,7 +439,9 @@ pub(crate) fn scan_story(
         runs: Vec::new(),
         open: Vec::new(),
         bookmarks: Vec::new(),
+        dirty: None,
     };
+    let mut wml = None;
     loop {
         let start = reader.buffer_position() as usize + bom;
         let (ns, event) = next(&mut reader, part)?;
@@ -369,6 +455,12 @@ pub(crate) fn scan_story(
                     _ => None,
                 };
                 let empty = matches!(event, Event::Empty(_));
+                if ns == Ns::W {
+                    wml.get_or_insert_with(|| Wml::of(e));
+                    if matches!(local, "fldChar" | "fldSimple") {
+                        walk.dirty = dirty_mark(&reader, xml, e);
+                    }
+                }
                 walk.start(ns, local, e, span.clone(), empty, path);
                 if empty {
                     walk.end(span);
@@ -384,6 +476,7 @@ pub(crate) fn scan_story(
         }
     }
     let mut scan = walk.scan;
+    scan.wml = wml.unwrap_or_default();
     for item in &mut scan.bookmarks {
         item.text.truncate(item.text.trim_end_matches('\n').len());
     }
@@ -494,7 +587,7 @@ impl Walk<'_> {
                     self.mark("<w:fldChar>".to_string(), empty, in_run)
                 }
                 "fldSimple" => {
-                    let mut raw = RawField::new(self.xml, e, span.start, para);
+                    let mut raw = RawField::new(e, self.dirty.take(), span.start, para);
                     raw.instr = attr(e, "instr").unwrap_or_default();
                     raw.simple = Some(SimpleSpan {
                         open: span.clone(),
@@ -634,7 +727,8 @@ impl Walk<'_> {
         let para = self.paras.last().copied();
         match attr(e, "fldCharType").as_deref() {
             Some("begin") => {
-                let mut raw = RawField::new(self.xml, e, self.scan.runs[run].span.start, para);
+                let at = self.scan.runs[run].span.start;
+                let mut raw = RawField::new(e, self.dirty.take(), at, para);
                 (raw.begin, raw.end) = (run, run);
                 self.open.push(OpenField {
                     raw,
@@ -736,22 +830,17 @@ impl Walk<'_> {
 }
 
 impl RawField {
-    fn new(xml: &str, e: &BytesStart, at: usize, start_para: Option<usize>) -> Self {
-        // The slice reader borrows both key and raw value from the original XML.
-        let dirty = e
-            .attributes()
-            .flatten()
-            .find(|a| a.key.as_ref() == "w:dirty")
-            .and_then(|a| {
-                let start = xml.substr_range(a.key.as_ref())?.start;
-                let end = xml.substr_range(&a.value)?.end + 1;
-                Some(xml[..start].trim_end().len()..end)
-            });
+    fn new(
+        e: &BytesStart,
+        dirty: Option<(Range<usize>, bool)>,
+        at: usize,
+        start_para: Option<usize>,
+    ) -> Self {
         let on = |name| matches!(attr(e, name).as_deref(), Some("1" | "true" | "on"));
         RawField {
             locked: on("fldLock"),
-            dirty,
-            is_dirty: on("dirty"),
+            is_dirty: dirty.as_ref().is_some_and(|d| d.1),
+            dirty: dirty.map(|d| d.0),
             plain_result: true,
             at,
             kind: FieldKind::Other(String::new()),
@@ -887,7 +976,7 @@ pub(crate) fn result_edit(
         range.map_or("", |r| &xml[r])
     };
     if let Some(simple) = &field.simple {
-        let run = run_xml(rpr(field.result_run), value);
+        let run = scan.wml.run(rpr(field.result_run), value);
         if !simple.empty {
             return Ok((simple.open.end..simple.close_start, run));
         }
@@ -896,7 +985,9 @@ pub(crate) fn result_edit(
         return Ok((simple.open.clone(), format!("{open}>{run}</{name}>")));
     }
     let (begin, end) = (&scan.runs[field.begin], &scan.runs[field.end]);
-    let run = run_xml(rpr(field.result_run.or(field.instr_run)), value);
+    let run = scan
+        .wml
+        .run(rpr(field.result_run.or(field.instr_run)), value);
     let unsupported = || {
         let path = field.start_para.map(|p| scan.paras[p].path.as_str());
         DocxError::InvalidEdit(format!(
@@ -911,7 +1002,7 @@ pub(crate) fn result_edit(
         }
         None if begin.span.end <= end.span.start => {
             let at = end.span.start;
-            Ok((at..at, format!("{SEPARATE}{run}")))
+            Ok((at..at, scan.wml.separate() + &run))
         }
         _ => Err(unsupported()),
     }
@@ -1189,28 +1280,32 @@ pub(crate) fn esc_attr(s: &str) -> String {
 /// A run showing text with the given <w:rPr> source (or none); each line feed becomes a
 /// <w:br/> and each tab a <w:tab/>.
 pub(crate) fn run_xml(rpr: &str, text: &str) -> String {
+    run_with("w:", rpr, text)
+}
+
+fn run_with(w: &str, rpr: &str, text: &str) -> String {
     let text = text.replace("\r\n", "\n");
-    let mut out = format!("<w:r>{rpr}");
+    let mut out = format!("<{w}r>{rpr}");
     let mut rest = text.as_str();
     loop {
         let cut = rest.find(['\n', '\t']);
         let piece = &rest[..cut.unwrap_or(rest.len())];
         if !piece.is_empty() || text.is_empty() {
-            out.push_str("<w:t xml:space=\"preserve\">");
-            out.push_str(&xml_escape_text(piece));
-            out.push_str("</w:t>");
+            let piece = xml_escape_text(piece);
+            out.push_str(&format!(r#"<{w}t xml:space="preserve">{piece}</{w}t>"#));
         }
         let Some(at) = cut else {
             break;
         };
-        out.push_str(if rest[at..].starts_with('\n') {
-            "<w:br/>"
+        let mark = if rest[at..].starts_with('\n') {
+            "br"
         } else {
-            "<w:tab/>"
-        });
+            "tab"
+        };
+        out.push_str(&format!("<{w}{mark}/>"));
         rest = &rest[at + 1..];
     }
-    out + "</w:r>"
+    out + &format!("</{w}r>")
 }
 
 // ---- evaluators ----
