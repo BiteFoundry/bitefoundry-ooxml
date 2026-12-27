@@ -428,3 +428,55 @@ fn images_and_styles_are_reported_as_written() {
         ]
     );
 }
+
+#[test]
+fn trailing_gaps_of_a_series_are_kept() {
+    let doc = document("<w:p/>", &[], &[]);
+    let one = InsertChartSpec {
+        kind: ChartKind::Line,
+        series: vec![InsertChartSeries {
+            name: "A".into(),
+            categories: strings(&["p", "q"]),
+            x_values: Vec::new(),
+            values: strings(&["1", ""]),
+        }],
+        ..InsertChartSpec::default()
+    };
+    let (out, _) = apply(&doc, insert("/body/p[1]", None, one)).unwrap();
+    let details = out.chart_details().unwrap();
+    let series = &details[0].plots[0].series[0];
+    assert_eq!(series.values, [Some(1.0), None]);
+    assert_eq!(series.categories, ["p", "q"]);
+}
+
+#[test]
+fn a_cache_has_as_many_points_as_it_says_and_keeps_sparse_ones_in_place() {
+    const C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+    let read = |cat: &str, val: &str| {
+        let part = format!(
+            r#"<c:chartSpace xmlns:c="{C}"><c:chart><c:plotArea><c:lineChart><c:ser><c:cat>{cat}</c:cat><c:val><c:numRef><c:f>S!A1</c:f><c:numCache>{val}</c:numCache></c:numRef></c:val></c:ser></c:lineChart></c:plotArea></c:chart></c:chartSpace>"#
+        );
+        let chart = drawing(C, r#"<c:chart r:id="rId1"/>"#);
+        let doc = document(
+            &format!("<w:p><w:r>{chart}</w:r></w:p>"),
+            &[("rId1", "chart", "charts/chart1.xml")],
+            &[("word/charts/chart1.xml", &part)],
+        );
+        let mut details = doc.chart_details().unwrap();
+        details[0].plots[0].series.remove(0)
+    };
+    let levels = r#"<c:multiLvlStrRef><c:multiLvlStrCache><c:ptCount val="3"/><c:lvl><c:pt idx="1"><c:v>in</c:v></c:pt></c:lvl><c:lvl><c:pt idx="0"><c:v>out</c:v></c:pt></c:lvl></c:multiLvlStrCache></c:multiLvlStrRef>"#;
+    let sparse = r#"<c:ptCount val="4"/><c:pt idx="2"><c:v>7</c:v></c:pt>"#;
+    let series = read(levels, sparse);
+    assert_eq!(series.categories, ["", "in", ""]);
+    assert_eq!(series.values, [None, None, Some(7.0), None]);
+    // a count that is too low, absurd or absent leaves the points there are
+    for count in [
+        r#"<c:ptCount val="1"/>"#,
+        r#"<c:ptCount val="99999999999"/>"#,
+        "",
+    ] {
+        let val = format!(r#"{count}<c:pt idx="1"><c:v>7</c:v></c:pt>"#);
+        assert_eq!(read("", &val).values, [None, Some(7.0)]);
+    }
+}

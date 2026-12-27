@@ -104,3 +104,47 @@ fn a_part_without_rels_and_real_fixtures() {
     }
     assert!(opened > 0);
 }
+
+#[test]
+fn an_absent_or_empty_target_is_missing_but_a_fragment_is_not() {
+    let list = rels(&[
+        ("rId1", "@", false),
+        ("rId2", "", false),
+        ("rId3", "#anchor", false),
+        ("rId4", "", true),
+    ]);
+    let list = list.replace(r#" Target="@""#, "");
+    assert_eq!(
+        audit("", &list, &[]),
+        [
+            issue(Kind::MissingTargetPart, "rId1"),
+            issue(Kind::MissingTargetPart, "rId2"),
+        ]
+    );
+}
+
+#[test]
+fn legacy_vml_is_read_past_unclosed_html() {
+    let vml = |inner: &str| {
+        format!(
+            r#"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:r="{REL}"><v:shape><v:textbox>{inner}</v:textbox></v:shape><v:shape><v:imagedata r:id="rId9"/></v:shape></xml>"#
+        )
+    };
+    for inner in [
+        "<div>a<br>b</div>",
+        "<font color=red size=1 size=2>a & b</font></br>",
+        "<p>a<p>b",
+    ] {
+        let vml = vml(inner);
+        let parts = [("xl/drawings/vmlDrawing1.vml", vml.as_bytes())];
+        let issues = OpcPackage::create(&parts).unwrap().audit_relationships();
+        let issues = issues.unwrap();
+        assert_eq!(issues.len(), 1, "{inner}");
+        assert_eq!(issues[0].kind, Kind::UndeclaredRelRef);
+        assert_eq!(issues[0].rel_id, "rId9");
+    }
+    // any other part still has to be well-formed
+    let xml = vml("<br>");
+    let package = OpcPackage::create(&[("a.xml", xml.as_bytes())]).unwrap();
+    assert!(package.audit_relationships().is_err());
+}

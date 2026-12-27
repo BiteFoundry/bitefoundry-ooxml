@@ -4,8 +4,8 @@
 //! field stay byte for byte.
 
 use crate::edit::EditRoot;
-use crate::fields::{esc_attr, has_switch, run_xml, scan_story, switch_arg, tokenize};
-use crate::fields::{FieldKind, ParaScan, RawField, StoryScan};
+use crate::fields::{esc_attr, has_switch, scan_story, switch_arg, tokenize};
+use crate::fields::{FieldKind, ParaScan, RawField, StoryScan, Wml, SEPARATE};
 use crate::fill::illegal_xml_char;
 use crate::page_setup::children;
 use crate::reader::related_part;
@@ -16,8 +16,6 @@ use bitefoundry_opc::PackagePatch;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::Path;
-
-const SEPARATE: &str = r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
 
 /// The first TOC field of the main part.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,8 +139,8 @@ pub(crate) fn update_save(
 /// What a new result replaces: from the end of the separate run to the start of the end run.
 pub(crate) struct Bounds {
     from: usize,
-    /// the separate run to write when the field has none
-    lead: &'static str,
+    /// whether the field has no separate run, so that one must be written
+    lead: bool,
     /// paragraphs the replaced part starts and ends in
     open: usize,
     close: usize,
@@ -153,8 +151,8 @@ pub(crate) struct Bounds {
 pub(crate) fn bounds(scan: &StoryScan, field: &RawField) -> Option<Bounds> {
     let end = &scan.runs[field.end];
     let (from, lead, opener) = match field.sep {
-        Some(sep) => (scan.runs[sep].span.end, "", &scan.runs[sep]),
-        None => (end.span.start, SEPARATE, end),
+        Some(sep) => (scan.runs[sep].span.end, false, &scan.runs[sep]),
+        None => (end.span.start, true, end),
     };
     let (open_at, close_at) = (opener.para?, end.para?);
     let (open, close) = (&scan.paras[open_at], &scan.paras[close_at]);
@@ -169,29 +167,53 @@ pub(crate) fn bounds(scan: &StoryScan, field: &RawField) -> Option<Bounds> {
 }
 
 /// Whether the entries of `field` hold anything a rewrite would lose: a content control, a
-/// drawing, a note or comment mark, or a field that is locked or not one Word generates there.
-pub(crate) fn holds_protected(xml: &str, scan: &StoryScan, field: &RawField) -> bool {
+/// drawing, a note or comment mark, or a field that is locked or not one generated there. Those
+/// are, under \h only, the PAGEREF \h and HYPERLINK \l to a heading's bookmark: one Word made
+/// (_Toc...) or one of `entries`.
+pub(crate) fn holds_protected(
+    xml: &str,
+    scan: &StoryScan,
+    field: &RawField,
+    entries: &[TocEntryInput],
+) -> bool {
     const HELD: [&str; 8] = [
-        ":sdt>",
-        ":drawing>",
-        ":pict>",
-        ":object>",
-        ":AlternateContent>",
-        ":footnoteReference ",
-        ":endnoteReference ",
-        ":commentReference ",
+        "sdt>",
+        "drawing>",
+        "pict>",
+        "object>",
+        "AlternateContent>",
+        "footnoteReference ",
+        "endnoteReference ",
+        "commentReference ",
     ];
     let (span, inner) = (field.span(scan), &xml[field.span(scan)]);
+    let held = |tag: &&str| {
+        let mut found = inner.match_indices(*tag);
+        found.any(|(at, _)| inner[..at].ends_with([':', '<', '/']))
+    };
+    let links = info(scan, field).use_hyperlinks;
+    let heading = |name: &str| {
+        let mut known = entries.iter().filter_map(|e| e.bookmark.as_deref());
+        name.starts_with("_Toc") || known.any(|b| b == name)
+    };
     let generated = |f: &RawField| match &f.kind {
-        FieldKind::PageRef { .. } => true,
-        FieldKind::Other(name) => name == "HYPERLINK",
+        FieldKind::PageRef {
+            bookmark,
+            hyperlink,
+        } => links && *hyperlink && heading(bookmark),
+        // an address before \l leads out of the document
+        FieldKind::Other(name) if name == "HYPERLINK" => {
+            let toks = tokenize(&f.instr);
+            let local = toks.get(1..2).is_some_and(|t| has_switch(t, "\\l"));
+            links && local && toks.get(2).is_some_and(|t| heading(&t.text))
+        }
         _ => false,
     };
     let mut nested = scan
         .fields
         .iter()
         .filter(|f| f.at > span.start && f.at < span.end);
-    HELD.iter().any(|tag| inner.contains(tag)) || nested.any(|f| f.locked || !generated(f))
+    HELD.iter().any(held) || nested.any(|f| f.locked || !generated(f))
 }
 
 /// The insertion points of a bookmark around the content of `heading`.
@@ -283,6 +305,10 @@ pub(crate) fn rewrite(
     })?;
     let (from, end) = (bounds.from, &scan.runs[field.end]);
     let (open, close) = (&scan.paras[bounds.open], &scan.paras[bounds.close]);
+    let (w, a) = (&scan.wml.tag, &scan.wml.attr);
+    // the tags written here pair with those of the opening paragraph
+    let p = xml[open.span.start + 1..].split([' ', '\t', '\r', '\n', '>']);
+    let p = p.into_iter().next().unwrap_or("w:p");
 
     let style_ids = toc_styles(doc, entries, patch)?;
     let section = &doc.sections[0];
@@ -293,39 +319,42 @@ pub(crate) fn rewrite(
     };
     let style = |level: u8| {
         format!(
-            r#"<w:pStyle w:val="{}"/>"#,
+            r#"<{w}pStyle {a}val="{}"/>"#,
             style_ids[usize::from(level) - 1]
         )
     };
     let ppr = |level: u8| {
         format!(
-            r#"<w:pPr>{}<w:tabs><w:tab w:val="right" w:leader="dot" w:pos="{tab}"/></w:tabs></w:pPr>"#,
+            r#"<{w}pPr>{}<{w}tabs><{w}tab {a}val="right" {a}leader="dot" {a}pos="{tab}"/></{w}tabs></{w}pPr>"#,
             style(level)
         )
     };
 
     // The opening paragraph keeps begin, instruction and separate and shows the first entry;
     // every later entry is a paragraph of its own; the closing paragraph holds the end run.
-    let mut result = bounds.lead.to_string();
+    let mut result = match bounds.lead {
+        true => scan.wml.separate(),
+        false => String::new(),
+    };
     for (i, entry) in entries.iter().enumerate() {
         if i > 0 {
-            result.push_str("</w:p><w:p>");
+            result.push_str(&format!("</{p}><{p}>"));
             result.push_str(&ppr(entry.level));
         }
-        result.push_str(&entry_xml(entry, toc.use_hyperlinks));
+        result.push_str(&entry_xml(entry, toc.use_hyperlinks, &scan.wml));
     }
     if bounds.open != bounds.close {
-        result.push_str("</w:p>");
+        result.push_str(&format!("</{p}>"));
         result.push_str(&xml[close.span.start..close.head_end()]);
     } else if !entries.is_empty() {
-        result.push_str("</w:p><w:p>");
+        result.push_str(&format!("</{p}><{p}>"));
     }
     let mut edits = vec![(from..end.span.start, result)];
     let dirty = field.dirty.clone().filter(|_| clear_dirty);
     edits.extend(dirty.map(|range| (range, String::new())));
     if let Some(first) = entries.first() {
         let old = open.ppr.clone().map(|r| &xml[r]).unwrap_or_default();
-        if !old.contains(&style(first.level)) && !old.contains("<w:sectPr") {
+        if !old.contains(&style(first.level)) && !old.contains(&format!("<{w}sectPr")) {
             let range = open.ppr.clone().unwrap_or(open.open_end..open.open_end);
             edits.push((range, ppr(first.level)));
         }
@@ -353,8 +382,8 @@ pub(crate) fn rewrite(
         }
         let (start, stop) = bookmark_points(xml, heading);
         let name = esc_attr(name);
-        let opening = format!(r#"<w:bookmarkStart w:id="{next_id}" w:name="{name}"/>"#);
-        let closing = format!(r#"<w:bookmarkEnd w:id="{next_id}"/>"#);
+        let opening = format!(r#"<{w}bookmarkStart {a}id="{next_id}" {a}name="{name}"/>"#);
+        let closing = format!(r#"<{w}bookmarkEnd {a}id="{next_id}"/>"#);
         if start == stop {
             edits.push((start..stop, opening + &closing));
         } else {
@@ -368,14 +397,15 @@ pub(crate) fn rewrite(
 
 /// The runs of one entry: its text, a tab and the page number. Under \h an entry with a
 /// bookmark is a link to it whose page number is a PAGEREF field.
-fn entry_xml(entry: &TocEntryInput, hyperlinks: bool) -> String {
-    let text = run_xml("", &entry.text) + "<w:r><w:tab/></w:r>";
-    let page = run_xml("", &entry.page_label);
+fn entry_xml(entry: &TocEntryInput, hyperlinks: bool, wml: &Wml) -> String {
+    let (w, a) = (&wml.tag, &wml.attr);
+    let text = wml.run("", &entry.text) + &format!("<{w}r><{w}tab/></{w}r>");
+    let page = wml.run("", &entry.page_label);
     match entry.bookmark.as_deref().filter(|_| hyperlinks) {
         Some(bookmark) => {
-            let name = esc_attr(bookmark);
+            let (name, separate) = (esc_attr(bookmark), wml.separate());
             format!(
-                r#"<w:hyperlink w:anchor="{name}" w:history="1">{text}<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGEREF {name} \h </w:instrText></w:r>{SEPARATE}{page}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:hyperlink>"#
+                r#"<{w}hyperlink {a}anchor="{name}" {a}history="1">{text}<{w}r><{w}fldChar {a}fldCharType="begin"/></{w}r><{w}r><{w}instrText xml:space="preserve"> PAGEREF {name} \h </{w}instrText></{w}r>{separate}{page}<{w}r><{w}fldChar {a}fldCharType="end"/></{w}r></{w}hyperlink>"#
             )
         }
         None => text + &page,
@@ -398,6 +428,8 @@ fn toc_styles(
     let whole = doc.package.read_part_xml_utf8(&part)?;
     let xml = whole.trim_start_matches('\u{feff}');
     let kids = children(xml, &part)?;
+    let wml = Wml::of_part(xml, &part)?;
+    let (w, a) = (&wml.tag, &wml.attr);
     let styles = kids.iter().filter(|k| k.name == "style");
     let styles: Vec<(&str, String)> = styles
         .map(|k| {
@@ -406,8 +438,8 @@ fn toc_styles(
         })
         .collect();
     let based_on = match styles.iter().any(|s| s.0 == "Normal") {
-        true => r#"<w:basedOn w:val="Normal"/><w:next w:val="Normal"/>"#,
-        false => "",
+        true => format!(r#"<{w}basedOn {a}val="Normal"/><{w}next {a}val="Normal"/>"#),
+        false => String::new(),
     };
     let mut added = String::new();
     for level in 1..=9u8 {
@@ -415,7 +447,7 @@ fn toc_styles(
             continue;
         }
         let id = &mut ids[usize::from(level) - 1];
-        let name = format!("<w:name w:val=\"toc {level}\"");
+        let name = format!("<{w}name {a}val=\"toc {level}\"").to_ascii_lowercase();
         let by_name = styles.iter().find(|s| s.1.contains(&name));
         if let Some(style) = by_name.or_else(|| styles.iter().find(|s| s.0 == id.as_str())) {
             *id = style.0.to_string();
@@ -423,7 +455,7 @@ fn toc_styles(
         }
         let indent = 220 * (u32::from(level) - 1);
         added.push_str(&format!(
-            r#"<w:style w:type="paragraph" w:styleId="{id}"><w:name w:val="toc {level}"/>{based_on}<w:uiPriority w:val="39"/><w:unhideWhenUsed/><w:pPr><w:spacing w:after="100"/><w:ind w:left="{indent}"/></w:pPr></w:style>"#
+            r#"<{w}style {a}type="paragraph" {a}styleId="{id}"><{w}name {a}val="toc {level}"/>{based_on}<{w}uiPriority {a}val="39"/><{w}unhideWhenUsed/><{w}pPr><{w}spacing {a}after="100"/><{w}ind {a}left="{indent}"/></{w}pPr></{w}style>"#
         ));
     }
     if let (false, Some(at)) = (added.is_empty(), xml.rfind("</")) {

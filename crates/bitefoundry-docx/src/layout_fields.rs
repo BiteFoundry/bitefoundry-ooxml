@@ -99,7 +99,7 @@ pub enum PreservedTocReason {
     /// The field (w:fldLock) or a content control it overlaps is locked.
     Locked,
     /// Its entries hold a content control, a drawing, a note or a field other than the links
-    /// and page numbers Word generates.
+    /// and page numbers `\h` generates for its headings.
     ProtectedContent,
     /// `\h` needs a new bookmark inside a locked content control of a heading.
     LockedHeading,
@@ -304,7 +304,10 @@ impl Sequences {
                 "\\*" if ["arabic", "mergeformat"].contains(&arg.to_lowercase().as_str()) => {
                     format = true;
                 }
-                _ => unsupported.push(format!("{} {arg}", &switch[..2.min(switch.len())])),
+                _ => {
+                    let name: String = switch.chars().take(2).collect();
+                    unsupported.push(format!("{name} {arg}").trim_end().to_string());
+                }
             }
         }
         if bookmark {
@@ -396,7 +399,7 @@ fn refresh_toc(
             _ if field.simple.is_some() => Reason::UnsupportedLayout,
             _ if Some(field.at) != first => Reason::NotFirst,
             None => Reason::NoEntries,
-            Some(_) if toc::holds_protected(xml, scan, field) => Reason::ProtectedContent,
+            Some(e) if toc::holds_protected(xml, scan, field, e) => Reason::ProtectedContent,
             Some(_) if toc::bounds(scan, field).is_none() => Reason::UnsupportedLayout,
             Some(e) if toc::locked_heading(xml, scan, e, &locked).is_some() => {
                 Reason::LockedHeading
